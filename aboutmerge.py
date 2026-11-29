@@ -24,9 +24,9 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Annotated
 
 import typer
@@ -36,6 +36,7 @@ app = typer.Typer(add_completion=False, no_args_is_help=False)
 MD = MarkdownIt("commonmark")
 SKIP_H1 = {"review", "skipped", "checklist"}
 DEFAULT_TARGET_DIR = Path("~/Dropbox/notes/about").expanduser()
+DEFAULT_SOURCE_GLOB = "week-*.md"
 
 
 @dataclass
@@ -68,20 +69,36 @@ class Heading:
     start: int
 
 
+def plain_title(title: str) -> str:
+    """Ignore emphasis applied to the entire heading, keeping its inner text."""
+    while title[:1] in {"*", "_"} and title[-1:] == title[:1]:
+        tokens = [token for token in MD.parseInline(title)[0].children or [] if token.level == 0 and (token.type != "text" or token.content)]
+        if len(tokens) != 2 or tokens[0].type not in {"em_open", "strong_open"} or tokens[1].type != tokens[0].type.replace("_open", "_close"):
+            break
+        width = len(tokens[0].markup)
+        title = title[width:-width]
+    return title
+
+
+def read_lines(path: Path) -> list[str]:
+    with path.open(encoding="utf-8", newline="") as handle:
+        return handle.readlines()
+
+
 def headings(lines: list[str]) -> list[Heading]:
     tokens = MD.parse("".join(lines))
     result: list[Heading] = []
     for index, token in enumerate(tokens):
-        if token.type != "heading_open" or not token.map:
+        if token.type != "heading_open" or token.level or not token.map:
             continue
         inline = tokens[index + 1] if index + 1 < len(tokens) else None
         title = inline.content.strip() if inline and inline.type == "inline" else ""
-        result.append(Heading(int(token.tag[1]), title, token.map[0]))
+        result.append(Heading(int(token.tag[1]), plain_title(title), token.map[0]))
     return result
 
 
 def parse_source(path: Path) -> list[H1Section]:
-    lines = path.read_text().splitlines(keepends=True)
+    lines = read_lines(path)
     source_headings = headings(lines)
     h1s: list[H1Section] = []
     for h1_index, h1 in enumerate(source_headings):
@@ -109,18 +126,14 @@ def parse_source(path: Path) -> list[H1Section]:
     return h1s
 
 
-def find_target(title: str, target_dir: Path) -> Path:
+def find_target(title: str, target_dir: Path, targets: dict[str, Path]) -> Path:
     if not title or any(char in title for char in ("/", "\\", "\0")):
         raise ValueError(f"Person heading must be a filename without path separators: {title!r}")
-    expected = f"{title}.md"
-    for path in target_dir.glob("*.md"):
-        if path.name.casefold() == expected.casefold():
-            return path
-    return target_dir / expected
+    return targets.get(title.casefold(), target_dir / f"{title}.md")
 
 
-def target_h2_titles(lines: Iterable[str]) -> set[str]:
-    return {h.title for h in headings(list(lines)) if h.level == 2}
+def target_h2_titles(lines: list[str]) -> set[str]:
+    return {h.title for h in headings(lines) if h.level == 2}
 
 
 def insertion_index(lines: list[str]) -> int:
@@ -130,10 +143,24 @@ def insertion_index(lines: list[str]) -> int:
     return len(lines)
 
 
-def ensure_trailing_newline(lines: list[str]) -> list[str]:
-    if lines and not lines[-1].endswith("\n"):
-        return [*lines[:-1], f"{lines[-1]}\n"]
+def ensure_trailing_newline(lines: list[str], newline: str) -> list[str]:
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        return [*lines[:-1], lines[-1] + newline]
     return lines
+
+
+def write_target(path: Path, lines: list[str]) -> None:
+    # Keep the old note intact if writing is interrupted or the disk fills.
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.writelines(lines)
+            handle.close()
+            if path.exists():
+                temp.chmod(path.stat().st_mode)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def render_event(event: Event, fmt: str) -> None:
@@ -146,52 +173,53 @@ def render_event(event: Event, fmt: str) -> None:
     print(f"{event.action} target={event.target}:{event.line} h2={event.h2}", file=sys.stderr, flush=True)
 
 
-def existing_source_h2_count(h1s: list[H1Section], target_dir: Path, state: dict[Path, list[str]]) -> int:
+def complete_source_count(h1s: list[H1Section], target_dir: Path, targets: dict[str, Path]) -> int | None:
     existing = 0
     for h1 in h1s:
-        target = find_target(h1.title, target_dir)
-        if target in state:
-            lines = state[target]
-        elif target.exists():
-            lines = target.read_text().splitlines(keepends=True)
-        else:
-            continue
-        titles = target_h2_titles(lines)
-        existing += sum(1 for h2 in h1.h2s if h2.title in titles)
-        if existing >= 2:
-            return existing
+        target = find_target(h1.title, target_dir, targets)
+        if not target.is_file():
+            return None
+        titles = target_h2_titles(read_lines(target))
+        if any(h2.title not in titles for h2 in h1.h2s):
+            return None
+        existing += len(h1.h2s)
     return existing
 
 
-def select_sources(sources: list[Path], target_dir: Path, fmt: str, dry_run: bool) -> tuple[list[Path], int]:
-    required: list[Path] = []
+def select_sources(
+    sources: list[Path], target_dir: Path, targets: dict[str, Path], recent_only: bool, fmt: str, dry_run: bool
+) -> tuple[list[tuple[Path, list[H1Section]]], int]:
+    required: list[tuple[Path, list[H1Section]]] = []
     skipped = 0
     consecutive_skips = 0
     for source in sorted(sources, reverse=True):
-        existing = existing_source_h2_count(parse_source(source), target_dir, {})
-        if existing >= 2:
+        h1s = parse_source(source)
+        existing = complete_source_count(h1s, target_dir, targets)
+        if existing is not None:
             skipped += 1
             consecutive_skips += 1
             render_event(Event("skip", str(source), "", existing=existing, dry_run=dry_run), fmt)
-            if consecutive_skips == 2:
+            if recent_only and consecutive_skips == 2:
                 break
             continue
-        required.append(source)
+        required.append((source, h1s))
         consecutive_skips = 0
-    return sorted(required), skipped
+    return list(reversed(required)), skipped
 
 
-def merge_source(source: Path, target_dir: Path, dry_run: bool, fmt: str, state: dict[Path, list[str]]) -> tuple[int, int]:
+def merge_source(
+    source: Path, h1s: list[H1Section], target_dir: Path, targets: dict[str, Path],
+    dry_run: bool, fmt: str, state: dict[Path, list[str]],
+) -> tuple[int, int]:
     created = 0
     inserted = 0
-    h1s = parse_source(source)
     for h1 in h1s:
-        target = find_target(h1.title, target_dir)
+        target = find_target(h1.title, target_dir, targets)
         if target in state:
             lines = state[target]
             target_created = False
         elif target.exists():
-            lines = target.read_text().splitlines(keepends=True)
+            lines = read_lines(target)
             target_created = False
         else:
             lines = [f"# {h1.title}\n", "\n"]
@@ -202,29 +230,41 @@ def merge_source(source: Path, target_dir: Path, dry_run: bool, fmt: str, state:
         missing = [h2 for h2 in h1.h2s if h2.title not in existing_h2s]
         if not missing:
             state[target] = lines
-            if not dry_run and not target.exists():
-                target.write_text("".join(lines))
+            if target_created:
+                targets[h1.title.casefold()] = target
+                render_event(Event("create", str(source), target.name, line=1, dry_run=dry_run), fmt)
+                if not dry_run:
+                    write_target(target, lines)
             continue
 
-        lines = ensure_trailing_newline(lines)
         index = insertion_index(lines)
+        newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+        if index == len(lines):
+            lines = ensure_trailing_newline(lines, newline)
         block: list[str] = []
         for h2 in missing:
-            if block and block[-1].strip():
-                block.append("\n")
-            h2_lines = ensure_trailing_newline(h2.lines)
+            if h2.title in existing_h2s:
+                continue
+            previous_line = block[-1] if block else lines[index - 1] if index else ""
+            if previous_line.strip():
+                block.append(newline)
+            h2_lines = ensure_trailing_newline(h2.lines, newline)
             line_no = index + len(block) + 1
             render_event(
-                Event("create" if target_created and not block else "insert", str(source), target.name, h2.title, line_no, dry_run=dry_run),
+                Event("create" if target_created and not existing_h2s else "insert", str(source), target.name, h2.title, line_no, dry_run=dry_run),
                 fmt,
             )
             block.extend(h2_lines)
+            existing_h2s.add(h2.title)
             inserted += 1
 
+        if index < len(lines) and block[-1].strip():
+            block.append(newline)
+        updated = [*lines[:index], *block, *lines[index:]]
         if not dry_run:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("".join([*lines[:index], *block, *lines[index:]]))
-        state[target] = [*lines[:index], *block, *lines[index:]]
+            write_target(target, updated)
+        targets[h1.title.casefold()] = target
+        state[target] = updated
     return created, inserted
 
 
@@ -235,8 +275,8 @@ def describe() -> None:
         "params": {
             "target_dir": "Directory containing week-*.md and target person files.",
             "source_glob": "Glob, relative to target_dir unless absolute.",
-            "source_selection": "Scan sources in reverse alphabetical order, stopping after two consecutive skippable files.",
-            "skip_existing": "Skip a source when at least two of its H2 sections already exist in targets.",
+            "source_selection": "Default scan stops after two consecutive complete weeks. An explicit source_glob checks all matches.",
+            "skip_existing": "Skip a source only when all of its person files and H2 sections are present.",
             "dry_run": "Preview creations and insertions without writing.",
             "format": "text logs to stderr, or jsonl events to stdout.",
         },
@@ -248,7 +288,7 @@ def describe() -> None:
 @app.command()
 def main(
     target_dir: Annotated[Path, typer.Option(help="Directory containing weekly and target files.")] = DEFAULT_TARGET_DIR,
-    source_glob: Annotated[str, typer.Option(help="Source glob, relative to target-dir unless absolute.")] = "week-*.md",
+    source_glob: Annotated[str | None, typer.Option(help="Check all matches for this glob. Defaults to recent week-*.md files.")] = None,
     dry_run: Annotated[bool, typer.Option(help="Show planned changes without writing.")] = False,
     format: Annotated[str, typer.Option(help="Output format: text or jsonl.")] = "text",
     describe_cli: Annotated[bool, typer.Option("--describe", help="Print machine-readable CLI schema and exit.")] = False,
@@ -269,17 +309,27 @@ def main(
     if not target_dir.is_dir():
         raise typer.BadParameter(f"target-dir does not exist: {target_dir}")
 
-    source_pattern = Path(source_glob).expanduser()
-    sources = sorted(source_pattern.parent.glob(source_pattern.name) if source_pattern.is_absolute() else target_dir.glob(source_glob))
+    pattern = source_glob if source_glob is not None else DEFAULT_SOURCE_GLOB
+    source_pattern = Path(pattern).expanduser()
+    sources = sorted(source_pattern.parent.glob(source_pattern.name) if source_pattern.is_absolute() else target_dir.glob(pattern))
     if not sources:
-        raise typer.BadParameter(f"no sources matched: {source_glob}")
+        raise typer.BadParameter(f"no sources matched: {pattern}")
 
+    targets: dict[str, Path] = {}
+    for path in sorted(target_dir.glob("*.md"), key=lambda p: (p.stem != plain_title(p.stem), p.name)):
+        targets.setdefault(plain_title(path.stem).casefold(), path)
     total_created = 0
     total_inserted = 0
-    selected_sources, total_skipped = select_sources(sources, target_dir, format, dry_run)
+    selected_sources, total_skipped = select_sources(sources, target_dir, targets, source_glob is None, format, dry_run)
+    archives = {path.resolve() for path in (*sources, *target_dir.glob(DEFAULT_SOURCE_GLOB))}
+    for _, h1s in selected_sources:
+        for h1 in h1s:
+            target = find_target(h1.title, target_dir, targets)
+            if target.resolve() in archives or target.match(DEFAULT_SOURCE_GLOB):
+                raise typer.BadParameter(f"person heading resolves to a weekly archive: {target.name}")
     state: dict[Path, list[str]] = {}
-    for source in selected_sources:
-        created, inserted = merge_source(source, target_dir, dry_run, format, state)
+    for source, h1s in selected_sources:
+        created, inserted = merge_source(source, h1s, target_dir, targets, dry_run, format, state)
         total_created += created
         total_inserted += inserted
 

@@ -1,5 +1,21 @@
 # aboutmerge.py
 
+## Review, 29 Nov 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=high
+-->
+
+Review `aboutmerge.py`. I can see at least one potential issue from today's dry-run.
+Some of the the "create target" files already exist, so these should have been "insert", right?
+I have been blindly running `aboutmerge.py` weekly. Have we lost any data?
+I have the source archives at `~/Dropbox/notes/about/week-*.md` - so you should be able to check.
+Update `aboutmerge.py` to fix any issues and reconstruct `~/Dropbox/notes/about` if required.
+If everything's fine, let me know, and no need to change what doesn't need fixing.
+
+<!-- codex resume 01a2253d-f586-7511-af7b-e6247c60481f -->
+
 ## Initial version, 30 Jun 2026
 
 <!--
