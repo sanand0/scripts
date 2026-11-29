@@ -379,6 +379,7 @@ sudo usermod -aG docker $USER
 # Install tailscale. Config: /var/lib/tailscale. Cache: /var/cache/tailscale
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
+sudo tailscale set --ssh
 # To uninstall tailscale
 # sudo tailscale down; sudo systemctl disable --now tailscaled; sudo apt-get purge tailscale tailscale-archive-keyring
 

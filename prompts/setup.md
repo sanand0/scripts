@@ -2,6 +2,28 @@
 
 Prompts for setup.{fish,bash}.
 
+## Set up tailscale ssh and tmux on graphene, 29 Nov 2026
+
+<!-- Configure Graphene SSH tmux: https://chatgpt.com/c/6b0bf51e-02ac-83ec-96e5-f4be2c5982d7 -->
+
+On @Remote Desktop Commander plutonium I have ssh set up that works with tailscale. See ~/code/scripts/setup/windows.md and see how it works. I'd like a similar setup on graphene to be able to ssh into graphene, e.g. from my redmi phone. Let me know the minimal setup required for this that I can add to ~/code/scripts/setup/linux.md. Don't make the change - I'll run the commands to set it up.
+
+---
+
+That worked. How do I set it up so that fish is the default shell?
+
+---
+
+How do I change the shell just for ssh?
+
+---
+
+How can I configure haven so that it'll create/connect to the same tmux session by default, which runs fish?
+
+---
+
+I' thinking of copying the psmux settings from windows.md here. Ideally, as a single ~/code/scripts/tmux.conf that can be used for psmux as well. Is there something for Windows I should not carry over to Linux, or vice versa? Does tmux.conf support imports in that case?
+
 ## Improve actions, 27 Nov 2026
 
 <!--
