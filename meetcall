@@ -21,7 +21,9 @@ stop before searching more calendars/accounts. --date is a local calendar day;
 --scan checks all calendars for recordings without completed local transcripts;
 --days defaults to 7. Explicit --date/--after override that default window.
 Speaker context comes from --transcript, an attached Google Docs transcript,
-or embedded speech captions, in that order.
+matching local Meet captions, or embedded speech captions, in that order.
+Local captions are searched in ~/Downloads and
+~/Documents/data/anand-chrome-tools/meetcaptions.
 """
 from __future__ import annotations
 
@@ -34,7 +36,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from importlib.machinery import SourceFileLoader
 from itertools import count
 from pathlib import Path
@@ -165,7 +167,7 @@ def search(query: str, low: datetime, high: datetime, accounts: list[str], *, al
         seen.add(email)
         log(f'Searching {email}…')
         for calendar in items(str(profile), 'calendar calendarList list', {'maxResults': 250, 'showHidden': all_calendars, 'fields': 'items(id),nextPageToken'}, 'items'):
-            params = {'calendarId': calendar['id'], 'timeMin': low.isoformat(), 'timeMax': high.isoformat(), 'maxResults': 2500, 'singleEvents': all_calendars, 'fields': 'items(id,summary,start,end,recurrence,status,attachments,organizer),nextPageToken'}
+            params = {'calendarId': calendar['id'], 'timeMin': low.isoformat(), 'timeMax': high.isoformat(), 'maxResults': 2500, 'singleEvents': all_calendars, 'fields': 'items(id,summary,start,end,recurrence,status,attachments,organizer,hangoutLink),nextPageToken'}
             events = list(items(str(profile), 'calendar events list', params, 'items'))
             for event in sorted(events, key=lambda e: e.get('start', {}).get('dateTime', ''), reverse=True):
                 if event.get('status') == 'cancelled' or 'dateTime' not in event.get('start', {}):
@@ -293,6 +295,34 @@ def save_note(path: Path, title: str, summary: str, transcript: str, sources: li
         existing += f'\n## Summary\n\n{summary}\n'
     updated = call.upsert_transcript_section(existing, title, transcript)
     call.atomic_write(path, updated)
+
+
+def local_caption(event: dict) -> Path | None:
+    """Find a unique export for this occurrence using the UTC filename timestamp."""
+    code_pattern = r'[a-z]{3}-[a-z]{4}-[a-z]{3}'
+    meet = re.search(rf'^https://meet\.google\.com/({code_pattern})(?:[/?#]|$)', event.get('hangoutLink', ''))
+    start = datetime.fromisoformat(event['start']['dateTime'])
+    end = datetime.fromisoformat(event.get('end', event['start'])['dateTime'])
+    title = ' '.join(event.get('summary', '').casefold().split())
+    candidates = []
+    for directory in ('Downloads', 'Documents/data/anand-chrome-tools/meetcaptions'):
+        for path in (Path.home()/directory).glob('gmeet*.md'):
+            match = re.fullmatch(rf'gmeet.*?({code_pattern})-(\d{{4}}(?:-\d{{2}}){{5}})', path.stem)
+            if not match or (meet and match[1] != meet[1]):
+                continue
+            try:
+                captured = datetime.strptime(match[2], '%Y-%m-%d-%H-%M-%S').replace(tzinfo=UTC)
+            except ValueError:
+                continue
+            if not start <= captured <= end:
+                continue
+            if not meet:
+                with path.open(encoding='utf-8-sig') as handle:
+                    heading = handle.readline().removeprefix('# ')
+                if not title or ' '.join(heading.casefold().split()) != title:
+                    continue
+            candidates.append(path)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def recording_captions(video: Path) -> str:
@@ -466,9 +496,16 @@ def process_meeting(event: dict, input_dir: Path, out_dir: Path, dry_run: bool, 
         if prompt and not call.note_metadata(existing).get('transcription_status') and prompt == call.load_system_prompt(call.DEFAULT_PROMPT_FILE):
             prompt = None
         caption_cache = None
-        if not (transcript_file or transcript or prompt) and any(recording['mimeType'].startswith('video/') for recording in recordings):
-            digest = hashlib.sha256(json.dumps([r['fileId'] for r in recordings]).encode()).hexdigest()
-            caption_cache = CACHE/event['_account']/f'captions-{digest}.txt'
+        if not (transcript_file or transcript or prompt):
+            local = local_caption(event)
+            if local and (transcript := local.read_text(encoding='utf-8-sig').strip()):
+                log(f'Using local captions for speaker context: {local}')
+                original = transcript
+                if summary:
+                    original += f'\n\n## Meeting notes\n\n{summary}'
+            elif any(recording['mimeType'].startswith('video/') for recording in recordings):
+                digest = hashlib.sha256(json.dumps([r['fileId'] for r in recordings]).encode()).hexdigest()
+                caption_cache = CACHE/event['_account']/f'captions-{digest}.txt'
         captions = download_audio(event['_profile'], recordings, audio, caption_cache, archive)
         if captions:
             log('Using embedded recording captions for speaker context.')
@@ -525,11 +562,11 @@ def main(
     scan: Annotated[bool, typer.Option('--scan', help='Process recordings without completed local transcripts across all calendars.')] = False,
     days: Annotated[int, typer.Option(min=1, help='Scan lookback in days; --date or --after overrides it.')] = 7,
     limit: Annotated[int | None, typer.Option('--limit', '-n', min=1, help='Maximum pending meetings to process with --scan.')] = None,
-    transcript_file: Annotated[Path | None, typer.Option('--transcript', exists=True, dir_okay=False, readable=True, help='Use a local UTF-8 transcript for speaker context, overriding Google Docs and recording captions.')] = None,
+    transcript_file: Annotated[Path | None, typer.Option('--transcript', exists=True, dir_okay=False, readable=True, help='Use a local UTF-8 transcript for speaker context, overriding Google Docs and automatic caption lookup.')] = None,
     keep: Annotated[bool, typer.Option('--keep', help='Keep Drive files downloaded during this run in ~/Downloads.')] = False,
 ):
     if describe:
-        typer.echo(json.dumps({'phrase': 'case-insensitive exact date-prefixed name, then substring; latest completed occurrence in first matching calendar', 'scan': 'all calendars; only recordings without completed local transcripts; skip duplicate Drive recordings', 'days': 'scan lookback, default 7', 'limit': 'maximum pending scan meetings', 'date': 'local day, flexible dates', 'before': 'exclusive local day', 'after': 'exclusive local day', 'account': 'repeatable email', 'chat': 'local UTF-8 file; overrides downloaded chat and replaces the note Chat section', 'transcript': 'local UTF-8 file; overrides Google Docs and embedded captions for speaker context; without a recording, saves the supplied transcript', 'speaker_context_sources': ['--transcript', 'Google Docs transcript', 'embedded recording captions'], 'keep': 'keep Drive files downloaded during this run in ~/Downloads', 'dry_run': 'no downloads, model calls, or note writes', 'status': 'human-readable; scan lists all pending meetings before processing', 'outputs': ['YYYY-MM-DD Title.opus', 'YYYY-MM-DD Title.md']}))
+        typer.echo(json.dumps({'phrase': 'case-insensitive exact date-prefixed name, then substring; latest completed occurrence in first matching calendar', 'scan': 'all calendars; only recordings without completed local transcripts; skip duplicate Drive recordings', 'days': 'scan lookback, default 7', 'limit': 'maximum pending scan meetings', 'date': 'local day, flexible dates', 'before': 'exclusive local day', 'after': 'exclusive local day', 'account': 'repeatable email', 'chat': 'local UTF-8 file; overrides downloaded chat and replaces the note Chat section', 'transcript': 'local UTF-8 file; overrides Google Docs and automatic caption lookup for speaker context; without a recording, saves the supplied transcript', 'speaker_context_sources': ['--transcript', 'Google Docs transcript', 'matching local Meet captions', 'embedded recording captions'], 'keep': 'keep Drive files downloaded during this run in ~/Downloads', 'dry_run': 'no downloads, model calls, or note writes', 'status': 'human-readable; scan lists all pending meetings before processing', 'outputs': ['YYYY-MM-DD Title.opus', 'YYYY-MM-DD Title.md']}))
         return
     if not scan and not phrase.strip():
         raise ValueError('Provide a meeting phrase. Example: meetcall TDS --dry-run')

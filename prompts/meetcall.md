@@ -1,5 +1,16 @@
 # meetcall
 
+## Use anand-chrome-tools, 29 Nov 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+In `meetcall`, apart from `~/Downloads/` also search in `~/Documents/data/anand-chrome-tools/meetcaptions` for the captions.
+
+<!-- codex resume 01a2275f-e13c-78d0-a53c-06165b56eb40 -->
+
 ## Keep videos, 27 Nov 2026
 
 <!--

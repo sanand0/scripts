@@ -225,16 +225,29 @@ def test_recording_captions_skip_chat_and_preserve_multiline_cues(tmp_path, monk
     assert requests == ['0:5']
 
 
-@pytest.mark.parametrize('transcript_source', ['captions', 'document', 'local'])
+@pytest.mark.parametrize('transcript_source', ['captions', 'document', 'local', 'downloads', 'extension', 'ambiguous'])
 def test_recording_context_source_precedence(tmp_path, monkeypatch, transcript_source):
     m = load()
-    meeting = event(attachments=[{'fileId': 'video', 'mimeType': 'video/mp4'}, {'fileId': 'doc', 'mimeType': 'application/vnd.google-apps.document'}], _profile='p', _account='me')
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    meeting = event(attachments=[{'fileId': 'video', 'mimeType': 'video/mp4'}, {'fileId': 'doc', 'mimeType': 'application/vnd.google-apps.document'}], hangoutLink='https://meet.google.com/abc-defg-hij', _profile='p', _account='me')
+    meeting['end']['dateTime'] = '2026-11-04T10:30:00+05:30'
+    downloads = tmp_path/'Downloads'
+    extension = tmp_path/'Documents/data/anand-chrome-tools/meetcaptions'
+    downloads.mkdir()
+    extension.mkdir(parents=True)
+    (extension/'gmeet-abc-defg-hij-2026-11-03-04-05-00.md').write_text('# TDS\n\nUnrelated occurrence.')
+    (downloads/'gmeet-xyz-abcd-efg-2026-11-04-04-05-00.md').write_text('# TDS\n\nUnrelated meeting.')
+    if transcript_source != 'captions':
+        folder = downloads if transcript_source == 'downloads' else extension
+        (folder/'gmeet-abc-defg-hij-2026-11-04-04-05-00.md').write_text('# TDS\n\nCaptured words.')
+    if transcript_source == 'ambiguous':
+        (downloads/'gmeet-abc-defg-hij-2026-11-04-04-10-00.md').write_text('# TDS\n\nOther captured words.')
     local = tmp_path/'transcript.txt' if transcript_source == 'local' else None
     doc_turns = 'Document speaker turns' if transcript_source == 'document' else ''
     monkeypatch.setattr(m, 'CACHE', tmp_path/'cache')
     monkeypatch.setattr(m, 'export_documents', lambda *a: ('Summary', doc_turns, 'Raw document'))
     def download(profile, recordings, audio, cache, archive):
-        assert bool(cache) == (transcript_source == 'captions')
+        assert bool(cache) == (transcript_source in ('captions', 'ambiguous'))
         return '[00:00:01] Anand: Caption words.' if cache else ''
     monkeypatch.setattr(m, 'download_audio', download)
     monkeypatch.setattr(m.call, 'load_system_prompt', lambda *a: 'Default instructions')
@@ -242,7 +255,8 @@ def test_recording_context_source_precedence(tmp_path, monkeypatch, transcript_s
     monkeypatch.setattr(m, 'context_prompt', lambda original, account: inputs.append(original) or 'Speaker context')
     monkeypatch.setattr(m, 'run', lambda args: commands.append(args))
     m.process_meeting(meeting, tmp_path/'audio', tmp_path, False, transcript_file=local, local_transcript='Local words' if local else '')
-    expected = {'captions': 'Caption words', 'document': 'Raw document', 'local': 'Local words'}
+    expected = {'captions': 'Caption words', 'ambiguous': 'Caption words', 'document': 'Raw document', 'local': 'Local words',
+                'downloads': 'Captured words', 'extension': 'Captured words'}
     assert len(inputs) == 1 and expected[transcript_source] in inputs[0]
     assert '--prompt' not in commands[0]
     assert m.call.extract_prompt_metadata((tmp_path/'2026-11-04 TDS.md').read_text()) == 'Speaker context'
