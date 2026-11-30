@@ -380,6 +380,9 @@ sudo usermod -aG docker $USER
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
 sudo tailscale set --ssh
+# Taildrive requires `drive:share` and `drive:access` node attributes,
+# plus a `tailscale.com/cap/drive` grant in the tailnet policy.
+tailscale drive share anand /home/sanand
 # To uninstall tailscale
 # sudo tailscale down; sudo systemctl disable --now tailscaled; sudo apt-get purge tailscale tailscale-archive-keyring
 
