@@ -25,6 +25,7 @@ GRAPHENE_FILES=(
 # Mirror these home-relative paths as-is into C:\ on Plutonium.
 SYNC_DIRS=(
   r2
+  Music
   code/tds-network-games/.private
   code/exam/dumps
 )
