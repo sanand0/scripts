@@ -1324,7 +1324,57 @@ def test_raw_same_version_rename_preserves_export_transcript(tmp_path, capsys, n
     assert json.loads(capsys.readouterr().out)["status"] == "up-to-date"
 
 
-@pytest.mark.parametrize("problem", [None, "gap", "other-tab", "new-visit", "duplicate", "bad-hash", "conflict",
+@pytest.mark.parametrize("coverage", ["branch", "partial", None, "failed"])
+def test_raw_confirmed_rename_preserves_existing_body_without_a_new_snapshot(tmp_path, capsys, coverage):
+    raw, output = tmp_path / "raw", tmp_path / "md"
+    output.mkdir()
+    cid, mid, other = (str(uuid4()) for _ in range(3))
+    if coverage:
+        value = dict(conversation_id=cid, title="Old", update_time=29, current_node=mid,
+                     messages=[dict(id=mid, content=dict(content_type="text", parts=["Cached prompt"]))],
+                     page_info=dict(has_previous_page=coverage == "partial", has_next_page=False))
+        raw.mkdir()
+        data = b.encoded(value).encode()
+        (raw / f"{cid}.json").write_bytes(data)
+        (raw / f"{cid}.backup.json").write_text(b.encoded(dict(
+            coverage="partial" if coverage == "partial" else "branch",
+            hash=b.hashlib.sha256(data).hexdigest(), updateTime=29)))
+    events = raw / "events" / f"1-{uuid4()}"
+    events.mkdir(parents=True)
+    base = dict(path=f"/backend-api/conversation/id/{cid}/rename", method="POST", startedAt=31_000,
+                captureId=events.name[2:])
+    fragments = [
+        dict(kind="start", request={"title": "New"}, pageConversationId=other),
+        dict(kind="headers", status=500 if coverage == "failed" else 200),
+        dict(kind="chunk", text="{}"),
+        dict(kind="end", complete=True, finishedAt=32_000),
+    ]
+    for i, fragment in enumerate(fragments):
+        (events / f"{i:05}.json").write_text(b.encoded(dict(base, index=i, **fragment)))
+    original = (f'---\r\ntitle: "Old"\r\ndate: 1970-01-01T00:00:30Z\r\n'
+                f'source: "https://chatgpt.com/c/{cid}"\r\n---\r\n\r\nEdited body\r\n').encode()
+    old = output / "Old.md"
+    old.write_bytes(original)
+    assert b.raw_backup(raw, output, True, "jsonl", verbose=True) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert old.read_bytes() == original
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True) == 0
+    published = json.loads(capsys.readouterr().out)
+    if coverage == "failed":
+        assert row["status"] == published["status"] == "up-to-date"
+        assert old.read_bytes() == original
+    else:
+        key = "renameStatus" if coverage == "partial" else "status"
+        assert row[key] == "would-rename"
+        assert published[key] == "renamed"
+        assert (output / "New.md").read_bytes() == original.replace(b'title: "Old"', b'title: "New"', 1)
+        assert next((output / ".revisions").rglob("*.md")).read_bytes() == original
+        assert not old.exists()
+
+
+@pytest.mark.parametrize("problem", [None, "gap", "other-tab", "new-visit", "overlapping-repeat",
+                                     "overlapping-conflict", "mid-page-refetch", "equivalent-page",
+                                     "duplicate", "bad-hash", "conflict",
                                      "changed-branch", "hidden-message", "held-branch"])
 def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem):
     raw, output = tmp_path / "raw", tmp_path / "md"
@@ -1343,7 +1393,7 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
 
     endpoint = f"/backend-api/conversations/{cid}"
 
-    def observe(value, start, before=None, tab=1):
+    def observe(value, start, before=None, tab=1, finished=None):
         data = b.encoded(value)
         fingerprint = b.hashlib.sha256(data.encode()).hexdigest()
         (versions / f"{fingerprint}.json").write_text(data)
@@ -1351,13 +1401,19 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
         if before:
             query["before"] = before
         meta = dict(id=cid, path=f"{endpoint}/messages" if before else endpoint, tabId=tab,
-                    startedAt=start, finishedAt=start + 1, query=query, queryKeys=list(query),
+                    startedAt=start, finishedAt=finished or start + 1, query=query, queryKeys=list(query),
                     hash=fingerprint, updateTime=value.get("update_time"), coverage="partial", format=1)
         (observations / f"{start}.json").write_text(b.encoded(meta))
         return data, meta
 
     base = dict(window(["c", "d"], True, False), conversation_id=cid, current_node="d", update_time=30, title="Paged")
-    data, meta = observe(base, 10)
+    overlap = problem in {"overlapping-repeat", "overlapping-conflict"}
+    data, meta = observe(base, 10, finished=19 if overlap else None)
+    if overlap:
+        repeat = dict(base, safe_urls=["https://example.com"])
+        if problem == "overlapping-conflict":
+            repeat.update(window(["c", "e"], True, False), current_node="e")
+        observe(repeat, 12, finished=25)
     if problem in {"changed-branch", "hidden-message", "held-branch"}:
         previous = {**base, **window(["a", "d"], False, False), "update_time": 20}
         if problem == "hidden-message":
@@ -1370,9 +1426,14 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
         (raw / "catalog.json").write_text(b.encoded({cid: 30}))
     (raw / f"{cid}.json").write_text(data)
     (raw / f"{cid}.backup.json").write_text(b.encoded(meta))
-    observe(window(["b"], True, True), 20, before="c")
+    older = window(["b"], True, True)
+    observe(older, 20, before="c", finished=24 if problem == "mid-page-refetch" else None)
     if problem == "new-visit":
         observe(base, 25)
+    if problem == "mid-page-refetch":
+        observe(base, 22, finished=26)
+    if problem == "equivalent-page":
+        observe(dict(older, safe_urls=["https://example.com"]), 21, before="c")
     if problem == "conflict":
         observe(window(["x"], True, True), 21, before="c")
     oldest_data, oldest = observe(window(["a", "c"] if problem == "duplicate" else ["a"], False, True),
@@ -1390,7 +1451,7 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
 
     assert b.raw_backup(raw, output, True, "jsonl", verbose=True) == 0
     row = json.loads(capsys.readouterr().out)
-    if problem:
+    if problem not in {None, "overlapping-repeat", "mid-page-refetch", "equivalent-page"}:
         assert row["status"] == ("stale-capture" if problem in {"changed-branch", "hidden-message", "held-branch"} else "deferred")
         if problem == "held-branch":
             assert "preserved in version history" in row["reason"]
@@ -1420,7 +1481,11 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
         assert json.loads(capsys.readouterr().out)["status"] == "up-to-date"
 
 
-@pytest.mark.parametrize("prefix", ["accepted", "saved-pages", "partial", "changed", "unfinished", "duplicate", "conflict"])
+@pytest.mark.parametrize("prefix", [
+    "accepted", "saved-pages", "partial", "changed", "unfinished", "duplicate", "conflict",
+    "one-page", "tree", "tree-page", "tree-visible-insert", "tree-visible-change", "tree-hidden-tip", "tree-full",
+    "bridge", "bridge-conflict", "bridge-gap",
+])
 def test_raw_backup_joins_new_window_to_proven_history(tmp_path, capsys, prefix):
     raw, output = tmp_path / "raw", tmp_path / "md"
     cid = str(uuid4())
@@ -1447,29 +1512,70 @@ def test_raw_backup_joins_new_window_to_proven_history(tmp_path, capsys, prefix)
         return data, meta
 
     partial = prefix in {"saved-pages", "partial"}
+    tree = prefix.startswith("tree")
     before = snapshot("bc" if partial else "abc", partial, False, conversation_id=cid, current_node="c", update_time=20,
                       title="Overlap")
-    data, meta = save(before, 10)
+    if tree:
+        hidden = snapshot("h", True, True)["messages"][0]
+        hidden.update(author={"role": "tool"}, channel="commentary")
+        branch = before.pop("messages")
+        branch.insert(2, hidden)
+        before.pop("page_info")
+        before["mapping"] = {
+            m["id"]: dict(message=m, parent=parent)
+            for m, parent in zip(branch, [None, "a", "b", "h"])
+        }
+        data = b.encoded(before)
+        meta = dict(coverage="tree", updateTime=20, hash=b.hashlib.sha256(data.encode()).hexdigest())
+    else:
+        data, meta = save(before, 10)
     (raw / f"{cid}.json").write_text(data)
     (raw / f"{cid}.backup.json").write_text(b.encoded(meta))
     if prefix == "saved-pages":
         save(snapshot("a", False, True), 12, before="b")
-    head = snapshot("bcd" if prefix != "duplicate" else "bcad", True, False, conversation_id=cid, current_node="d",
+    head_ids = {
+        "duplicate": "bcad", "one-page": "d", "tree": "bhxcd", "tree-page": "d",
+        "tree-visible-insert": "bhxcd", "tree-visible-change": "bhxcd", "tree-hidden-tip": "bhxcd",
+        "tree-full": "cd", "bridge": "de", "bridge-conflict": "de", "bridge-gap": "de",
+    }.get(prefix, "bcd")
+    head = snapshot(head_ids, True, False, conversation_id=cid, current_node=head_ids[-1],
                     update_time=30, title="Overlap")
+    if prefix in {"tree", "tree-visible-insert", "tree-visible-change", "tree-hidden-tip"}:
+        head["messages"][1].update(author={"role": "tool"}, channel="commentary")
+        head["messages"][1]["content"]["parts"] = ["Different tool payload"]
+        if prefix != "tree-visible-insert":
+            head["messages"][2]["metadata"] = {"is_visually_hidden_from_conversation": True}
+        if prefix == "tree-visible-change":
+            head["messages"][0]["content"]["parts"] = ["Different user message"]
+        if prefix == "tree-hidden-tip":
+            head["messages"][3]["metadata"] = {"is_visually_hidden_from_conversation": True}
     if prefix == "changed":
         head["messages"][0]["metadata"] = {"attachments": [{"name": "Changed"}]}
     if prefix == "unfinished":
         head["messages"][-1]["status"] = "in_progress"
     if prefix == "conflict":
         save(snapshot("bce", True, False, conversation_id=cid, current_node="e", update_time=30), 18)
+    if prefix.startswith("bridge"):
+        ids = "bd" if prefix == "bridge-gap" else "bcd"
+        save(snapshot(ids, True, False, conversation_id=cid, current_node="d", update_time=25), 15)
+        if prefix == "bridge-conflict":
+            save(snapshot("bcf", True, False, conversation_id=cid, current_node="f", update_time=25), 17)
     save(head, 20)
+    if prefix in {"one-page", "tree-page", "tree-full"}:
+        ids = {"one-page": "bc", "tree-page": "bxc", "tree-full": "abx"}[prefix]
+        page = snapshot(ids, prefix != "tree-full", True)
+        if tree:
+            page["messages"][ids.index("x")]["metadata"] = {"is_visually_hidden_from_conversation": True}
+        save(page, 25, before=head_ids[0])
     (raw / "catalog.json").write_text(b.encoded({cid: 30}))
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True) == 0
     row = json.loads(capsys.readouterr().out)
-    if prefix in {"accepted", "saved-pages"}:
-        assert row["sourceType"] == "overlap"
+    if prefix in {"accepted", "saved-pages", "one-page", "tree", "tree-page", "tree-full", "bridge"}:
+        assert row["sourceType"] == ("cursor-pages" if prefix == "tree-full" else "overlap")
         markdown = (output / "Overlap.md").read_text()
-        assert [markdown.index(f"Message {mid}") for mid in "abcd"] == sorted(markdown.index(f"Message {mid}") for mid in "abcd")
+        ids = "abcde" if prefix == "bridge" else "abcd"
+        assert [markdown.index(f"Message {mid}") for mid in ids] == sorted(markdown.index(f"Message {mid}") for mid in ids)
+        assert all(f"Message {mid}" not in markdown for mid in "hx")
         assert (raw / f"{cid}.json").read_text() == data
     else:
         assert row["status"] in {"deferred", "stale-capture"}

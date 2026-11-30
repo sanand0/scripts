@@ -214,6 +214,44 @@ def test_catalog_titles_update_warm_backups_without_replacing_transcripts(cli, t
     assert (fresh / target.name).read_text().startswith("# Renamed in Claude\n")
 
 
+def test_confirmed_claude_rename_updates_only_its_organization_without_a_snapshot(cli, tmp_path):
+    raw, output = tmp_path / "raw", tmp_path / "out"
+    capture(raw)
+    capture(raw, org=OTHER, hub=False)
+    assert backup(cli, raw, output).exit_code == 0
+    target = output / f"{CID} [{ORG}].md"
+    other = output / f"{CID} [{OTHER}].md"
+    original = target.read_bytes() + b"\nMy notes\n"
+    target.write_bytes(original)
+    saved_other = other.read_bytes()
+    for path in (raw / ORG).glob("*.json"):
+        path.unlink()
+
+    capture_id = "a0000000-a000-4000-8000-a00000000000"
+    events = raw / "events" / f"1-{capture_id}"
+    events.mkdir(parents=True)
+    base = dict(path=f"/api/organizations/{ORG}/chat_conversations/{CID}", method="PUT",
+                startedAt=1795000002000, captureId=capture_id)
+    fragments = [
+        dict(kind="start", request={"name": "A new title"}, pageConversationId="other"),
+        dict(kind="headers", status=202),
+        dict(kind="chunk", text=json.dumps(dict(uuid=CID, name="A new title", chat_messages=[]))),
+        dict(kind="end", complete=True, finishedAt=1795000003000),
+    ]
+    for i, fragment in enumerate(fragments):
+        (events / f"{i:05}.json").write_text(json.dumps(dict(base, index=i, **fragment)))
+    dry_run = backup(cli, raw, output, "--dry-run")
+    assert dry_run.exit_code == 0, dry_run.output
+    assert json.loads(dry_run.stdout)["source"] == "rename-event"
+    assert target.read_bytes() == original
+    assert backup(cli, raw, output).exit_code == 0
+    assert target.read_bytes() == b"# A new title\n" + original.split(b"\n", 1)[1]
+    assert other.read_bytes() == saved_other
+    assert next((output / ".revisions").rglob("*.md")).read_bytes() == original
+    assert backup(cli, raw, output).exit_code == 0
+    assert len(list((output / ".revisions").rglob("*.md"))) == 1
+
+
 @pytest.mark.parametrize("issue", ["partial", "unfinished", "dangling", "ambiguous", "truncated", "empty"])
 def test_incomplete_newer_snapshot_preserves_published_markdown(cli, tmp_path, issue):
     raw, output = tmp_path / "raw", tmp_path / "out"

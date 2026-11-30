@@ -1,5 +1,26 @@
 # chatcli
 
+## Reduce need to scroll, 30 Nov 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=high
+-->
+
+`~/code/scripts/chatcli backup --verbose` Requires more scrolling than I would have expected.
+
+For example, substantial portions of this chat https://chatgpt.com/c/6b04d3ed-ca7c-83ec-92b2-3a34afd3eb73 already exist in the raw logs and just scrolling through the last missing parts should provide us enough information to be able to reconstruct the entire conversation. Yet, this seems to require an entire scroll through of the full conversation. Why is that? Can we structure this so that the minimum scrolling required will still reproduce the entirety of such long conversations?
+If this requires changes in ~/code/anand-chrome-tools/ from a capture perspective, feel free to implement those.
+
+---
+
+Also, does ~/code/anand-chrome-tools/ capture renames of ChatGPT and Claude conversations efficiently?
+That is, if a conversation is renamed, is that information available in some of the JSON/JSONL files?
+If yes, does `chatcli backup` use that information to avoid the need to reload and scroll that conversation?
+If not, implement this.
+
+<!-- codex resume 01a22bc8-9bb3-7f30-9499-8bfe9da89c32 -->
+
 ## Reduce stale / missing chats v2, 27 Nov 2026
 
 <!--

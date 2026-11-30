@@ -30,6 +30,7 @@ from tempfile import NamedTemporaryFile
 import typer
 
 from conversation_backup_cache import cache_version, cached_file, file_stamp, load_cache
+import conversation_renames
 
 app = typer.Typer(add_completion=False, help=__doc__)
 backup_app = typer.Typer(add_completion=False)
@@ -358,6 +359,16 @@ def read_capture_info(path: Path) -> dict:
     return dict(id=cid, **{key: info.get(key) for key in ("hash", "path", "coverage", "updateTime", "cache")})
 
 
+def save_markdown(path: Path, replacement: bytes, org: str, cid: str, old: bytes | None) -> None:
+    if old is not None:
+        revision = path.parent / ".revisions" / org / cid / f"{checksum(old)}.md"
+        if not revision.is_file():
+            atomic(revision, old)
+        elif revision.read_bytes() != old:
+            raise ValueError(f"Corrupt Markdown revision: {revision}")
+    atomic(path, replacement)
+
+
 def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dry_run: bool,
             catalog_entry: dict | None = None) -> dict:
     value, rows, info, source = selected
@@ -417,14 +428,8 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dr
         content = "\n\n".join(map(turn, rows)) + "\n"
         replacement = ("\n".join(lines) + "\n- Renderer: 2\n\n" + content).encode()
     if not dry_run:
-        if matches:
-            old = original if original is not None else path.read_bytes()
-            revision = folder / ".revisions" / org / cid / f"{checksum(old)}.md"
-            if not revision.is_file():
-                atomic(revision, old)
-            elif revision.read_bytes() != old:
-                raise ValueError(f"Corrupt Markdown revision: {revision}")
-        atomic(path, replacement)
+        old = (original if original is not None else path.read_bytes()) if matches else None
+        save_markdown(path, replacement, org, cid, old)
     status = ("would-update" if matches else "would-create") if dry_run else "done"
     return dict(result, status=status)
 
@@ -432,14 +437,16 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dr
 def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) -> int:
     scope = checksum(json.dumps([str(raw), str(output)]).encode())
     cache_path = CACHE_DIR / f"raw-{scope}.json"
-    revision = cache_version(Path(__file__))
+    revision = cache_version(Path(__file__), Path(conversation_renames.__file__))
     previous = load_cache(cache_path, revision)
-    state = dict(version=revision, markdown={}, observations={}, sidecars={}, catalogs={}, chats={})
+    state = dict(version=revision, markdown={}, observations={}, sidecars={}, catalogs={}, renames={}, chats={})
+    renames = conversation_renames.captured_renames(
+        raw / "events", "claude", previous.get("renames", {}), state["renames"]
+    )
     inputs = []
     scopes = defaultdict(set)
-    for folder in sorted(raw.iterdir()):
-        if not re.fullmatch(UUID, folder.name) or not folder.is_dir():
-            continue
+    folders = {p for p in raw.iterdir() if re.fullmatch(UUID, p.name) and p.is_dir()}
+    for folder in sorted(folders | {raw / org for org, _ in renames}):
         catalog_path = folder / "catalog.json"
         catalog = {}
         if catalog_path.is_file():
@@ -462,7 +469,7 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
                 typer.echo(f"warning[claudecli-backup]: {entry.name}: {exc}", err=True)
         cached = previous.get("sidecars", {}).get(folder.name, {})
         sidecars = state["sidecars"][folder.name] = {}
-        for cid in sorted(current | observations.keys()):
+        for cid in sorted(current | observations.keys() | {cid for org, cid in renames if org == folder.name}):
             capture = folder / f"{cid}.json"
             info, warning = None, None
             if cid in current:
@@ -483,6 +490,7 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
     failures = 0
     for latest, folder, cid, info, eligible, warning, catalog_entry, capture_stamp in inputs:
         org = folder.name
+        rename = renames.get((org, cid))
         matches = [m for m in index[cid] if m[1].get("Organization") == org or
                    (not m[1].get("Organization") and len(scopes[cid]) == 1)]
         target = output / f"{cid} [{org}].md"
@@ -493,6 +501,7 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
             markdown=[[path.name, state["markdown"][path.name][0]] for path, _, _ in matches],
             conflict=not matches and os.path.lexists(target),
             catalog=catalog_entry,
+            rename=rename,
         )
         name = f"{org}/{cid}"
         version_dir = folder / "versions" / cid
@@ -508,19 +517,37 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
                 warnings.insert(0, warning)
             fresh = max((version(m[1].get("Updated", "")) for m in matches), default=0)
             result = dict(title=matches[0][2] if matches else "", status="deferred")
-            if selected:
-                try:
+            selected_time = selected[2]["updateTime"] if selected else 0
+            catalog_time = catalog_entry.get("updateTime") if isinstance(catalog_entry, dict) else 0
+            rename_time = rename["finishedAt"] if rename else 0
+            verified_title_time = selected_time if selected and selected[0].get("name") else 0
+            explicit = rename and rename_time >= max(verified_title_time, catalog_time if type(catalog_time) in (int, float) else 0)
+            try:
+                if explicit and len(matches) == 1 and selected_time <= fresh <= rename_time and fresh:
+                    path, _, old_title = matches[0]
+                    title = " ".join(rename["title"].split())
+                    result.update(title=title, file=path.name, source="rename-event", status="up-to-date")
+                    if old_title != title:
+                        original = path.read_bytes()
+                        replacement = conversation_renames.retitle_markdown(original, title)
+                        if replacement != original:
+                            if not dry_run:
+                                save_markdown(path, replacement, org, cid, original)
+                            result["status"] = "would-update" if dry_run else "done"
+                elif selected:
+                    if explicit:
+                        catalog_entry = dict(updateTime=rename_time, title=rename["title"])
                     result.update(publish(output, org, cid, selected, matches, dry_run, catalog_entry))
-                except (ValueError, TypeError, AttributeError, KeyError) as exc:
-                    result["status"] = "error"
-                    warnings.append(str(exc))
-                if latest > max(fresh, selected[2]["updateTime"]):
-                    if result["status"] == "up-to-date":
-                        result["status"] = "stale"
-                    result["reason"] = "Newer capture is incomplete or ambiguous."
-            elif warnings:
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
                 result["status"] = "error"
-            elif not fresh or latest > fresh:
+                warnings.append(str(exc))
+            if latest > max(fresh, selected_time) and (selected or result["status"] != "deferred"):
+                if result["status"] == "up-to-date":
+                    result["status"] = "stale"
+                result["reason"] = "Newer capture is incomplete or ambiguous."
+            if not selected and warnings and result["status"] == "deferred":
+                result["status"] = "error"
+            elif result["status"] == "deferred" and (not fresh or latest > fresh):
                 result["reason"] = "No complete Claude reply captured."
             reusable = not warnings and result["status"] in {"up-to-date", "stale", "deferred", "held"}
             if result.get("warning"):
@@ -534,7 +561,7 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
             row = dict(organizationId=org, conversationId=cid, updated=stamp(latest) if latest else None, **result)
             if reusable:
                 state["chats"][name] = [key, history, row, severity]
-            if row["status"] == "done" and not warnings:
+            if row["status"] == "done" and selected and not warnings:
                 # Cache the state after publication so the next run can skip this snapshot.
                 path = output / row["file"]
                 try:

@@ -56,6 +56,8 @@ from archive.backupwhatsapp import CDPPage, cdp_http_base
 import chatgpt_streams
 from chatgpt_streams import ROOT, captured_turns, replay_branch
 from conversation_backup_cache import cache_version, cached_file, file_stamp, load_cache
+import conversation_renames
+from conversation_renames import retitle_markdown
 import sanand_observability as obs
 
 app = typer.Typer(add_completion=False, help=__doc__)
@@ -241,21 +243,6 @@ def markdown_blocks(version: tuple[float | None, bool], source_time: float, *, n
 
 def markdown_stem(title: str, cid: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]+", " ", title).strip() or cid
-
-
-def retitle_markdown(data: bytes, title: str) -> bytes:
-    """Change only the title in recognized frontmatter or the legacy export heading."""
-    if data.removeprefix(b"\xef\xbb\xbf").startswith((b"---\n", b"---\r\n")):
-        header = re.split(rb"\r?\n---(?:\r?\n|$)", data, maxsplit=1)[0]
-        match = re.search(rb"^title: [^\r\n]*", header, re.M)
-        line = f"title: {encoded(title)}".encode()
-    else:
-        match = re.match(rb"(?:\xef\xbb\xbf)?(# [^\r\n]*)", data)
-        line = f"# {' '.join(title.splitlines())}".encode()
-        if match:
-            start, end = match.span(1)
-            return data[:start] + line + data[end:]
-    return data[:match.start()] + line + data[match.end():] if match else data
 
 
 def publish_markdown(canonical: Path, cid: str, title: str, directory: Path, index: dict, previous: dict,
@@ -452,19 +439,36 @@ def complete_window(head: dict, messages: list[dict]) -> dict:
     return dict(head, messages=messages, page_info=dict(has_previous_page=False, has_next_page=False))
 
 
-def join_window(previous: list[dict], head: dict) -> dict | None:
+def transcript_records(messages: list[dict]) -> list[dict]:
+    # Across tree and paginated responses, ignore only records that renderSnapshot always skips.
+    return [
+        m for m in messages
+        if not (m.get("metadata") or {}).get("is_visually_hidden_from_conversation") and
+        not (m.get("author", {}).get("role") == "tool" and m.get("channel") != "final")
+    ]
+
+
+def same_records(old: list[dict], new: list[dict], *, overlap: bool = False) -> bool:
+    return len(old) == len(new) and all(same_message(a, b, overlap=overlap) for a, b in zip(old, new))
+
+
+def join_window(previous: list[dict], head: dict, messages: list[dict], *, tree: bool) -> list[dict] | None:
     """Fill the missing beginning only when the new window includes the old tip."""
-    messages = head["messages"]
-    ids = [m["id"] for m in messages]
-    start = next((i for i, m in enumerate(previous) if m["id"] == ids[0]), 0)
-    if not start or len(ids) <= len(previous) - start:
+    positions = {m["id"]: i for i, m in enumerate(messages)}
+    start = next((i for i, m in enumerate(previous) if m["id"] == messages[0]["id"]), 0)
+    end = positions.get(previous[-1]["id"], len(messages))
+    if not start or end >= len(messages) - 1 or len(positions) != len(messages):
         return None
-    if (len(set(ids)) != len(ids) or set(ids).intersection(m["id"] for m in previous[:start]) or
-        not all(same_message(old, new, overlap=True) for old, new in zip(previous[start:], messages))):
+    if any(m["id"] in positions for m in previous[:start]):
+        return None
+    old, new = previous[start:], messages[:end + 1]
+    if tree:
+        old, new = transcript_records(old), transcript_records(new)
+    if not old or not same_records(old, new, overlap=True):
         return None
     combined = previous[:start] + messages
     if not unfinished_snapshot(combined, head["current_node"]):
-        return complete_window(head, combined)
+        return combined
     return None
 
 
@@ -474,12 +478,15 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
     """Reconstruct an active branch from cursor chains or a verified overlap."""
     base_pattern = rf"/backend-api/conversations?/{cid}"
     bases = [obs for obs in observations if re.fullmatch(base_pattern, obs["path"])]
-    dated = [obs for obs in bases if type(obs.get("updateTime")) in (int, float) and
-             math.isfinite(obs["updateTime"]) and obs["updateTime"] > 0 and
-             obs["updateTime"] >= source_time and obs["updateTime"] + 1 >= update]
-    if not dated:
+    dated = defaultdict(list)
+    for obs in bases:
+        stamp = obs.get("updateTime")
+        if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0 and stamp >= source_time:
+            dated[stamp].append(obs)
+    latest = max(dated, default=0)
+    if not latest or latest + 1 < update:
         return None, None, {}
-    newest = max(dated, key=lambda obs: (obs["updateTime"], obs["startedAt"]))
+    newest = max(dated[latest], key=lambda obs: obs["startedAt"])
 
     def standard_query(obs):
         return set(obs["queryKeys"]) == obs["query"].keys() and not obs["query"].keys() - {"num_turns", "include_has_versions"}
@@ -508,7 +515,7 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
     def agrees_with_other_heads(head, *, partial):
         return all(
             same_head(valid_head(obs, partial=partial), head)
-            for obs in dated if obs["updateTime"] == newest["updateTime"] and standard_query(obs)
+            for obs in dated[head["update_time"]] if standard_query(obs)
         )
 
     if newest.get("coverage") in {"tree", "branch"}:
@@ -528,12 +535,20 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
 
     def visit(anchor, base):
         # A new base request in this tab may switch versions, even for the same conversation.
-        visit_end = min((other["startedAt"] for other in bases if other is not anchor and
-                         other["tabId"] == anchor["tabId"] and other["startedAt"] >= anchor["startedAt"]), default=math.inf)
+        later = sorted((other for other in bases if other is not anchor and other["tabId"] == anchor["tabId"] and
+                        other["startedAt"] >= anchor["startedAt"]), key=lambda other: other["startedAt"])
+
+        def visit_end(through):
+            # An equivalent base refetch can overlap a base response or a linked older page.
+            return next((other["startedAt"] for other in later if not (
+                other["startedAt"] < through and other["path"] == anchor["path"] and
+                other["query"] == anchor["query"] and standard_query(other) and same_head(valid_head(other), base)
+            )), math.inf)
+
         pages = defaultdict(list)
         for obs in observations:
             if (obs["path"] == f"{anchor['path']}/messages" and obs["tabId"] == anchor["tabId"] and
-                anchor["finishedAt"] <= obs["startedAt"] <= obs["finishedAt"] < visit_end and
+                anchor["finishedAt"] <= obs["startedAt"] and
                 set(obs["queryKeys"]) == obs["query"].keys() and
                 {key: val for key, val in obs["query"].items() if key != "before"} == anchor["query"] and
                 isinstance(obs["query"].get("before"), str)):
@@ -543,16 +558,18 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
         finished = anchor["finishedAt"]
         while windows[-1]["page_info"]["has_previous_page"]:
             cursor = windows[-1]["page_info"]["start_cursor"]
-            options = [p for p in pages[cursor] if p["startedAt"] >= finished]
+            boundary = visit_end(finished)
+            options = [p for p in pages[cursor] if finished <= p["startedAt"] < boundary and
+                       p["finishedAt"] < visit_end(p["finishedAt"])]
             gap = dict(kind="older-page", savedPages=len(windows) - 1, beforeMessageId=cursor)
             if not options:
-                return None, dict(gap, missingPagesAtLeast=1)
-            if len({p["hash"] for p in options}) != 1:
-                return None, dict(gap, kind="page-conflict")
-            obs = min(options, key=lambda p: p["finishedAt"])
+                gap["missingPagesAtLeast"] = 1
+                break
+            obs, *repeats = sorted(options, key=lambda p: p["finishedAt"])
             page = load_window(obs, older=True)
             if (not page or page.get("current_node") not in (None, base["current_node"]) or
-                page.get("update_time") not in (None, base["update_time"])):
+                page.get("update_time") not in (None, base["update_time"]) or
+                any(not same_head(load_window(repeat, older=True), page) for repeat in repeats)):
                 return None, dict(gap, kind="page-conflict")
             ids = {m["id"] for m in page["messages"]}
             if len(ids) != len(page["messages"]) or ids & seen:
@@ -560,42 +577,68 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
             seen.update(ids)
             windows.append(page)
             finished = obs["finishedAt"]
+        else:
+            gap = {}
         messages = [m for page in reversed(windows) for m in page["messages"]]
         if len(seen) != len(messages) or unfinished_snapshot(messages, base["current_node"]):
             return None, dict(kind="page-conflict", savedPages=len(windows) - 1)
-        return messages, {}
+        return messages, gap
 
-    def assemble(head, anchors, before):
+    tree = "mapping" in previous
+
+    def assemble(head, before):
         recovered = None
         best_gap = {}
+        partials = []
         before_ids = {m["id"] for m in before}
-        for anchor in anchors:
-            if anchor["updateTime"] != head["update_time"] or not standard_query(anchor):
+        visible_before = transcript_records(before) if tree else []
+        visible_ids = {m["id"] for m in visible_before}
+        for anchor in dated[head["update_time"]]:
+            if not standard_query(anchor):
                 continue
             base = valid_head(anchor)
             # The same window may be served again with different advisory URL metadata.
             if not same_head(base, head):
                 continue
             messages, gap = visit(anchor, base)
-            if not messages:
+            if gap:
                 if (gap["savedPages"], gap["kind"] == "page-conflict") > (
                     best_gap.get("savedPages", -1), best_gap.get("kind") == "page-conflict"
                 ):
                     best_gap = gap
+                if messages and gap["savedPages"]:
+                    partials.append(messages)
                 continue
             shared = [m for m in messages if m["id"] in before_ids]
-            if len(shared) != len(before) or not all(same_message(a, b) for a, b in zip(before, shared)):
-                return None, "Complete pages conflict with the accepted snapshot", dict(kind="page-conflict")
+            if not same_records(before, shared):
+                # Compare the transcript too when the tree and list expose different internal records.
+                shared = [m for m in transcript_records(messages) if m["id"] in visible_ids] if tree else []
+                if not visible_before or not same_records(visible_before, shared, overlap=True):
+                    return None, "Complete pages conflict with the accepted snapshot", dict(kind="page-conflict"), []
             if recovered and recovered != messages:
-                return None, "Conflicting older pages for the same snapshot", dict(kind="page-conflict")
+                return None, "Conflicting older pages for the same snapshot", dict(kind="page-conflict"), []
             recovered = messages
-        return recovered, None, best_gap
+        return recovered, None, best_gap, partials
+
+    def extend(head, before, partials):
+        if joined := join_window(before, head, head["messages"], tree=tree):
+            return joined
+        recovered = None
+        for messages in partials:
+            if not (joined := join_window(before, head, messages, tree=tree)):
+                continue
+            if recovered:
+                old, new = (transcript_records(recovered), transcript_records(joined)) if tree else (recovered, joined)
+                if not same_records(old, new, overlap=True):
+                    return None
+            recovered = joined
+        return recovered
 
     head = valid_head(newest)
     if not head:
         return None, None, {}
     before = raw_messages(previous, complete=previous_complete)
-    recovered, reason, gap = assemble(head, dated, before)
+    recovered, reason, gap, partials = assemble(head, before)
     if recovered:
         return complete_window(head, recovered), "cursor-pages", {}
     if reason:
@@ -604,11 +647,25 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
         return None, "No complete, consistent cursor chain in the saved pages", gap
     # Reuse an earlier visit only after proving its chain independently.
     if not previous_complete:
-        earlier = [obs for obs in bases if obs.get("updateTime") == source_time]
-        before, _, _ = assemble(previous, earlier, before)
-    if before:
-        if joined := join_window(before, head):
-            return joined, "overlap", {}
+        before, _, _, _ = assemble(previous, before)
+    if not before:
+        return None, "No complete, consistent cursor chain in the saved pages", gap
+    if joined := extend(head, before, partials):
+        return complete_window(head, joined), "overlap", {}
+
+    # A saved intermediate visit can bridge the gap even after the latest window has moved past the old tip.
+    for stamp in sorted(dated):
+        if not source_time < stamp < latest:
+            continue
+        anchor = max(dated[stamp], key=lambda obs: obs["startedAt"])
+        if not standard_query(anchor) or not (middle := valid_head(anchor)) or not agrees_with_other_heads(middle, partial=True):
+            continue
+        recovered, reason, _, saved = assemble(middle, before)
+        if reason or not (bridged := recovered or extend(middle, before, saved)):
+            continue
+        before = bridged
+        if joined := extend(head, before, partials):
+            return complete_window(head, joined), "overlap", {}
     return None, "No complete, consistent cursor chain in the saved pages", gap
 
 
@@ -640,7 +697,7 @@ def snapshot_attempts(events_dir: Path) -> dict:
 
 BACKUP_ACTIONS = {
     "reopen": "Open or reload the chat to capture its current messages.",
-    "scroll": "Open the chat and scroll upward to load older messages.",
+    "scroll": "Scroll up to load older messages, then rerun backup.",
     "429": "The last fetch was rate-limited. Wait, then reopen one chat at a time.",
     "wait": "Let the reply finish, including any images, then reload if needed.",
     "check": "See the warning or use --verbose --format jsonl for details.",
@@ -750,10 +807,10 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
         title = entry.get("title") if isinstance(entry, dict) else None
         if isinstance(title, str) and title.strip():
             catalog_titles[cid] = title
-    version = cache_version(Path(__file__), Path(chatgpt_streams.__file__),
+    version = cache_version(Path(__file__), Path(chatgpt_streams.__file__), Path(conversation_renames.__file__),
                             CONVERTER, CONVERTER.with_name("scraper-format.js"))
     previous = load_cache(cache_path, version)
-    current = dict(version=version, markdown={}, streams={}, observations={}, chats={})
+    current = dict(version=version, markdown={}, streams={}, observations={}, renames={}, chats={})
     index = {
         path: cached_file(path, previous.get("markdown", {}), current["markdown"], markdown_owner)
         for path in sorted(markdown_dir.glob("*.md"))
@@ -763,6 +820,9 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
         owned[owner].append(path)
     paths = {p.stem: p for p in raw_dir.glob("*.json") if re.fullmatch(UUID_PATTERN, p.stem)}
     turns = captured_turns(raw_dir / "events", previous.get("streams", {}), current["streams"])
+    renames = {cid: rename for (_, cid), rename in conversation_renames.captured_renames(
+        raw_dir / "events", "chatgpt", previous.get("renames", {}), current["renames"]
+    ).items()}
     observations, observation_stamps = snapshot_observations(
         raw_dir, previous.get("observations", {}), current["observations"]
     )
@@ -771,11 +831,12 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
     label_width = len("would-update" if dry_run else "missing")
     failures = 0
     with tempfile.TemporaryDirectory(prefix="chatgpt-render-") as tmp, snapshot_renderer(Path(tmp)) as render_snapshot:
-        for cid in sorted(paths.keys() | catalog_times.keys() | turns.keys()):
+        for cid in sorted(paths.keys() | catalog_times.keys() | turns.keys() | renames.keys()):
             path = paths.get(cid)
             matches = owned[cid]
             message = dict(conversationId=cid)
             catalog_title = catalog_titles.get(cid)
+            rename = renames.get(cid)
             title = catalog_title or (matches[0].stem if matches else "—")
             pending_label = "part"
             update = latest_update = catalog_times.get(cid, 0)
@@ -786,7 +847,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                                for obs in seen_snapshots):
                 attempt = None
             versions_dir = raw_dir / "versions" / cid
-            key = [update, catalog_title, None if path is None else
+            key = [update, catalog_title, rename, None if path is None else
                    [file_stamp(path), file_stamp(path.with_suffix(".backup.json"))],
                    [[p.name, current["markdown"][p.name][0]] for p in matches],
                    [list(turn.signature) for turn in known_turns], attempt]
@@ -865,10 +926,34 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                             ready = replay = True
                         elif not gap:
                             gap = stream_gap
-                    if status == "missing" and not replay and update and any(t is not None and t >= update - .001 for t, _ in versions):
-                        current["chats"][cid] = [key, page_dependencies, None]
-                        continue
-                    if not ready:
+                    native_title = value.get("title")
+                    title_time = source_time if (
+                        isinstance(native_title, str) and native_title.strip() and type(source_time) in (int, float)
+                    ) else 0
+                    metadata_title = catalog_title if catalog_title and update >= title_time else None
+                    metadata_time = update if metadata_title else 0
+                    if rename and rename["finishedAt"] / 1000 >= max(title_time or 0, update if catalog_title else 0):
+                        metadata_title, metadata_time = rename["title"], rename["finishedAt"] / 1000
+                    written = max((t for t, _ in versions), default=None) if all(t is not None for t, _ in versions) else None
+                    blocks = ready and any(markdown_blocks(v, source_time, native=not replay) for v in versions)
+                    if metadata_title:
+                        title = metadata_title
+                        if ready and title != native_title:
+                            value, data = dict(value, title=title), None
+                        if written is not None and metadata_time >= written and (not ready or (replay and blocks)):
+                            result = publish_markdown(matches[0], cid, title, markdown_dir, index, {}, source_time=written,
+                                                      rename_only=True, dry_run=dry_run)
+                            if result["changed"]:
+                                message["file"] = result["file"]
+                                message["renameStatus"] = "would-rename" if dry_run else "renamed"
+                    if (status == "missing" and not replay and (update or rename) and
+                        any(t is not None and t >= update - .001 for t, _ in versions)):
+                        if message.get("renameStatus"):
+                            status, ready = message.pop("renameStatus"), False
+                        else:
+                            current["chats"][cid] = [key, page_dependencies, None]
+                            continue
+                    if not ready and status not in {"renamed", "would-rename"}:
                         if attempt and gap and gap.get("kind") not in {"older-page", "page-conflict"}:
                             gap["lastFailedFetch"] = attempt[1]
                         elif not gap and attempt:
@@ -880,7 +965,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                             gap = dict(kind=kind)
                         message["gap"] = gap
                     if ready:
-                        if any(markdown_blocks(v, source_time, native=not replay) for v in versions):
+                        if blocks:
                             if replay:
                                 status = "up-to-date" if all(t is not None for t, _ in versions) else "replay-held"
                                 if status == "up-to-date" and not any(
@@ -889,8 +974,9 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                                     replay = False
                                     del message["sourceType"]
                             else:
+                                title_source = written if written is not None and metadata_time >= written else source_time
                                 result = publish_markdown(path, cid, value.get("title") or "", markdown_dir, index, {},
-                                                          source_time=source_time, rename_only=True, dry_run=dry_run)
+                                                          source_time=title_source, rename_only=True, dry_run=dry_run)
                                 if result["changed"]:
                                     status = "would-rename" if dry_run else "renamed"
                                     message["file"] = result["file"]
@@ -928,7 +1014,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
             if severity:
                 detail = " ".join(message[severity].splitlines())
                 print(f"{severity}[chatcli-backup]: {cid} {detail}", file=sys.stderr, flush=True)
-            if not (severity or verbose or (dry_run and status.startswith("would-"))):
+            if not (severity or verbose or (dry_run and (status.startswith("would-") or message.get("renameStatus")))):
                 continue
             if verbose:
                 if severity:
@@ -953,7 +1039,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                     actions.add(action)
                 print(f"{icon} {label:<{label_width}}\t{cid}\t{updated_at or '—'}\t{message['title']}", flush=True)
             elif not severity:
-                print(f"{cid}\t{status}\t{message.get('file', '')}", flush=True)
+                print(f"{cid}\t{message.get('renameStatus', status)}\t{message.get('file', '')}", flush=True)
     if actions:
         print()
         for action, meaning in BACKUP_ACTIONS.items():
