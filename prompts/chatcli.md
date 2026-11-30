@@ -1,5 +1,18 @@
 # chatcli
 
+## Scan pending conversations, 30 Nov 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=high
+-->
+
+`chatcli backup --sync --limit 10` should, after scanning all conversations, scan the pending conversations (🟡) that can be refreshed (latest first) by opening Edge on localhost:9222 and scrolling through the page.
+Make sure that it operates on the background without stealing focus (see devtools skill), is as efficient as possible (e.g. scrolling only up to the required point, etc.) and reports progress and outcome as it goes.
+`--limit` defaults to 10.
+
+<!-- codex resume 01a22cdb-54b5-7d00-90ec-448509de31de -->
+
 ## Reduce need to scroll, 30 Nov 2026
 
 <!--

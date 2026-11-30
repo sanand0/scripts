@@ -338,7 +338,7 @@ if (Get-ScheduledTask -TaskName Tailrun -ErrorAction SilentlyContinue) {
 No restart is required when updating tasks - they are run as sub-processes. Only restart if runner.py changes.
 Stop any manually launched runner, then run `Start-ScheduledTask -TaskName Tailrun`.
 Check `Get-ScheduledTaskInfo -TaskName Tailrun`, `tailscale serve status`, and <https://plutonium.tail87dc61.ts.net/tailrun/> from another tailnet device.
-S4U runs without a password or admin privileges. The separate home-directory shares remain on HTTPS port **8443**.
+S4U runs without a password or admin privileges. The home-directory share (`/~/`) is on the same HTTPS port **443** origin as Tailrun (checked 30 Nov 2026). Port **8443** is used by AI Chat Viewer (`~/code/ai-chat-viewer`).
 
 ## Google Workspace
 

@@ -1582,7 +1582,7 @@ def test_raw_backup_joins_new_window_to_proven_history(tmp_path, capsys, prefix)
         assert not output.exists()
 
 
-def test_raw_backup_reports_latest_failed_snapshot_http_status(tmp_path, capsys):
+def test_raw_backup_reports_latest_failed_snapshot_http_status(tmp_path, capsys, monkeypatch):
     raw, output = tmp_path / "raw", tmp_path / "md"
     cid = str(uuid4())
     events = raw / "events" / f"1-{uuid4()}"
@@ -1594,6 +1594,81 @@ def test_raw_backup_reports_latest_failed_snapshot_http_status(tmp_path, capsys)
     row = json.loads(capsys.readouterr().out)
     assert row["label"] == row["action"] == "429"
     assert row["gap"] == dict(kind="http", httpStatus=429)
+    monkeypatch.setattr(b.time, "time_ns", lambda: 32_000_000_000)
+    assert b.raw_backup(raw, output, True, "jsonl", sync=True) == 0
+    assert "Selected 0" in capsys.readouterr().err
+    monkeypatch.setattr(b.time, "time_ns", lambda: 332_000_000_000)
+    assert b.raw_backup(raw, output, True, "jsonl", sync=True) == 0
+    assert f"Would visit {cid}" in capsys.readouterr().err
+
+
+def test_raw_sync_selects_newest_pending_after_scanning_every_chat(tmp_path, monkeypatch, capsys):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    ids = sorted(str(uuid4()) for _ in range(3))
+    (raw / "catalog.json").write_text(b.encoded(dict(zip(ids, [30, 10, 20]))))
+    selected = []
+
+    async def sync(targets, check):
+        rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert [row["conversationId"] for row in rows] == ids
+        selected.extend(cid for cid, _ in targets)
+        cid = targets[0][0]
+        assert check(cid, 100) is None
+        snapshot = dict(conversation_id=cid, title="Recovered chat", update_time=30, current_node="m1",
+                        page_info=dict(has_previous_page=False, has_next_page=False),
+                        messages=[dict(id="m1", author=dict(role="user"),
+                                       content=dict(content_type="text", parts=["Recovered prompt"]))])
+        payload = b.encoded(snapshot)
+        (raw / f"{cid}.json").write_text(payload)
+        assert check(cid, 100) is None  # The sidecar commit has yet to arrive.
+        (raw / f"{cid}.backup.json").write_text(b.encoded(dict(
+            coverage="branch", hash=b.hashlib.sha256(payload.encode()).hexdigest(), updateTime=30)))
+        assert check(cid, 100)[0]["status"] == "created"
+        assert "Recovered prompt" in (tmp_path / "md" / "Recovered chat.md").read_text()
+
+    monkeypatch.setattr(b, "sync_pending", sync)
+    assert b.raw_backup(raw, tmp_path / "md", False, "jsonl", verbose=True, sync=True, limit=2) == 0
+    assert selected == [ids[0], ids[2]]
+    selected.clear()
+    assert b.raw_backup(raw, tmp_path / "md", True, "jsonl", sync=True, limit=2) == 0
+    assert selected == []
+
+
+@pytest.mark.parametrize("needs_history", [False, True])
+def test_sync_visit_stops_scrolling_after_validated_capture(needs_history, monkeypatch):
+    cid = str(uuid4())
+    scrolls = []
+    frames = []
+
+    class Page:
+        async def command(self, method, **kwargs):
+            if method == "Page.navigate":
+                assert kwargs["url"] == f"https://chatgpt.com/c/{cid}"
+            else:
+                assert method == "Page.captureScreenshot"
+                frames.append(kwargs["clip"])
+            return {}
+
+        async def evaluate(self, expression, arg, **kwargs):
+            if expression == b.SCROLL:
+                scrolls.append(arg["edge"])
+                return {}
+            return dict(ready=True, blocked=False, limited=False, missing=False, busy=False, failed=False)
+
+    async def sleep(_):
+        pass
+
+    pending = dict(status="deferred", gap=dict(kind="older-page", beforeMessageId="m1"))
+    results = [None]
+    if needs_history:
+        results += [(pending, 0), None]
+    results += [(dict(status="updated"), int(needs_history))]
+    remaining = iter(results)
+    monkeypatch.setattr(b.asyncio, "sleep", sleep)
+    assert asyncio.run(b.sync_visit(Page(), cid, lambda *_: next(remaining))) == "updated"
+    assert scrolls == (["top"] if needs_history else [])
+    assert len(frames) == len(scrolls)
 
 
 def test_raw_backup_renders_newer_retained_branch_beside_accepted_tree(tmp_path, capsys):

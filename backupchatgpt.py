@@ -51,6 +51,7 @@ from uuid import UUID
 
 import typer
 import websockets
+from websockets.exceptions import WebSocketException
 
 from archive.backupwhatsapp import CDPPage, cdp_http_base
 import chatgpt_streams
@@ -67,6 +68,8 @@ CONVERTER = Path(__file__).resolve().parent.parent / "chatgpt-to-markdown/chatgp
 SOURCES = ("chatgptscraper.js", "chatgpt-sidebar-scraper.js")
 UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 LOCAL_ACTIVITY_PATTERN = rf"local-activity:({UUID_PATTERN}):(0|[1-9][0-9]*)"
+NAVIGATION_INTERVAL = 10
+SYNC_RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000
 
 
 class IncompleteChat(ValueError):
@@ -721,6 +724,13 @@ def backup_action(status: str, pending: str, gap: dict) -> str | None:
     return None
 
 
+def sync_candidate(message: dict) -> bool:
+    gap = message.get("gap", {})
+    return (message["status"] in {"missing", "stale-capture", "deferred"} and
+            message.get("action") != "wait" and
+            gap.get("httpStatus", gap.get("lastFailedFetch", {}).get("httpStatus")) not in {401, 403, 404, 410})
+
+
 @contextmanager
 def snapshot_renderer(directory: Path):
     """Start one converter on demand and give each render the same timeout as before."""
@@ -786,7 +796,8 @@ def preserves_transcript(path: Path, rendered: bytes) -> bool:
 
 
 def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: str, *,
-               verbose: bool = False, cache_path: Path | None = None) -> int:
+               verbose: bool = False, cache_path: Path | None = None,
+               sync: bool = False, limit: int = 10) -> int:
     if not raw_dir.is_dir():
         raise ValueError(f"Raw capture directory is missing: {raw_dir}")
     if raw_dir.resolve() == markdown_dir.resolve():
@@ -823,6 +834,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
     renames = {cid: rename for (_, cid), rename in conversation_renames.captured_renames(
         raw_dir / "events", "chatgpt", previous.get("renames", {}), current["renames"]
     ).items()}
+    observation_dir = raw_dir / "observations"
+    observation_stamp = file_stamp(observation_dir) if sync else None
     observations, observation_stamps = snapshot_observations(
         raw_dir, previous.get("observations", {}), current["observations"]
     )
@@ -831,7 +844,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
     label_width = len("would-update" if dry_run else "missing")
     failures = 0
     with tempfile.TemporaryDirectory(prefix="chatgpt-render-") as tmp, snapshot_renderer(Path(tmp)) as render_snapshot:
-        for cid in sorted(paths.keys() | catalog_times.keys() | turns.keys() | renames.keys()):
+        def scan(cid, *, refreshed=False):
+            nonlocal failures
             path = paths.get(cid)
             matches = owned[cid]
             message = dict(conversationId=cid)
@@ -858,7 +872,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
             )):
                 current["chats"][cid] = [key, saved_pages, saved_result]
                 if saved_result is None:
-                    continue
+                    return dict(status="up-to-date"), latest_update, title
                 message, replay, latest_update, title, pending_label = saved_result
                 status = message["status"]
             else:
@@ -952,7 +966,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                             status, ready = message.pop("renameStatus"), False
                         else:
                             current["chats"][cid] = [key, page_dependencies, None]
-                            continue
+                            return dict(status="up-to-date"), latest_update, title
                     if not ready and status not in {"renamed", "would-rename"}:
                         if attempt and gap and gap.get("kind") not in {"older-page", "page-conflict"}:
                             gap["lastFailedFetch"] = attempt[1]
@@ -1010,12 +1024,19 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                     message["action"] = action
                 if status in {"up-to-date", "unknown-markdown-version", "deferred", "missing", "stale-capture", "replay-held"}:
                     current["chats"][cid] = [key, page_dependencies, [message, replay, latest_update, title, pending_label]]
+            if sync and not dry_run and "file" in message:
+                owned[cid] = [p for p, owner in index.items() if owner == cid]
+                for p in owned[cid]:
+                    current["markdown"][p.name] = [file_stamp(p), cid]
+            result = message, latest_update, title
+            if refreshed and sync_candidate(message):
+                return result  # Report a pending outcome once when this visit ends.
             severity = "error" if "error" in message else "warning" if "warning" in message else None
             if severity:
                 detail = " ".join(message[severity].splitlines())
                 print(f"{severity}[chatcli-backup]: {cid} {detail}", file=sys.stderr, flush=True)
             if not (severity or verbose or (dry_run and (status.startswith("would-") or message.get("renameStatus")))):
-                continue
+                return result
             if verbose:
                 if severity:
                     icon, label = "🔴", "check"
@@ -1040,6 +1061,63 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                 print(f"{icon} {label:<{label_width}}\t{cid}\t{updated_at or '—'}\t{message['title']}", flush=True)
             elif not severity:
                 print(f"{cid}\t{message.get('renameStatus', status)}\t{message.get('file', '')}", flush=True)
+            return result
+
+        def capture_state(cid):
+            path = raw_dir / f"{cid}.json"
+            return file_stamp(path), file_stamp(path.with_suffix(".backup.json")), len(observations[cid])
+
+        def check(cid, visited_at):
+            nonlocal observation_stamp
+            stamp = file_stamp(observation_dir)
+            if stamp != observation_stamp:
+                for path in observation_dir.glob("*.json"):
+                    if path.name in current["observations"]:
+                        continue
+                    try:
+                        obs = cached_file(path, {}, current["observations"], read_observation)
+                    except OSError:
+                        continue
+                    if obs:
+                        observations[obs["id"]].append(obs)
+                        observation_stamps[obs["id"]].append([path.name, current["observations"][path.name][0]])
+                observation_stamp = stamp
+            state = capture_state(cid)
+            if state == checked[cid]:
+                return None
+            if state[0] is not None:
+                paths[cid] = raw_dir / f"{cid}.json"
+                # The extension commits the data and sidecar separately.
+                if state[:2] != checked[cid][:2]:
+                    try:
+                        raw_snapshot(paths[cid])
+                    except (OSError, ValueError):
+                        return None
+            checked[cid] = state
+            message, _, _ = scan(cid, refreshed=True)
+            pages = {obs["query"].get("before") for obs in observations[cid]
+                     if obs["startedAt"] >= visited_at and obs["path"].endswith("/messages")}
+            return message, len(pages)
+
+        ids = paths.keys() | catalog_times.keys() | turns.keys() | renames.keys()
+        if sync:
+            sync_log(f"Scanning {len(ids)} local conversations")
+        pending = []
+        retry_before = time.time_ns() // 1_000_000 - SYNC_RATE_LIMIT_COOLDOWN_MS
+        for cid in sorted(ids):
+            message, updated, title = scan(cid)
+            if (sync and sync_candidate(message) and
+                (message.get("action") != "429" or attempts[cid][0] <= retry_before)):
+                pending.append((updated, cid, " ".join(title.split())))
+        if sync:
+            selected = [(cid, title) for _, cid, title in sorted(pending, key=lambda chat: (-chat[0], chat[1]))[:limit]]
+            sync_log(f"Scanned {len(ids)} conversations. Selected {len(selected)} of {len(pending)} refreshable pending")
+            if dry_run:
+                for cid, title in selected:
+                    sync_log(f"Would visit {cid} {title}")
+            elif selected:
+                checked = {cid: capture_state(cid) for cid, _ in selected}
+                asyncio.run(sync_pending(selected, check))
     if actions:
         print()
         for action, meaning in BACKUP_ACTIONS.items():
@@ -1143,7 +1221,7 @@ async def inject(page: CDPPage) -> None:
 
 
 @asynccontextmanager
-async def owned_page(cdp_url: str):
+async def owned_page(cdp_url: str, *, inspect=True):
     def version():
         with urlopen(cdp_http_base(cdp_url) + "/json/version", timeout=5) as response:
             return json.load(response)
@@ -1157,6 +1235,7 @@ async def owned_page(cdp_url: str):
         browser = CDPPage(socket, "", info["Browser"])
         target = (await browser.command("Target.createTarget", url="about:blank", background=True))["targetId"]
         page = None
+        keep = False
         try:
             # Attach only our target. No activation, focus emulation, or ownership of user tabs.
             def target_socket():
@@ -1165,12 +1244,13 @@ async def owned_page(cdp_url: str):
             async with websockets.connect(await asyncio.to_thread(target_socket), max_size=None, open_timeout=10) as page_socket:
                 page = CDPPage(page_socket, "", info["Browser"])
                 yield page
-                page.backup_keep_open = getattr(page, "backup_keep_open", False) or await page.evaluate(f"() => ({GENERATION_ACTIVE})")
+                if inspect:
+                    keep = getattr(page, "backup_keep_open", False) or await page.evaluate(f"() => ({GENERATION_ACTIVE})")
         except BaseException:
-            retain_page(page, target)
+            keep = inspect
             raise
-        else:
-            if getattr(page, "backup_keep_open", False):
+        finally:
+            if keep:
                 retain_page(page, target)
             else:
                 await browser.command("Target.closeTarget", targetId=target)
@@ -1188,7 +1268,7 @@ def retain_page(page, target):
 async def navigate(page: CDPPage, url: str, conversation: bool = False) -> None:
     started = time.monotonic()
     page_event(page, "navigation_start", dict(url=url))
-    await asyncio.sleep(max(0, 10 - (time.monotonic() - getattr(page, "last_navigation", 0))))
+    await asyncio.sleep(max(0, NAVIGATION_INTERVAL - (time.monotonic() - getattr(page, "last_navigation", 0))))
     page.last_navigation = time.monotonic()
     result = await page.command("Page.navigate", url=url)
     if result.get("errorText"):
@@ -1271,11 +1351,91 @@ SCROLL = r'''({sidebar, reset, direction, edge}) => {
   if (!e?.isConnected) throw Error('Scroll container disappeared');
   const before = e.scrollTop;
   if (edge === 'bottom') e.scrollTop = e.scrollHeight;
+  if (edge === 'top') e.scrollTop = 0;
   if (direction) e.scrollTop += direction * Math.max(1,e.clientHeight*0.65);
   return {top:e.scrollTop,height:e.scrollHeight,viewport:e.clientHeight,before,
     container:{tag:e.tagName,id:e.id},
     boundary:direction<0 ? e.scrollTop<=1 : e.scrollTop+e.clientHeight>=e.scrollHeight-2};
 }'''
+
+
+SYNC_STATE = '''cid => {
+  const path = new RegExp('^/backend-api/conversations?/' + cid + '(?:/messages)?$');
+  const failures = performance.getEntriesByType('resource')
+    .filter(r => r.responseStatus >= 400 && path.test(new URL(r.name).pathname)).map(r => r.responseStatus);
+  const alert = [...document.querySelectorAll('[role="alert"]')].map(n => n.textContent).join(' ');
+  return {
+    ready: location.origin === 'https://chatgpt.com' && location.pathname.endsWith('/c/' + cid) &&
+      !!document.querySelector('main [data-user-message-bubble],main [data-message-author-role],main [data-markdown-text-style]'),
+    busy: GENERATION_ACTIVE,
+    blocked: location.pathname.includes('/auth/') || failures.includes(401) || failures.includes(403) ||
+      !!document.querySelector('[data-testid="login-button"],#challenge-running,#challenge-stage,iframe[src*="challenges.cloudflare.com"]'),
+    limited: failures.includes(429) || /Too many requests|Rate limit|Try again later/i.test(alert),
+    missing: failures.includes(404) || failures.includes(410) || /Conversation not found|You do not have access/i.test(alert),
+    failed: failures.some(status => status >= 500),
+  };
+}'''.replace('GENERATION_ACTIVE', GENERATION_ACTIVE)
+
+
+def sync_log(message: str) -> None:
+    print(f"Sync: {message}", file=sys.stderr, flush=True)
+
+
+async def sync_visit(page: CDPPage, cid: str, check) -> str:
+    """Let the extension capture native history, stopping once publication is proven."""
+    await asyncio.sleep(max(0, NAVIGATION_INTERVAL - (time.monotonic() - getattr(page, "last_navigation", 0))))
+    visited_at = time.time_ns() // 1_000_000
+    if (fresh := check(cid, visited_at)) and not sync_candidate(fresh[0]):
+        return fresh[0]["status"]
+    page.last_navigation = time.monotonic()
+    url = f"https://chatgpt.com/c/{cid}"
+    result = await page.command("Page.navigate", url=url, timeout=20)
+    if result.get("errorText"):
+        return f"navigation failed ({result['errorText']})"
+    pages = 0
+    scrolled_at = -1
+    gap = fresh[0].get("gap", {}) if fresh else {}
+    deadline = time.monotonic() + 20
+    await asyncio.sleep(0.4)
+    while time.monotonic() < deadline:
+        if fresh := check(cid, visited_at):
+            message, captured_pages = fresh
+            if not sync_candidate(message):
+                return message["status"]
+            gap = message.get("gap", {})
+            if captured_pages > pages:
+                pages = captured_pages
+                deadline = time.monotonic() + 20
+                sync_log(f"{cid} captured {pages} older page(s); checking for overlap")
+        state = await page.evaluate(SYNC_STATE, cid, timeout=5)
+        if state["limited"] or state["blocked"]:
+            reason = "rate limited" if state["limited"] else "sign-in or browser challenge required"
+            raise RuntimeError(f"ChatGPT {reason}; stopping sync")
+        if state["missing"] or state["busy"] or state["failed"]:
+            return "conversation unavailable" if state["missing"] else "reply in progress" if state["busy"] else "server error"
+        if state["ready"] and scrolled_at != pages and gap.get("beforeMessageId"):
+            sync_log(f"{cid} scrolling up to load older messages")
+            await page.evaluate(SCROLL, dict(sidebar=False, reset=True, direction=0, edge="top"), timeout=5)
+            # A hidden Edge tab defers scroll and intersection events until a frame.
+            # Force one frame on this target while leaving the tab hidden and unfocused.
+            await page.command("Page.captureScreenshot", clip=dict(x=0, y=0, width=1, height=1, scale=1), timeout=5)
+            scrolled_at = pages
+            deadline = time.monotonic() + 20
+        await asyncio.sleep(0.4)
+    return "older history still pending" if scrolled_at >= 0 else "no usable capture arrived"
+
+
+async def sync_pending(targets: list[tuple[str, str]], check) -> None:
+    refreshed = attempted = 0
+    try:
+        async with owned_page("http://localhost:9222", inspect=False) as page:
+            for attempted, (cid, title) in enumerate(targets, 1):
+                sync_log(f"[{attempted}/{len(targets)}] Opening {cid} {title}")
+                outcome = await sync_visit(page, cid, check)
+                refreshed += outcome in {"created", "updated", "up-to-date", "renamed"}
+                sync_log(f"[{attempted}/{len(targets)}] {cid} {outcome}")
+    finally:
+        sync_log(f"{refreshed} refreshed, {attempted - refreshed} unresolved, {len(targets) - attempted} unvisited")
 
 
 async def sweep(page, sidebar: bool, direction: int, max_steps: int, checkpoint=None, anchor_previous=None) -> dict:
@@ -1698,11 +1858,14 @@ def backup_raw(
     dry_run: bool = typer.Option(False, help="Show proposed changes without publishing."),
     format: str = typer.Option("text", help="Output format: text (TSV) or jsonl."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show each chat’s status, ID, UTC update, title, and any action needed."),
+    sync: bool = typer.Option(False, "--sync", help="After the local scan, refresh pending conversations in background Edge on localhost:9222."),
+    limit: int = typer.Option(10, "--limit", "-n", min=1, help="Maximum pending conversations to visit with --sync, newest first."),
 ):
     """Update Markdown from local ChatGPT snapshots and completed generation streams.
 
     Examples:
-      chatcli backup --dry-run
+      chatcli backup --sync --limit 10
+      chatcli backup --sync --dry-run
       chatcli backup --verbose --format jsonl | jaq .
       chatcli backup --markdown-dir /tmp/chatgpt-preview
     """
@@ -1714,14 +1877,15 @@ def backup_raw(
         lock_dir = Path.home() / ".cache/sanand-scripts/backupchatgpt"
         scope = digest([str(raw_dir.resolve()), str(markdown_dir.resolve())])
         cache_path = lock_dir / f"raw-{scope}.json"
+        options = dict(verbose=verbose, cache_path=cache_path, sync=sync, limit=limit)
         if dry_run:
-            failed = raw_backup(raw_dir, markdown_dir, True, format, verbose=verbose, cache_path=cache_path)
+            failed = raw_backup(raw_dir, markdown_dir, True, format, **options)
         else:
             lock_dir.mkdir(parents=True, exist_ok=True)
             with (lock_dir / "run.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                failed = raw_backup(raw_dir, markdown_dir, False, format, verbose=verbose, cache_path=cache_path)
-    except (OSError, ValueError) as exc:
+                failed = raw_backup(raw_dir, markdown_dir, False, format, **options)
+    except (OSError, ValueError, RuntimeError, WebSocketException) as exc:
         print(f"error[chatcli-backup]: {exc}", file=sys.stderr)
         raise typer.Exit(1) from exc
     if failed:
