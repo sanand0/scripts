@@ -2,6 +2,20 @@
 
 Prompts for setup.{fish,bash}.
 
+## Super+0 to Mute Google Meet, 30 Nov 2026
+
+<!-- Google Meet Toggle Setup: https://chatgpt.com/c/6b0d2916-a0d0-83ec-8d0c-e1bde7d7908d (Mon 30 Nov 2026, 3:44 PM SGT) -->
+
+On @LocalMCP2 / @Remote Desktop Commander - graphene - I'd like Super+0 to find the Google Meet window that's open (~/code/scripts/edge or something might help) and mute or unmute it as a toggle. How would I do this with the least changes, least effort, and as "natively" as possible?
+
+---
+
+The trouble with the native GNOME microphone toggle, I think, is that Google Meet automatically mutes itself after a minute or so when it doesn't hear audio and I need to unmute it explicitly. Can you check that by opening a new Google Meet session? Or give me a command I can run on the CLI to mute at a Gnome level and I'll test it?
+
+---
+
+Let's go with the Edge approach. See how (in ~/code/scripts/) I have set up shortcut keys on @LocalMCP2 and implement this for me.
+
 ## Set up tailscale ssh and tmux on graphene, 29 Nov 2026
 
 <!-- Configure Graphene SSH tmux: https://chatgpt.com/c/6b0bf51e-02ac-83ec-96e5-f4be2c5982d7 -->
