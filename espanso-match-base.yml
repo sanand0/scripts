@@ -1,14 +1,9 @@
 # espanso match file
-
-# For a complete introduction, visit the official docs at: https://espanso.org/docs/
-
-# You can use this file to define the base matches (aka snippets)
-# that will be available in every application when using espanso.
-
-# Matches are substitution rules: when you type the "trigger" string
-# it gets replaced by the "replace" string.
-
 # yaml-language-server: $schema=https://raw.githubusercontent.com/espanso/espanso/dev/schemas/match.schema.json
+
+# Docs: https://espanso.org/docs/
+# Typing "trigger" inserts the "replace" string.
+# `espanso restart` reloads config.
 
 matches:
   # Simple text replacement
@@ -34,6 +29,8 @@ matches:
       Anand
   - trigger: "-fyi "
     replace: "FYI - no response required. "
+  - trigger: "-captions"
+    replace: "~/Documents/data/anand-chrome-tools/meetcaptions/"
 
   # NOTE: espanso uses YAML to define matches, so pay attention to the indentation!
   # But matches can also be dynamic:
