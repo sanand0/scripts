@@ -466,6 +466,23 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 # Restart mcpserver if running; it uses dev.sh and gets the same adb access.
 ```
 
+## Play Android phone audio on Linux and share it in Google Meet
+
+Pair and connect the phone in Settings → Bluetooth. Enable Media audio and Phone calls on the phone if available.
+
+```bash
+phoneaudio connect # Connect phone → laptop audio if needed.
+# Start music or a call on your phone. Select the laptop as the Bluetooth device.
+phoneaudio toggle  # Toggle phone → meeting audio.
+phoneaudio status  # Check both audio paths.
+```
+
+In Meet or Teams, select **Mic + Phone** as the microphone and your normal headphones as the speakers. If phone → meeting audio stops after starting a new call, run `phoneaudio on`. To disable phone → meeting audio without muting your microphone or disconnecting Bluetooth, run `phoneaudio off`.
+
+On Redmi, swipe down from the top right and tap Bluetooth off/on to switch back to the phone/reconnect. Or long-press the Bluetooth tile and disconnect only the laptop.
+
+See [phoneaudio](../phoneaudio) for help. Tested on Ubuntu 24.04 with PipeWire and Redmi Note 14 Pro 5G.
+
 ## Settings
 
 ```bash

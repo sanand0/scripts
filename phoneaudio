@@ -1,0 +1,239 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer"]
+# ///
+"""Share Android phone audio in Meet/Teams on Linux (PipeWire).
+
+Phone → laptop audio: listen to the phone on your laptop's headphones.
+Phone → meeting audio: share the phone's audio with meeting participants,
+along with your voice. Select "Mic + Phone" as the meeting microphone.
+
+Pair the phone in Settings → Bluetooth once. Start music or a call on
+the phone and select the laptop as the Bluetooth audio device before
+sharing. Run on the Linux desktop host.
+
+Examples:
+  phoneaudio connect                # Connect phone → laptop audio
+  phoneaudio on                     # Enable phone → meeting audio
+  phoneaudio off                    # Disable phone → meeting audio
+  phoneaudio toggle                 # Toggle phone → meeting audio
+  phoneaudio status                 # Show current state and next steps
+  phoneaudio status --format json | jaq .
+
+Switching between music and calls may interrupt phone → meeting audio.
+Run phoneaudio on again. Your physical microphone stays connected.
+"""
+
+from enum import Enum
+import json
+import subprocess
+import time
+
+import typer
+
+app = typer.Typer(add_completion=False)
+MIX_IN, MIX_OUT = "phone_mix_in", "phone_mix_out"
+HFP_AG = "0000111f-0000-1000-8000-00805f9b34fb"
+
+
+class Action(str, Enum):
+    toggle = "toggle"
+    on = "on"
+    off = "off"
+    status = "status"
+    connect = "connect"
+
+
+def run(*args: str) -> str:
+    return subprocess.check_output(args, text=True).strip()
+
+
+def fail(message: str) -> None:
+    raise typer.BadParameter(message)
+
+
+class Graph:
+    def __init__(self) -> None:
+        self.objects = json.loads(run("pw-dump"))
+        self.nodes = {o["id"]: o["info"]["props"] for o in self.objects
+                      if o["type"].endswith(":Node")}
+        self.ports = {o["id"]: o["info"]["props"] for o in self.objects
+                      if o["type"].endswith(":Port")}
+        self.links = {o["id"]: (o["info"]["output-port-id"], o["info"]["input-port-id"])
+                      for o in self.objects if o["type"].endswith(":Link")}
+
+    def name(self, port: int) -> str:
+        return self.nodes[self.ports[port]["node.id"]]["node.name"]
+
+    def channels(self, name: str, direction: str) -> dict[str, int]:
+        return {p["audio.channel"]: i for i, p in self.ports.items()
+                if p.get("port.direction") == direction and not p.get("port.monitor")
+                and "audio.channel" in p and self.name(i) == name}
+
+    def phone_streams(self) -> list[str]:
+        devices = {o["id"]: o["info"]["props"] for o in self.objects
+                   if o["type"].endswith(":Device")
+                   and o["info"]["props"].get("device.form-factor") == "phone"
+                   and o["info"]["props"].get("device.api") == "bluez5"}
+        addresses = {p.get("api.bluez5.address") for p in devices.values()} - {None}
+        return sorted(p["node.name"] for p in self.nodes.values()
+                      if p.get("node.name", "").startswith("bluez_input.")
+                      and (p.get("device.id") in devices
+                           or p.get("api.bluez5.address") in addresses))
+
+    def mix_phone_links(self) -> list[int]:
+        return [i for i, (src, dst) in self.links.items()
+                if self.name(src).startswith("bluez_input.") and self.name(dst) == MIX_IN]
+
+    def pairs(self, source: str) -> set[tuple[int, int]]:
+        src, dst = self.channels(source, "out"), self.channels(MIX_IN, "in")
+        if dst and "MONO" in src:
+            return {(src["MONO"], d) for d in dst.values()}
+        if not dst or not dst.keys() <= src.keys():
+            fail(f"Cannot match audio channels for {source}: {list(src)} → {list(dst)}")
+        return {(src[c], d) for c, d in dst.items()}
+
+    def link(self, source: str) -> None:
+        for src, dst in sorted(self.pairs(source) - set(self.links.values())):
+            run("pw-link", str(src), str(dst))
+
+    def status(self) -> dict:
+        streams = self.phone_streams()
+        connected = set(self.links.values())
+        sharing = len(streams) == 1 and bool(self.channels(MIX_IN, "in"))
+        if sharing:
+            try:
+                sharing = self.pairs(streams[0]) <= connected
+            except typer.BadParameter:
+                sharing = False
+        return {"sharing": sharing, "phone_streams": streams,
+                "virtual_microphone": MIX_OUT in [p.get("node.name") for p in self.nodes.values()],
+                "phone_links": len(self.mix_phone_links())}
+
+
+def connect(graph: Graph) -> None:
+    phones = [(o, p) for o in graph.objects if o["type"].endswith(":Device")
+              and o["info"]["props"].get("device.form-factor") == "phone"
+              and o["info"]["props"].get("device.api") == "bluez5"
+              for p in o["info"]["params"].get("EnumProfile", [])
+              if p["name"] == "audio-gateway" and p.get("available") != "no"]
+    if len(phones) != 1:
+        fail("Connect exactly one paired phone in Settings → Bluetooth first.")
+    if graph.phone_streams():
+        return
+    phone, profile = phones[0]
+    run("wpctl", "set-profile", str(phone["id"]), str(profile["index"]))
+    result = subprocess.run(["busctl", "--system", "call", "org.bluez",
+                            phone["info"]["props"]["api.bluez5.path"], "org.bluez.Device1",
+                            "ConnectProfile", "s", HFP_AG], text=True, capture_output=True)
+    if result.returncode and "already connected" not in result.stderr.lower() and "AlreadyConnected" not in result.stderr:
+        fail(result.stderr.strip())
+
+
+def ensure_mix(graph: Graph) -> Graph:
+    if graph.status()["virtual_microphone"] and graph.channels(MIX_IN, "in"):
+        return graph  # Reuse the existing microphone, including one created manually.
+    typer.echo("Creating Mic + Phone", err=True)
+    run("systemd-run", "--user", "--quiet", "--collect", "--unit=phoneaudio-mix",
+        "pw-loopback",
+        "--capture-props=media.class=Audio/Sink node.name=phone_mix_in priority.session=0",
+        '--playback-props=media.class=Audio/Source node.name=phone_mix_out node.description="Mic + Phone" priority.session=0')
+    for _ in range(20):
+        time.sleep(0.1)
+        graph = Graph()
+        if graph.status()["virtual_microphone"] and graph.channels(MIX_IN, "in"):
+            return graph
+    fail("Mic + Phone did not appear. Check journalctl --user -u phoneaudio-mix.")
+    return graph
+
+
+def share(graph: Graph) -> None:
+    streams = graph.phone_streams()
+    if len(streams) != 1:
+        fail("Phone → laptop audio must be available for exactly one phone. Start music or a call and select the laptop as the Bluetooth audio device. If needed, run phoneaudio connect.")
+    # Keep the existing physical mic if the mix is already in use.
+    mic_links = [(src, dst) for src, dst in graph.links.values()
+                 if graph.name(dst) == MIX_IN and graph.name(src).startswith("alsa_input.")]
+    if not mic_links:
+        mic = run("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@")
+        mic = next(line.split('"')[1] for line in mic.splitlines() if "node.name =" in line)
+        if mic == MIX_OUT:
+            fail("Select your physical microphone in Ubuntu Settings → Sound first.")
+        if not graph.channels(mic, "out"):
+            fail("The default microphone has no audio output ports.")
+        graph = ensure_mix(graph)
+        graph.link(mic)
+        graph = Graph()
+    graph.link(streams[0])
+
+
+@app.command(help=__doc__)
+def cli(
+    action: Action | None = typer.Argument(None, help="connect: phone → laptop audio; on/off/toggle: phone → meeting audio; status: inspect both."),
+    format: str = typer.Option("text", "--format", help="text or json"),
+    describe: bool = typer.Option(False, "--describe", help="Print machine-readable CLI metadata."),
+) -> None:
+    if describe:
+        typer.echo(json.dumps({"command": "phoneaudio", "description": __doc__.splitlines()[0],
+                               "actions": [a.value for a in Action], "default": "usage"}))
+        return
+    if action is None:
+        typer.echo(__doc__)
+        return
+    if format not in ("text", "json"):
+        fail("--format must be text or json")
+    graph = Graph()
+    if action == Action.toggle:
+        action = Action.off if graph.status()["sharing"] else Action.on
+    if action == Action.connect:
+        connect(graph)
+        typer.echo("Start music or a call on the phone. Select the laptop as the Bluetooth audio device, then run phoneaudio on.", err=True)
+    elif action == Action.on:
+        share(graph)
+    elif action == Action.off:
+        for link in graph.mix_phone_links():
+            run("pw-link", "-d", str(link))
+    status = Graph().status()
+    if action == Action.on and not status["sharing"]:
+        fail("Phone → laptop audio changed during setup. Run phoneaudio on again.")
+    if status["sharing"]:
+        next_steps = [
+            ("phoneaudio off", "Disable phone → meeting audio; keep your microphone."),
+            ("phoneaudio toggle", "Toggle phone → meeting audio."),
+        ]
+    elif len(status["phone_streams"]) == 1:
+        next_steps = [
+            ("phoneaudio on", "Enable phone → meeting audio."),
+            ("phoneaudio toggle", "Toggle phone → meeting audio."),
+        ]
+    elif not status["phone_streams"]:
+        next_steps = [
+            ("phoneaudio connect", "Connect phone → laptop audio if needed."),
+            ("phoneaudio on", "Start music or a call on the phone, select laptop audio, then run this."),
+        ]
+    else:
+        next_steps = [
+            ("phoneaudio on", "Disconnect other phones in Bluetooth settings, then run this."),
+        ]
+    if status["phone_links"] and not status["sharing"]:
+        next_steps.append(("phoneaudio off", "Disable any remaining phone → meeting audio."))
+    status["next_steps"] = [{"command": command, "description": description}
+                            for command, description in next_steps]
+    if format == "json":
+        typer.echo(json.dumps(status))
+    else:
+        count = len(status["phone_streams"])
+        laptop_audio = "available" if count == 1 else "not available" if count == 0 else "multiple phones"
+        typer.echo("Phone → laptop audio: " + laptop_audio)
+        typer.echo("Phone → meeting audio: " + ("on" if status["sharing"] else "off"))
+        typer.echo("Meeting microphone (Mic + Phone): " + ("available" if status["virtual_microphone"] else "not created"))
+        if status["sharing"]:
+            typer.echo('Select "Mic + Phone" in Meet/Teams. Keep your usual headphones as speakers.')
+        typer.echo("\nNext:")
+        for command, description in next_steps:
+            typer.echo(f"  {command:20} # {description}")
+
+
+if __name__ == "__main__":
+    app()

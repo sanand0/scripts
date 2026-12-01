@@ -38,7 +38,7 @@ Frequently used in practice — build these well:
 - stdout is machine-parseable: TSV by default, JSONL with `--format jsonl`. Status, progress, and warnings go to stderr.
 - Include a 3–4 line `Examples:` block in `--help`, with at least one piped-to-`xclip`/`moor`/`jaq` example.
 - Markdown output for human artefacts (transcripts, session logs); TSV/JSONL for tabular.
-- README gets one bullet per script + sub-bullets for daily/weekly invocations the author can run without thinking.
+- Keep README.md compact: one short bullet per script, linking to the script and stating what it does and the most useful command(s). Match neighboring entries.
 
 ## Performance and idempotence
 
