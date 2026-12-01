@@ -92,15 +92,6 @@ matches:
       claude --model opus --effort medium
       -->
 
-  - trigger: "-copilot"
-    word: true
-    force_clipboard: true
-    replace: |
-      <!--
-      cd $PWD
-      dev.sh -- copilot --yolo --model claude-sonnet-4.6
-      -->
-
   # Special characters
   # 4 hyphens trigger an em-dash. Avoid 3 hyphens - I use that for YAML frontmatter.
   - trigger: '----'

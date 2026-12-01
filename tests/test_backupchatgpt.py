@@ -1764,3 +1764,38 @@ def test_raw_backup_renders_newer_retained_branch_beside_accepted_tree(tmp_path,
     assert json.loads(capsys.readouterr().out)["sourceType"] == "retained-branch"
     assert "Latest" in (output / "Branch.md").read_text()
     assert (raw / f"{cid}.json").read_text() == tree
+
+
+def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, capsys):
+    raw, output = tmp_path / "raw", tmp_path / "md"
+    raw.mkdir()
+    output.mkdir()
+    cid, mid = str(uuid4()), str(uuid4())
+    payload = b.encoded(dict(conversation_id=cid, title="Rich", update_time=30, current_node=mid,
+                             page_info=dict(has_previous_page=False, has_next_page=False),
+                             messages=[dict(id=mid, author=dict(role="assistant"),
+                                            content=dict(content_type="text", parts=['<box gap={2}><caption>Hello</caption></box>']))]))
+    (raw / f"{cid}.json").write_text(payload)
+    (raw / f"{cid}.backup.json").write_text(b.encoded(dict(
+        coverage="branch", hash=b.hashlib.sha256(payload.encode()).hexdigest(), updateTime=30)))
+    with b.snapshot_renderer(tmp_path) as render:
+        legacy = render(payload.encode(), False, legacy=True).read_bytes()
+    path = output / "Rich.md"
+    path.write_bytes(legacy)
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True) == 0
+    assert path.read_bytes() == legacy
+    capsys.readouterr()
+    assert b.raw_backup(raw, output, True, "jsonl", verbose=True, reconvert=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "would-update"
+    assert path.read_bytes() == legacy
+    path.write_bytes(legacy + b"\nHand-edited notes.\n")
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True, reconvert=True) == 0
+    assert path.read_bytes().endswith(b"Hand-edited notes.\n")
+    capsys.readouterr()
+    path.write_bytes(legacy)
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True, reconvert=True) == 0
+    assert b"Hello" in path.read_bytes() and b"<box" not in path.read_bytes()
+    assert next((output / ".revisions" / cid).glob("*.md")).read_bytes() == legacy
+    converted = path.read_bytes()
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True, reconvert=True) == 0
+    assert path.read_bytes() == converted

@@ -1,5 +1,54 @@
 # chatcli
 
+## Implement reconversion with ChatGPT Rich Text, 01 Dec 2026
+
+<!-- Read Aloud for ai-chat-viewer: https://chatgpt.com/c/6b0e3e9f-7ed0-83ec-b72e-d904baf44f60 -->
+
+<!-- Tue 1 Dec 2026, 11:27 AM SGT -->
+
+Go through ~/code/ai-chat-viewer
+
+I often use this on mobile with the read aloud feature in Microsoft Edge. The problem is that some of the markdown gets rendered in an awkward way. And that leads to poor quality listening experience. What I'd like you to do is go through the last, let's say, 100 conversations that I have had with ChatGPT and Claude and see how these get rendered and identify the blocks that would lead to poor listening experience. These would typically be diagrams or HTML blocks or XML blocks of other kind or even markdown code blocks. My aim is to modify this repo so that we can add an audio mode or better yet a set of audio annotations so that when read aloud goes through a specific section, it reads out what is best heard on audio rather than just what is displayed. And I'm sure there would be accessibility mechanisms for this sort of a thing. To begin with, research extensively and propose a plan. And let me know what inputs you need from me
+
+Use @Remote Desktop Commander Plutonium
+
+---
+
+Proceed with the audio annotation plan using these preferences: fidelity=preserve; my prompts=shorten; LLM generation=none; commands=exact. First create the Android Edge compatibility test.
+
+--- <!-- Tue 1 Dec 2026, 2:27 PM SGT -->
+
+This is just a test and doesn't need to be committed. Try again and see if you can create them on Plutonium. I get a HTTP 404 as well at https://plutonium.tail87dc61.ts.net:8443/app/edge-speech-test.html
+
+---
+
+I heard:
+
+Control. The apple is red.
+The coconut is round.
+The date is brown.
+The honeydew is fresh. The jackfruit is large.
+The lemon is sour.
+The mango is ripe.
+Fruit. Count. Pears. Three. Plums. Five.
+git status short.
+End of test. The raspberry is red.
+
+--- <!-- Tue 1 Dec 2026, 4:29 PM SGT -->
+
+I implemented it, but there are still issues.
+
+For example, see `~/Documents/chatgpt/` for the chat with the ID 6b0d43c2-8eac-83ec-b223-985909903da2.
+How could the `<box>`, `<card>`, etc. be better converted to Markdown (even suited for audio listening)?
+
+Maybe the `chatcli backup` Markdown conversion mechanism (which also needs to be consistent with ~/code/chatgpt-to-markdown/) should improve?
+
+Analyze a few conversations. See how best to factor this in.
+
+---
+
+Proceed with the implementation. Test it. Keep it ready for npm publishing as the next version.
+
 ## Scan pending conversations, 01 Dec 2026
 
 <!--

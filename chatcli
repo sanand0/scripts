@@ -173,7 +173,7 @@ def describe() -> dict[str, Any]:
         "default_cdp_url": CDP_URL,
         "source": CHATGPT_URL,
         "actions": ["inspect", "new_tab", "project", "model", "reasoning", "connector", "file", "prompt", "submit", "save"],
-        "subcommands": {"backup": {"flags": ["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format", "--sync", "--limit"], "formats": ["text", "jsonl"], "defaults": {"limit": 10}}},
+        "subcommands": {"backup": {"flags": ["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format", "--sync", "--limit", "--reconvert"], "formats": ["text", "jsonl"], "defaults": {"limit": 10}}},
         "formats": ["text", "json"],
         "default_format": "text",
         "input": {

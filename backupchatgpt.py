@@ -252,7 +252,7 @@ def markdown_stem(title: str, cid: str) -> str:
 def publish_markdown(canonical: Path, cid: str, title: str, directory: Path, index: dict, previous: dict,
                      metrics: dict | None = None, *, source_time: float | None = None,
                      rename_only: bool = False, dry_run: bool = False, revision_root: Path | None = None,
-                     native: bool = False) -> dict:
+                     native: bool = False, replace_same: bytes | None = None) -> dict:
     """Publish by UUID, preserving the best local transcript for metadata-only renames."""
     matches = [p for p, owner in index.items() if owner == cid]
     base = markdown_stem(title, cid)
@@ -269,8 +269,15 @@ def publish_markdown(canonical: Path, cid: str, title: str, directory: Path, ind
         if data == original and len(compatible) == len(matches):
             return dict(changed=False, held=True)
     else:
-        if source_time is not None and any(markdown_blocks(v, source_time, native=native) for v in map(markdown_version, matches)):
-            return dict(changed=False, held=True)
+        if source_time is not None:
+            for path in matches:
+                version = markdown_version(path)
+                if markdown_blocks(version, source_time, native=native) and not (
+                    replace_same is not None and native and version[0] is not None
+                    and abs(version[0] - source_time) <= .001 and not version[1]
+                    and path.read_bytes() == replace_same
+                ):
+                    return dict(changed=False, held=True)
         data = canonical.read_bytes()
     fingerprint = hashlib.sha256(data).hexdigest()
     location = str(directory.resolve())
@@ -747,7 +754,7 @@ def snapshot_renderer(directory: Path):
             process.communicate()
             process = None
 
-    def render(data: bytes, replay: bool) -> Path:
+    def render(data: bytes, replay: bool, *, legacy: bool = False) -> Path:
         nonlocal process
         source.write_bytes(data)
         if process is None:
@@ -758,7 +765,7 @@ import readline from 'node:readline';
 for await (const mode of readline.createInterface({input: process.stdin})) {
   try {
     const {renderSnapshot} = await import(process.argv[1]);
-    let markdown = renderSnapshot(JSON.parse(fs.readFileSync('input.json', 'utf8')));
+    let markdown = renderSnapshot(JSON.parse(fs.readFileSync('input.json', 'utf8')), {rich: mode !== 'legacy'});
     if (mode === 'replay') markdown = markdown.replace('\n---\n', '\ncapture: "stream-replay"\n---\n');
     fs.writeFileSync('render.md', markdown);
     process.stdout.write('1');
@@ -771,7 +778,7 @@ for await (const mode of readline.createInterface({input: process.stdin})) {
                 stderr=subprocess.DEVNULL, bufsize=0,
             )
         try:
-            process.stdin.write(b"replay\n" if replay else b"native\n")
+            process.stdin.write(b"legacy\n" if legacy else b"replay\n" if replay else b"native\n")
             if not wait_readable([process.stdout], [], [], 30)[0]:
                 raise subprocess.TimeoutExpired("ChatGPT Markdown renderer", 30)
             result = process.stdout.read(1)
@@ -800,7 +807,7 @@ def preserves_transcript(path: Path, rendered: bytes) -> bool:
 
 def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: str, *,
                verbose: bool = False, cache_path: Path | None = None,
-               sync: bool = False, limit: int = 10) -> int:
+               sync: bool = False, limit: int = 10, reconvert: bool = False) -> int:
     if not raw_dir.is_dir():
         raise ValueError(f"Raw capture directory is missing: {raw_dir}")
     if raw_dir.resolve() == markdown_dir.resolve():
@@ -822,7 +829,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
         if isinstance(title, str) and title.strip():
             catalog_titles[cid] = title
     version = cache_version(Path(__file__), Path(chatgpt_streams.__file__), Path(conversation_renames.__file__),
-                            CONVERTER, CONVERTER.with_name("scraper-format.js"))
+                            CONVERTER, CONVERTER.with_name("scraper-format.js"), CONVERTER.with_name("rich-to-markdown.js"),
+                            CONVERTER.with_name("package-lock.json")) + [reconvert]
     previous = load_cache(cache_path, version)
     current = dict(version=version, markdown={}, streams={}, observations={}, renames={}, chats={})
     index = {
@@ -982,6 +990,15 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                             gap = dict(kind=kind)
                         message["gap"] = gap
                     if ready:
+                        # Same-version migration is opt-in, native only, and must exactly match
+                        # the prior converter output. Never replace a richer archive or manual edit.
+                        replace_same = None
+                        if reconvert and blocks and not replay and matches and all(
+                            t is not None and not r and abs(t - source_time) <= .001 for t, r in versions
+                        ) and any(re.search(rb"<(?:box|card|grid|row|Chart|WritingBlock|CodeBlock|Cite|Entity)\b|\{@body", p.read_bytes()) for p in matches):
+                            original = render_snapshot(data if data is not None else encoded(value).encode(), False, legacy=True).read_bytes()
+                            if all(p.read_bytes() == original for p in matches):
+                                replace_same, blocks = original, False
                         if blocks:
                             if replay:
                                 status = "up-to-date" if all(t is not None for t, _ in versions) else "replay-held"
@@ -1014,7 +1031,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                                 status = "would-update" if matches else "would-create"
                             else:
                                 result = publish_markdown(rendered, cid, value.get("title") or cid, markdown_dir, index, {},
-                                                          source_time=source_time, native=not replay)
+                                                          source_time=source_time, native=not replay, replace_same=replace_same)
                                 status = "up-to-date" if result.get("held") else "updated" if matches else "created"
                                 if result.get("file"):
                                     message["file"] = result["file"]
@@ -1883,6 +1900,7 @@ def backup_raw(
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show each chat’s status, ID, UTC update, title, and any action needed."),
     sync: bool = typer.Option(False, "--sync", help="After the local scan, refresh pending conversations in background Edge on localhost:9222."),
     limit: int = typer.Option(10, "--limit", "-n", min=1, help="Maximum pending conversations to visit with --sync, newest first."),
+    reconvert: bool = typer.Option(False, "--reconvert", help="Re-render same-version native Markdown only when it exactly matches the old converter; archive prior bytes."),
 ):
     """Update Markdown from local ChatGPT snapshots and completed generation streams.
 
@@ -1891,6 +1909,7 @@ def backup_raw(
       chatcli backup --sync --dry-run
       chatcli backup --verbose --format jsonl | jaq .
       chatcli backup --markdown-dir /tmp/chatgpt-preview
+      chatcli backup --reconvert --dry-run
     """
     if format not in {"text", "jsonl"}:
         raise typer.BadParameter("--format must be text or jsonl")
@@ -1900,7 +1919,7 @@ def backup_raw(
         lock_dir = Path.home() / ".cache/sanand-scripts/backupchatgpt"
         scope = digest([str(raw_dir.resolve()), str(markdown_dir.resolve())])
         cache_path = lock_dir / f"raw-{scope}.json"
-        options = dict(verbose=verbose, cache_path=cache_path, sync=sync, limit=limit)
+        options = dict(verbose=verbose, cache_path=cache_path, sync=sync, limit=limit, reconvert=reconvert)
         if dry_run:
             failed = raw_backup(raw_dir, markdown_dir, True, format, **options)
         else:
