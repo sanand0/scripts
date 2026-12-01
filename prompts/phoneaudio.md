@@ -1,5 +1,43 @@
 # phoneaudio
 
+## Simplify phoneaudio usage, 01 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Is it possible, reliably, to set up `phoneaudio` so that when I say `phoneaudio on` when my phone is connected via Bluetooth (i.e. "Meeting microphone (Mic + Phone): available")
+but no audio is playing via bluetooth (i.e. "Phone → laptop audio: not available"),
+yet it still gets enabled, and when I start playing, the audio plays on the Mic + Phone stream?
+
+---
+
+Given this, I guess what I need is: `phoneaudio` reports the status. No need for a separate `phoneaudio status`.
+Do we even need a `phoneaudio connect` or can we automate it, i.e. `on` connects and `off` disconnects? Or is that not a good idea?
+The status should be simpler. A single line with a colored indicator, e.g. something like:
+
+```
+🟢 ON. Audio coming through.
+🟡 READY. Play on phone.
+🔴 OFF. Run phoneaudio on.
+```
+
+Have I captured all states? Have I captured the right actions?
+Focus on my INTENT (simplification and clarity) than the specifics.
+
+---
+
+Treat `phoneaudio status` as an alias for `phoneaudio` with no args.
+See if you can simplify the script, remove what's not required, make it more elegant, modern, native, and robust.
+Test and commit files you changed as well as prompts/phoneaudio.md.
+
+--- <!-- steering -->
+
+BTW, we probably don't need the entries in setup/linux.md since there's nothing to set up... is that right? If so, remove them. No point duplicating.
+
+<!-- codex resume 01a23026-d259-7913-a83d-781f8a437371 -->
+
 ## Initial setup, 01 Dec 2026
 
 <!-- Route Phone Audio Linux: https://chatgpt.com/c/6b0e2f35-e1ec-83ec-b7da-3f8bff52ac12 -->
