@@ -1,5 +1,15 @@
 # chatcli
 
+## Scan pending conversations, 01 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=high
+-->
+
+`chatcli backup --sync` ends up being still pending for some conversations. Why is that? See if you can fix this.
+Prefer background operations - see devtools skill.
+
 ## Scan pending conversations, 30 Nov 2026
 
 <!--

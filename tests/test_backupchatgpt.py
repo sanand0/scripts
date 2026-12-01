@@ -1374,6 +1374,7 @@ def test_raw_confirmed_rename_preserves_existing_body_without_a_new_snapshot(tmp
 
 @pytest.mark.parametrize("problem", [None, "gap", "other-tab", "new-visit", "overlapping-repeat",
                                      "overlapping-conflict", "mid-page-refetch", "equivalent-page",
+                                     "overlapping-page", "page-before-base", "page-finished-before-base",
                                      "duplicate", "bad-hash", "conflict",
                                      "changed-branch", "hidden-message", "held-branch"])
 def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem):
@@ -1408,7 +1409,9 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
 
     base = dict(window(["c", "d"], True, False), conversation_id=cid, current_node="d", update_time=30, title="Paged")
     overlap = problem in {"overlapping-repeat", "overlapping-conflict"}
-    data, meta = observe(base, 10, finished=19 if overlap else None)
+    data, meta = observe(base, 10, finished=19 if overlap or problem in {
+        "overlapping-page", "page-before-base", "page-finished-before-base",
+    } else None)
     if overlap:
         repeat = dict(base, safe_urls=["https://example.com"])
         if problem == "overlapping-conflict":
@@ -1427,7 +1430,11 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
     (raw / f"{cid}.json").write_text(data)
     (raw / f"{cid}.backup.json").write_text(b.encoded(meta))
     older = window(["b"], True, True)
-    observe(older, 20, before="c", finished=24 if problem == "mid-page-refetch" else None)
+    older_start, older_finish = {
+        "mid-page-refetch": (20, 24), "overlapping-page": (17, 23),
+        "page-before-base": (8, 24), "page-finished-before-base": (17, 18),
+    }.get(problem, (20, None))
+    observe(older, older_start, before="c", finished=older_finish)
     if problem == "new-visit":
         observe(base, 25)
     if problem == "mid-page-refetch":
@@ -1451,7 +1458,8 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
 
     assert b.raw_backup(raw, output, True, "jsonl", verbose=True) == 0
     row = json.loads(capsys.readouterr().out)
-    if problem not in {None, "overlapping-repeat", "mid-page-refetch", "equivalent-page"}:
+    if problem not in {None, "overlapping-repeat", "mid-page-refetch", "equivalent-page", "overlapping-page",
+                       "page-finished-before-base"}:
         assert row["status"] == ("stale-capture" if problem in {"changed-branch", "hidden-message", "held-branch"} else "deferred")
         if problem == "held-branch":
             assert "preserved in version history" in row["reason"]
@@ -1654,7 +1662,8 @@ def test_sync_visit_stops_scrolling_after_validated_capture(needs_history, monke
             if expression == b.SCROLL:
                 scrolls.append(arg["edge"])
                 return {}
-            return dict(ready=True, blocked=False, limited=False, missing=False, busy=False, failed=False)
+            return dict(ready=True, blocked=False, limited=False, missing=False, busy=False, failed=False,
+                        scrollRestored=False, pageResponses=0)
 
     async def sleep(_):
         pass
@@ -1669,6 +1678,64 @@ def test_sync_visit_stops_scrolling_after_validated_capture(needs_history, monke
     assert asyncio.run(b.sync_visit(Page(), cid, lambda *_: next(remaining))) == "updated"
     assert scrolls == (["top"] if needs_history else [])
     assert len(frames) == len(scrolls)
+
+
+@pytest.mark.parametrize("response_arrived", [False, True])
+def test_sync_visit_retries_restored_scroll_while_no_page_has_arrived(response_arrived, monkeypatch):
+    cid = str(uuid4())
+    clock = 100.0
+    scrolls = []
+    pending = dict(status="deferred", gap=dict(kind="older-page", beforeMessageId="m1"))
+
+    class Page:
+        async def command(self, method, **kwargs):
+            return {}
+
+        async def evaluate(self, expression, arg, **kwargs):
+            if expression == b.SCROLL:
+                scrolls.append(clock)
+                return {}
+            return dict(ready=True, blocked=False, limited=False, missing=False, busy=False, failed=False,
+                        scrollRestored=len(scrolls) == 1, pageResponses=int(response_arrived and bool(scrolls)))
+
+    async def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def check(*_):
+        return (dict(status="updated"), 1) if clock >= 104 else (pending, 0)
+
+    monkeypatch.setattr(b.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(b.asyncio, "sleep", sleep)
+    assert asyncio.run(b.sync_visit(Page(), cid, check)) == "updated"
+    assert len(scrolls) == (1 if response_arrived else 2)
+
+
+@pytest.mark.parametrize("renders", [False, True])
+def test_sync_visit_waits_for_capture_after_slow_render(renders, monkeypatch):
+    clock = 100.0
+
+    class Page:
+        async def command(self, method, **kwargs):
+            assert method == "Page.navigate"
+            return {}
+
+        async def evaluate(self, expression, arg, **kwargs):
+            return dict(ready=renders and clock >= 112, blocked=False, limited=False, missing=False,
+                        busy=False, failed=False, scrollRestored=False, pageResponses=0)
+
+    async def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def check(*_):
+        return (dict(status="created"), 0) if clock >= 124 else None
+
+    monkeypatch.setattr(b.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(b.asyncio, "sleep", sleep)
+    assert asyncio.run(b.sync_visit(Page(), str(uuid4()), check)) == (
+        "created" if renders else "no usable capture arrived"
+    )
 
 
 def test_raw_backup_renders_newer_retained_branch_beside_accepted_tree(tmp_path, capsys):

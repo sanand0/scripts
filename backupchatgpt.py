@@ -69,6 +69,7 @@ SOURCES = ("chatgptscraper.js", "chatgpt-sidebar-scraper.js")
 UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 LOCAL_ACTIVITY_PATTERN = rf"local-activity:({UUID_PATTERN}):(0|[1-9][0-9]*)"
 NAVIGATION_INTERVAL = 10
+SYNC_CAPTURE_TIMEOUT = 20
 SYNC_RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000
 
 
@@ -551,24 +552,26 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
         pages = defaultdict(list)
         for obs in observations:
             if (obs["path"] == f"{anchor['path']}/messages" and obs["tabId"] == anchor["tabId"] and
-                anchor["finishedAt"] <= obs["startedAt"] and
+                anchor["startedAt"] < obs["startedAt"] and
                 set(obs["queryKeys"]) == obs["query"].keys() and
                 {key: val for key, val in obs["query"].items() if key != "before"} == anchor["query"] and
                 isinstance(obs["query"].get("before"), str)):
                 pages[obs["query"]["before"]].append(obs)
         windows = [base]
         seen = {m["id"] for m in base["messages"]}
-        finished = anchor["finishedAt"]
+        started, finished = anchor["startedAt"], anchor["finishedAt"]
         while windows[-1]["page_info"]["has_previous_page"]:
             cursor = windows[-1]["page_info"]["start_cursor"]
             boundary = visit_end(finished)
-            options = [p for p in pages[cursor] if finished <= p["startedAt"] < boundary and
+            # The extension reads response clones independently, so captures
+            # can finish out of order even when the UI requests them in order.
+            options = [p for p in pages[cursor] if started < p["startedAt"] < boundary and
                        p["finishedAt"] < visit_end(p["finishedAt"])]
             gap = dict(kind="older-page", savedPages=len(windows) - 1, beforeMessageId=cursor)
             if not options:
                 gap["missingPagesAtLeast"] = 1
                 break
-            obs, *repeats = sorted(options, key=lambda p: p["finishedAt"])
+            obs, *repeats = sorted(options, key=lambda p: p["startedAt"])
             page = load_window(obs, older=True)
             if (not page or page.get("current_node") not in (None, base["current_node"]) or
                 page.get("update_time") not in (None, base["update_time"]) or
@@ -579,7 +582,7 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
                 return None, dict(gap, kind="page-conflict")
             seen.update(ids)
             windows.append(page)
-            finished = obs["finishedAt"]
+            started, finished = obs["startedAt"], max(finished, obs["finishedAt"])
         else:
             gap = {}
         messages = [m for page in reversed(windows) for m in page["messages"]]
@@ -1338,9 +1341,11 @@ async def navigate(page: CDPPage, url: str, conversation: bool = False) -> None:
 
 # Only navigation/scroll orchestration lives here. All message and link extraction stays in tools.
 SCROLL = r'''({sidebar, reset, direction, edge}) => {
-  const scope = document.querySelector(sidebar ? 'nav[aria-label="Chat history"]' : 'main');
+  const scope = [...document.querySelectorAll(sidebar ? 'nav[aria-label="Chat history"]' : 'main')]
+    .find(e => e.clientHeight > 0);
   if (!scope) throw Error('Missing scroll scope');
-  const anchor = scope.querySelector(sidebar ? 'a[href*="/c/"]' : '[data-user-message-bubble],[data-message-author-role],[data-markdown-text-style="assistant-message"]');
+  const anchor = [...scope.querySelectorAll(sidebar ? 'a[href*="/c/"]' : '[data-user-message-bubble],[data-message-author-role],[data-markdown-text-style="assistant-message"]')]
+    .find(e => e.getClientRects().length);
   const candidates = [];
   // Follow the message's ancestors so nested code editors cannot become the history scroller.
   for (let e=anchor?.parentElement||scope;e;e=e.parentElement) candidates.push(e);
@@ -1361,18 +1366,22 @@ SCROLL = r'''({sidebar, reset, direction, edge}) => {
 
 SYNC_STATE = '''cid => {
   const path = new RegExp('^/backend-api/conversations?/' + cid + '(?:/messages)?$');
-  const failures = performance.getEntriesByType('resource')
-    .filter(r => r.responseStatus >= 400 && path.test(new URL(r.name).pathname)).map(r => r.responseStatus);
+  const requests = performance.getEntriesByType('resource').filter(r => path.test(new URL(r.name).pathname));
+  const failures = requests.filter(r => r.responseStatus >= 400).map(r => r.responseStatus);
   const alert = [...document.querySelectorAll('[role="alert"]')].map(n => n.textContent).join(' ');
+  const scroller = window.__backupScroller;
   return {
     ready: location.origin === 'https://chatgpt.com' && location.pathname.endsWith('/c/' + cid) &&
-      !!document.querySelector('main [data-user-message-bubble],main [data-message-author-role],main [data-markdown-text-style]'),
+      [...document.querySelectorAll('main')].some(e => e.clientHeight > 0 &&
+        e.querySelector('[data-user-message-bubble],[data-message-author-role],[data-markdown-text-style]')),
     busy: GENERATION_ACTIVE,
     blocked: location.pathname.includes('/auth/') || failures.includes(401) || failures.includes(403) ||
       !!document.querySelector('[data-testid="login-button"],#challenge-running,#challenge-stage,iframe[src*="challenges.cloudflare.com"]'),
     limited: failures.includes(429) || /Too many requests|Rate limit|Try again later/i.test(alert),
     missing: failures.includes(404) || failures.includes(410) || /Conversation not found|You do not have access/i.test(alert),
     failed: failures.some(status => status >= 500),
+    scrollRestored: !!scroller && (!scroller.isConnected || scroller.scrollTop > 1),
+    pageResponses: requests.filter(r => r.responseStatus === 200 && new URL(r.name).pathname.endsWith('/messages')).length,
   };
 }'''.replace('GENERATION_ACTIVE', GENERATION_ACTIVE)
 
@@ -1394,8 +1403,11 @@ async def sync_visit(page: CDPPage, cid: str, check) -> str:
         return f"navigation failed ({result['errorText']})"
     pages = 0
     scrolled_at = -1
+    retry_at = 0
+    responses_at_scroll = 0
     gap = fresh[0].get("gap", {}) if fresh else {}
-    deadline = time.monotonic() + 20
+    rendered = False
+    deadline = time.monotonic() + SYNC_CAPTURE_TIMEOUT
     await asyncio.sleep(0.4)
     while time.monotonic() < deadline:
         if fresh := check(cid, visited_at):
@@ -1405,7 +1417,7 @@ async def sync_visit(page: CDPPage, cid: str, check) -> str:
             gap = message.get("gap", {})
             if captured_pages > pages:
                 pages = captured_pages
-                deadline = time.monotonic() + 20
+                deadline = time.monotonic() + SYNC_CAPTURE_TIMEOUT
                 sync_log(f"{cid} captured {pages} older page(s); checking for overlap")
         state = await page.evaluate(SYNC_STATE, cid, timeout=5)
         if state["limited"] or state["blocked"]:
@@ -1413,14 +1425,25 @@ async def sync_visit(page: CDPPage, cid: str, check) -> str:
             raise RuntimeError(f"ChatGPT {reason}; stopping sync")
         if state["missing"] or state["busy"] or state["failed"]:
             return "conversation unavailable" if state["missing"] else "reply in progress" if state["busy"] else "server error"
-        if state["ready"] and scrolled_at != pages and gap.get("beforeMessageId"):
+        if state["ready"] and not rendered:
+            rendered = True
+            deadline = time.monotonic() + SYNC_CAPTURE_TIMEOUT
+        first_scroll = scrolled_at != pages
+        # ChatGPT can replace the scroller or restore its position during hydration.
+        # Once an older page responds, wait for the extension to write it before scrolling again.
+        retry_scroll = (state["scrollRestored"] and time.monotonic() >= retry_at and
+                        state["pageResponses"] == responses_at_scroll)
+        if state["ready"] and gap.get("beforeMessageId") and (first_scroll or retry_scroll):
             sync_log(f"{cid} scrolling up to load older messages")
             await page.evaluate(SCROLL, dict(sidebar=False, reset=True, direction=0, edge="top"), timeout=5)
             # A hidden Edge tab defers scroll and intersection events until a frame.
             # Force one frame on this target while leaving the tab hidden and unfocused.
             await page.command("Page.captureScreenshot", clip=dict(x=0, y=0, width=1, height=1, scale=1), timeout=5)
             scrolled_at = pages
-            deadline = time.monotonic() + 20
+            retry_at = time.monotonic() + 2
+            responses_at_scroll = state["pageResponses"]
+            if first_scroll:
+                deadline = time.monotonic() + SYNC_CAPTURE_TIMEOUT
         await asyncio.sleep(0.4)
     return "older history still pending" if scrolled_at >= 0 else "no usable capture arrived"
 
