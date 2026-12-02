@@ -242,7 +242,6 @@ $tools = @(
   'github:walles/moor'
   'github:Genivia/ugrep'                 # ug; not in mise's registry
   'github:phiresky/ripgrep-all@0.10.9'   # rga; 0.10.10 has no Windows build
-  'github:rtk-ai/rtk'                    # AGENTS.md prefixes high-output commands with rtk
 )
 foreach ($tool in $tools) { & $mise use --global $tool }
 
@@ -411,7 +410,7 @@ foreach ($line in $imports) {
 
 Check each CLI from a folder outside a repository to isolate the global configuration. Run the sign-in checks in Anand's interactive Windows session. On Plutonium, `agy models` and `claude auth status` can report that you're signed out over SSH even when both work from the Windows desktop.
 
-- **Codex.** Run `codex login status`. In the output of `codex debug prompt-input`, look for `anand-laptops` and the global instruction about prefixing high-output commands with `rtk`.
+- **Codex.** Run `codex login status`. In the output of `codex debug prompt-input`, look for `anand-laptops` (skill) and check AGENTS.md.
 - **Antigravity.** Run `agy models` to check sign-in, then check `/skills` for `anand-laptops`. Launch `agy` to sign in if needed.
 - **Claude Code.** Run `claude auth status`, then use `/memory` to check the global import and `/skills` to find `anand-laptops`. Sign in with `claude auth login` if needed.
 - **Pi.** Run `pi auth check --provider openai-codex`, then check that `/skill:anand-laptops` appears in Pi's command suggestions. Sign in with `pi auth login openai-codex` if needed.

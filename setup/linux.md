@@ -182,7 +182,6 @@ mise use -g github:pdfcpu/pdfcpu      # pdfcpu - PDF manipulation (split, merge,
 mise use -g github:pnpm/pnpm          # pnpm - Fast, disk space efficient package manager (npm/yarn alternative)
 mise use -g github:qpdf/qpdf          # qpdf - PDF manipulation (split, merge, encrypt)
 mise use -g github:router-for-me/CLIProxyAPI  # cli-proxy-api - route API calls via coding agent logins.
-mise use -g github:rtk-ai/rtk         # rtk - CLI tool proxy that reduces token consumption
 mise use -g github:sinelaw/fresh      # fresh - Text editor
 mise use -g github:walles/moor        # moor - pager with syntax highlighting
 mise use -g github:pranshuparmar/witr # witr - Why is this running? Trace any process, port, container, or file to what started it. htop alternative
@@ -813,6 +812,7 @@ mise use -g fastfetch   # Prefer one-time use: mise x fastfetch -- fastfetch
 mise use -g oxipng      # Prefer webp / squoosh
 mise use -g github:Canop/broot      # broot - File browser with fuzzy search. Doesn't work: No binary in release
 mise use -g github:milisp/codexia   # codexia - Codex / Claude log viewer. Desktop app. Run via `codexia.AppImage`. Feels complex and heavy. Switched to agentsview
+mise use -g github:rtk-ai/rtk       # rtk - CLI tool proxy that reduces token consumption. It doesn't save enough and agents are getting better.
 mise use -g usql  # Prefer DuckDB
 ```
 

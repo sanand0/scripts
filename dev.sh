@@ -272,7 +272,6 @@ args=(
   # image-managed installs/shims and makes the container toolchain depend on the
   # host's mise state.
   -v "$HOME/.local/share/opencode:/home/vscode/.local/share/opencode"
-  -v "$HOME/.local/share/rtk:/home/vscode/.local/share/rtk"
   -v "$HOME/.local/share/sanand-scripts:/home/vscode/.local/share/sanand-scripts"
   -v "$HOME/.npm:/home/vscode/.npm"
   -v "$HOME/.gemini:/home/vscode/.gemini"
