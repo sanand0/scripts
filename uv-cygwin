@@ -1,0 +1,12 @@
+#!/bin/bash
+# Cygwin passes POSIX script paths to native Windows uv.exe.
+args=("$@")
+case "$1 $2 $3" in
+  "run --script "*) i=2 ;;
+  "run --offline --script") i=3 ;;
+  *) exec uv.exe "$@" ;;
+esac
+if [[ ${args[i]} == /* ]]; then
+  args[i]=$(cygpath -aw -- "${args[i]}") || exit
+fi
+exec uv.exe "${args[@]}"

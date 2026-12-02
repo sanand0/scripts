@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["dateparser>=1.2", "holidays>=0.73", "typer>=0.12"]
+# dependencies = ["dateparser>=1.2", "holidays>=0.73", "typer>=0.12", "tzdata; sys_platform == 'win32'"]
 # ///
 """Suggest free meeting slots from Google Calendar via `gws`.
 

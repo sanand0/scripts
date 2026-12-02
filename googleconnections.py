@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["playwright>=1.52", "typer>=0.12"]
+# dependencies = ["playwright>=1.52", "typer>=0.12", "tzdata; sys_platform == 'win32'"]
 # ///
 """List apps connected to the current Google Account via a CDP browser.
 

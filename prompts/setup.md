@@ -2,6 +2,52 @@
 
 Prompts for setup.{fish,bash}.
 
+## Fix accept-invites on Plutonium, 02 Dec 2026
+
+<!-- Diagnose GWS Authentication Failure: https://chatgpt.com/c/6b0fea92-9bf4-83ec-88f2-440896234010 (Wed 2 Dec 2026, 5:55 PM SGT) -->
+
+On @Remote Desktop Commander Plutonium, see the tmux session named scripts. accept-invites has failed there. But I think gws is working fine. What went wrong?
+
+---
+
+How do I safely switch gws to a file based credentials backend just on Plutonium?
+
+--- <!-- Wed 2 Dec 2026, 9:46 PM SGT -->
+
+PS C:\Users\Anand\AppData\Local\gws-backup-20261202-205440> set -gx GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND file
+Set-Variable: A parameter cannot be found that matches parameter name 'gx'.
+PS C:\Users\Anand\AppData\Local\gws-backup-20261202-205440> tmux set-environment -g GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND file
+
+That was an error I saw when running the commands. Right now accept-invites is not working and the error is weird. See the scripts tmux session on Plutonium
+
+--- <!-- Wed 2 Dec 2026, 11:03 PM SGT -->
+
+OK, that worked.
+
+Let's do two things. What's the minimal change required on @LocalMCP2 ~/code/scripts/setup/windows.md to reflect the gws change to use file credentials and make sure the rest of it works? I want it as a documentation for future WIndows machines. Make sure every change is minimal and necessary.
+
+Second, what's an elegant way to ensure that all my scripts in ~/code/scripts that might run into this uv problem will still work in cygwin fish in Plutonium seamlessly? My preference is some kind of elegant change on Plutonium without affecting the scripts in the first place. But you should ideate, think hard, push back if required, use relevant skills, and recommend what's best.
+
+---
+
+Also, check out the tmux session for the error
+
+zoneinfo._common.ZoneInfoNotFoundError: 'No time zone found with key Asia/Singapore'
+
+What's the fix for that?
+
+---
+
+On @LocalMCP2 do the following:
+
+Create ~/code/scripts/uv-cygwin which has the script you mentioned.
+Update ~/code/scripts/setup/windows.md on as you suggested. Also add a one-line instruction to create a symlink from /usr/local/bin/uv to the uv-cygwin script.
+Update accept-invitesm freeslots.py, etc. with the tzdata fix.
+
+Commit, push, pull on @Remote Desktop Commander and check if everything's working fine.
+
+If not, revise, fix, and test. When it's working, make sure that you rewrite history to ensure that there's only one commit for this change - in case you had to make multiple commits.
+
 ## Super+0 to Mute Google Meet, 30 Nov 2026
 
 <!-- Google Meet Toggle Setup: https://chatgpt.com/c/6b0d2916-a0d0-83ec-8d0c-e1bde7d7908d (Mon 30 Nov 2026, 3:44 PM SGT) -->

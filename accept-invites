@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = []
+# dependencies = ["tzdata; sys_platform == 'win32'"]
 # ///
 """Reconcile calendar invitations and notification mail between two accounts.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["typer>=0.12", "websockets>=15"]
+# dependencies = ["typer>=0.12", "websockets>=15", "tzdata; sys_platform == 'win32'"]
 # ///
 """Back up WhatsApp Web conversations through Chrome DevTools Protocol.
 
@@ -43,6 +43,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import typer
 import websockets
 
+# The archived script imports a helper from the repository root.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sanand_observability as obs
 
 app = typer.Typer(add_completion=False, help=__doc__)

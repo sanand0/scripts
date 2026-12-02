@@ -279,6 +279,8 @@ uv tool install llm ($llmPlugins | ForEach-Object { '--with'; $_ })
 'source-file C:/code/scripts/.tmux.conf' | Set-Content ~/.psmux.conf
 ```
 
+In Cygwin fish, install the uv path shim (native Windows uv cannot interpret Cygwin shebang paths): `ln -s ~/code/scripts/uv-cygwin /usr/local/bin/uv; and fish_add_path /usr/local/bin`.
+
 Each agent CLI should exist exactly once, under mise's Node. Check with `Get-Command claude,codex,copilot,pi,agy -All`: each should resolve only to `%LOCALAPPDATA%\mise\shims` (or `%LOCALAPPDATA%\agy\bin` for agy). Other copies are fine and not on PATH: the Codex desktop app's under `~\.codex` and `%LOCALAPPDATA%\OpenAI\Codex`, and VS Code's bundled Copilot CLI. VS Code's `copilot` wrapper under `globalStorage\github.copilot-chat\copilotCli` is on PATH, but the mise shim comes earlier.
 
 If a tool works in one shell but not another, check `mise doctor` shows `~\AppData\Local\mise\shims`. If `C:\home\Anand\.local\share\mise` reappears, the shell lacks `MISE_DATA_DIR`. Delete that folder and restart the shell.
@@ -347,15 +349,25 @@ On Plutonium, all three directories already exist under `C:\Users\Anand\.config\
 - `~/.config/gws-root.node@gmail.com/`
 - `~/.config/gws-anand@study.iitm.ac.in/`
 
-Encrypted credentials may not decrypt across machines, so run `gws auth login` locally for each. Select a non-default account with `GOOGLE_WORKSPACE_CLI_CONFIG_DIR` and verify with `gws auth status`.
+Use file-based credential encryption on Windows: the OS keyring can fail in tmux, SSH or scheduled tasks (`ERROR_NO_SUCH_LOGON_SESSION`), and GWS may delete undecryptable credentials. Before logging in, run in PowerShell:
 
-On Plutonium, log back in from PowerShell. Open the fresh URL, select **s.anand@straive.com**, and keep the command running until it succeeds:
+```powershell
+[Environment]::SetEnvironmentVariable('GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND', 'file', 'User')
+$env:GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND = 'file'
+```
+
+Restart existing terminals, tmux servers and background processes before using GWS again (reboot if necessary). When migrating from the OS keyring, back up the account directories and move aside old credentials and token caches, retaining `client_secret.json`. Keep `.encryption_key` and `credentials.enc` private and outside synced folders.
+
+Run `gws auth login` locally for each account from PowerShell. Open each fresh URL, select the corresponding account, and keep the command running until it succeeds:
 
 ```powershell
 $env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE/.config/gws"; & "$env:LOCALAPPDATA/mise/shims/gws.exe" auth login --scopes 'https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/gmail.modify,https://www.googleapis.com/auth/calendar,https://www.googleapis.com/auth/chat.spaces.readonly,https://www.googleapis.com/auth/chat.messages.readonly,https://www.googleapis.com/auth/userinfo.email'
 $env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE/.config/gws-anand@study.iitm.ac.in"; & "$env:LOCALAPPDATA/mise/shims/gws.exe" auth login --scopes 'https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/gmail.modify,https://www.googleapis.com/auth/calendar,https://www.googleapis.com/auth/chat.spaces.readonly,https://www.googleapis.com/auth/chat.messages.readonly,https://www.googleapis.com/auth/userinfo.email'
 $env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR = "$env:USERPROFILE/.config/gws-root.node@gmail.com"; & "$env:LOCALAPPDATA/mise/shims/gws.exe" auth login --scopes 'https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/gmail.modify,https://www.googleapis.com/auth/calendar,https://www.googleapis.com/auth/chat.spaces.readonly,https://www.googleapis.com/auth/chat.messages.readonly,https://www.googleapis.com/auth/userinfo.email'
+Remove-Item Env:GOOGLE_WORKSPACE_CLI_CONFIG_DIR -ErrorAction SilentlyContinue
 ```
+
+Verify each account with `gws auth status` under its respective configuration directory: check `keyring_backend: file`, `encryption_valid: true` and the correct user.
 
 Remote Desktop Commander: use the same config and full `gws.cmd` path; its PATH may be stale. Straive Gmail, Calendar, Drive and Chat verified on 11 Nov 2026.
 
