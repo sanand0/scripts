@@ -754,7 +754,7 @@ def snapshot_renderer(directory: Path):
             process.communicate()
             process = None
 
-    def render(data: bytes, replay: bool, *, legacy: bool = False) -> Path:
+    def render(data: bytes, replay: bool, *, legacy: bool = False, plain: bool = False) -> Path:
         nonlocal process
         source.write_bytes(data)
         if process is None:
@@ -765,7 +765,7 @@ import readline from 'node:readline';
 for await (const mode of readline.createInterface({input: process.stdin})) {
   try {
     const {renderSnapshot} = await import(process.argv[1]);
-    let markdown = renderSnapshot(JSON.parse(fs.readFileSync('input.json', 'utf8')), {rich: mode !== 'legacy'});
+    let markdown = renderSnapshot(JSON.parse(fs.readFileSync('input.json', 'utf8')), {rich: mode !== 'legacy', wrappers: mode !== 'plain'});
     if (mode === 'replay') markdown = markdown.replace('\n---\n', '\ncapture: "stream-replay"\n---\n');
     fs.writeFileSync('render.md', markdown);
     process.stdout.write('1');
@@ -778,7 +778,7 @@ for await (const mode of readline.createInterface({input: process.stdin})) {
                 stderr=subprocess.DEVNULL, bufsize=0,
             )
         try:
-            process.stdin.write(b"legacy\n" if legacy else b"replay\n" if replay else b"native\n")
+            process.stdin.write(b"legacy\n" if legacy else b"plain\n" if plain else b"replay\n" if replay else b"native\n")
             if not wait_readable([process.stdout], [], [], 30)[0]:
                 raise subprocess.TimeoutExpired("ChatGPT Markdown renderer", 30)
             result = process.stdout.read(1)
@@ -995,10 +995,16 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                         replace_same = None
                         if reconvert and blocks and not replay and matches and all(
                             t is not None and not r and abs(t - source_time) <= .001 for t, r in versions
-                        ) and any(re.search(rb"<(?:box|card|grid|row|Chart|WritingBlock|CodeBlock|Cite|Entity)\b|\{@body", p.read_bytes()) for p in matches):
-                            original = render_snapshot(data if data is not None else encoded(value).encode(), False, legacy=True).read_bytes()
-                            if all(p.read_bytes() == original for p in matches):
-                                replace_same, blocks = original, False
+                        ):
+                            previous_bytes = matches[0].read_bytes()
+                            header = previous_bytes.partition(b"\n---\n")[0]
+                            plain_export = b'converter: "chatgpt-to-markdown/1.16.0"' in header.splitlines()
+                            legacy_export = re.search(rb"<(?:box|card|grid|row|Chart|WritingBlock|CodeBlock|Cite|Entity)\b|\{@body", previous_bytes)
+                            if (plain_export or legacy_export) and all(p.read_bytes() == previous_bytes for p in matches):
+                                payload = data if data is not None else encoded(value).encode()
+                                original = render_snapshot(payload, False, plain=plain_export, legacy=not plain_export).read_bytes()
+                                if previous_bytes == original and render_snapshot(payload, False).read_bytes() != original:
+                                    replace_same, blocks = original, False
                         if blocks:
                             if replay:
                                 status = "up-to-date" if all(t is not None for t, _ in versions) else "replay-held"

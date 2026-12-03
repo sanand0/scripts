@@ -49,6 +49,16 @@ Analyze a few conversations. See how best to factor this in.
 
 Proceed with the implementation. Test it. Keep it ready for npm publishing as the next version.
 
+---
+
+Having seen the output, I think there is merit in retaining the `<box>` or `<writing-block>` or other such tags in the Markdown, purely as outer-wrappers, so that we know where the block begins and ends. Can we modify the rich block conversions so that the outer tags (and perhaps relevant attributes - you might pick all or none, too) are retained? Make sure there's an empty line above and below the start and end tags for proper Markdown formatting.
+
+Test this on @Remote Desktop Commander - Plutonium - since graphene is offline. If you're comfortable about the change, implement it but don't commit.
+
+---
+
+Commit on Plutonium, push, pull on graphene, test on graphene, and run a historical update on graphene for the archive at ~/Documents/chatgpt/ - including using ~/code/scripts/chatcli
+
 ## Scan pending conversations, 01 Dec 2026
 
 <!--

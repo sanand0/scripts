@@ -1766,7 +1766,8 @@ def test_raw_backup_renders_newer_retained_branch_beside_accepted_tree(tmp_path,
     assert (raw / f"{cid}.json").read_text() == tree
 
 
-def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, capsys):
+@pytest.mark.parametrize("plain", [False, True])
+def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, capsys, plain):
     raw, output = tmp_path / "raw", tmp_path / "md"
     raw.mkdir()
     output.mkdir()
@@ -1779,7 +1780,7 @@ def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, ca
     (raw / f"{cid}.backup.json").write_text(b.encoded(dict(
         coverage="branch", hash=b.hashlib.sha256(payload.encode()).hexdigest(), updateTime=30)))
     with b.snapshot_renderer(tmp_path) as render:
-        legacy = render(payload.encode(), False, legacy=True).read_bytes()
+        legacy = render(payload.encode(), False, legacy=not plain, plain=plain).read_bytes()
     path = output / "Rich.md"
     path.write_bytes(legacy)
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True) == 0
@@ -1794,7 +1795,7 @@ def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, ca
     capsys.readouterr()
     path.write_bytes(legacy)
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True, reconvert=True) == 0
-    assert b"Hello" in path.read_bytes() and b"<box" not in path.read_bytes()
+    assert b"<box data-markdown>\n\nHello\n\n</box>" in path.read_bytes()
     assert next((output / ".revisions" / cid).glob("*.md")).read_bytes() == legacy
     converted = path.read_bytes()
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True, reconvert=True) == 0
