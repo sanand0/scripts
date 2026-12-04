@@ -582,10 +582,7 @@ xdg-settings set default-web-browser microsoft-edge.desktop
 
 # Free Super+0 from Ubuntu Dock for Google Meet's microphone toggle.
 gsettings set org.gnome.shell.extensions.dash-to-dock app-hotkey-10 "[]"
-# Load/reload custom media keys (rofi, flameshot, lock screen, suspend, etc.)
-# Music: Ctrl+Super+Space toggles; PageUp/PageDown changes tracks; Left/Right
-# seeks five seconds via CDP. M opens/reuses Music in Main (the Gmail window).
-# Music currently uses http://127.0.0.1:8000/music/; change music-open's URL after deployment.
+# Load/reload custom media keys (rofi, flameshot, lock screen, suspend, music, always-on-top, etc.)
 # I keep them in a separate file because these are 3-line gsettings commands per key and inelegant to keep in a script.
 gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[]"
 dconf reset -f /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/

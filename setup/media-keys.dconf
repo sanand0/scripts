@@ -1,7 +1,7 @@
 # When adding a new custom keybinding, add its path to the [/] list below. Then see ../linux.md for how to load this dconf file.
 
 [/]
-custom-keybindings=['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/downloads/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/suspend/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/ask-win/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flameshot/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/picker/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/files/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/prompts/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/rofi-clip/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/copy-to-markdown/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/chatgpt/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clean-markdown/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-toggle/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-previous/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-next/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-backward/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-forward/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-open/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/meet-mute/']
+custom-keybindings=['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/downloads/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/suspend/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/ask-win/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/flameshot/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/picker/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/files/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/prompts/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/rofi-clip/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/copy-to-markdown/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/chatgpt/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clean-markdown/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-toggle/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-previous/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-next/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-backward/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-forward/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/music-open/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/meet-mute/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/always-on-top/']
 
 # Default media keybindings
 # gsettings list-keys org.gnome.settings-daemon.plugins.media-keys  # List all media keys
@@ -83,7 +83,6 @@ volume-step-up=['<Control><Super>Up']
 volume-step-down=['<Control><Super>Down']
 
 # Music controls below use CDP to target Music without changing focus.
-# Clear the old native bindings so GNOME does not dispatch them twice.
 play=@as []
 volume-up=['<Control><Super>Up']
 volume-down=['<Control><Super>Down']
@@ -126,3 +125,9 @@ name='Open Music'
 binding='<Super>0'
 command="/home/sanand/code/scripts/edge js https://meet.google.com/ 'document.querySelector(`[aria-label=\"Leave call\"]`) && document.querySelector(`button[aria-label=\"Turn off microphone\"],button[aria-label=\"Turn on microphone\"]`)?.click()'"
 name='Google Meet mute/unmute'
+
+# Super+T toggles Always on Top for the focused window (X11).
+[custom-keybindings/always-on-top]
+binding='<Super>t'
+command="/usr/bin/python3 -c 'import gi; gi.require_version(\"Wnck\", \"3.0\"); gi.require_version(\"Gdk\", \"3.0\"); from gi.repository import Wnck, Gdk; s = Wnck.Screen.get_default(); s.force_update(); w = s.get_active_window(); w and (w.unmake_above() if w.is_above() else w.make_above()); Gdk.Display.get_default().sync()'"
+name='Toggle Always on Top'

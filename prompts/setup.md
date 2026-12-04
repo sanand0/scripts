@@ -2,6 +2,30 @@
 
 Prompts for setup.{fish,bash}.
 
+## Always on top, 04 Dec 2026
+
+<!-- GNOME Always On Top Shortcut: https://chatgpt.com/c/6b128656-7fb8-83ec-b91a-6f561cf15a5a -->
+
+Does GNOME have a global shortcut of some kind that can make a window stay always on top? If not, what're the canonical ways to do this?
+
+---
+
+On @LocalMCP2 modify ~/code/scripts/setup/media-keys.dconf to set Super+T (no shift) to bind to always-on-top
+
+---
+
+OK, do that for me via @Remote Desktop Commander
+
+---
+
+Wait a sec. A few clarifications. I want you to just modify ~/code/scripts/setup/media-keys.dconf on @Remote Desktop Commander - graphene. Set it up in a way so that when I run:
+
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[]"
+dconf reset -f /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/
+dconf load /org/gnome/settings-daemon/plugins/media-keys/ < ~/code/scripts/setup/media-keys.dconf
+
+... these will get loaded - but I'll do that myself.
+
 ## pullplutonium, 04 Dec 2026
 
 <!--
