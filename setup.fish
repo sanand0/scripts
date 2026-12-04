@@ -252,6 +252,42 @@ abbr --add redirectsync  rclone bisync ~/r2/redirect r2:redirect $_RCLONE_BISYNC
 abbr --add plutonium 'ssh -t plutonium tmux new -As main'
 abbr --add codepl 'code --folder-uri "vscode-remote://ssh-remote+plutonium/C:/code/scripts"'
 
+function pullplutonium --description 'Push local commits if needed, then pull on Plutonium'
+  set -l repo (git rev-parse --show-toplevel 2>/dev/null)
+  set -l code_root (path resolve ~/code)
+  if not string match -q -- "$code_root/*" "$repo"
+    echo 'pullplutonium: Run this inside a Git checkout under ~/code/.' >&2
+    return 1
+  end
+
+  set -l branch (git symbolic-ref -q HEAD)
+  set -l remote
+  set -l upstream_ref
+  if test -n "$branch"
+    set remote (git for-each-ref --format='%(upstream:remotename)' -- "$branch")
+    set upstream_ref (git for-each-ref --format='%(upstream:remoteref)' -- "$branch")
+  end
+  if test -z "$remote"; or test -z "$upstream_ref"
+    echo 'pullplutonium: The current branch needs a configured GitHub upstream.' >&2
+    return 1
+  end
+  if not git remote get-url "$remote" | string match -qi -r '^((https?|ssh|git)://([^/@\s]+@)?github\.com/|git@github\.com:)[^/\s]+/[^/\s]+$'
+    echo 'pullplutonium: The current branch upstream must be on GitHub.' >&2
+    return 1
+  end
+
+  git fetch --no-tags -- "$remote" "$upstream_ref"; or return
+  set -l ahead (git rev-list --count FETCH_HEAD..HEAD); or return
+  if test "$ahead" -gt 0
+    git push -- "$remote" "HEAD:$upstream_ref"; or return
+  end
+
+  set -l relative (string replace -- "$code_root/" '' "$repo")
+  set -l escaped (string replace -a "'" "'\\''" -- "$relative")
+  printf "git -C './%s' --git-dir=.git pull --ff-only\n" "$escaped" |
+    ssh -T plutonium 'C:/cygwin/bin/bash.exe -lc "cd /cygdrive/c/code && exec bash -s"'
+end
+
 # Back up files to Hetzner Storage Box. See ~/.ssh/config for hetzner host config.
 # Set up SSH key via https://docs.hetzner.com/storage/storage-box/backup-space-ssh-keys
 # Keep in sync with ~/code/scripts/daily-activities

@@ -2,6 +2,26 @@
 
 Prompts for setup.{fish,bash}.
 
+## pullplutonium, 04 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+In `setup.fish`, alongside the `plutonium` abbr, add a `pullplutonium` abbr that pulls the current repo on Plutonium.
+Make sure CWD is a git repo under ~/code/ with a github remote. Use `ssh plutonium` to pull the repo there, under ~/code/ (same as `C:\code\`).
+
+---
+
+Push the repo locally if required. But don't commit anything.
+
+---
+
+No no, what I meant is, the `pullplutonium` function should push from the cwd if required.
+
+<!-- codex resume 01a24033-67bc-7662-b943-f89cf553854c -->
+
 ## Fix accept-invites on Plutonium, 02 Dec 2026
 
 <!-- Diagnose GWS Authentication Failure: https://chatgpt.com/c/6b0fea92-9bf4-83ec-88f2-440896234010 (Wed 2 Dec 2026, 5:55 PM SGT) -->
