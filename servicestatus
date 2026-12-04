@@ -12,6 +12,8 @@ from systemd or an `END status=ok|failed|skipped` line - so new services and job
 By default each line summarizes a service + command's runs in the window: the latest status, plus
 "[k/n not ok]" if any run in the window was not ok. Failures repeating with the same message on
 --persistent distinct days are hidden. --all lists every run separately, hiding nothing.
+🟠 Repository skips come from sync-plutonium's run log, including manual runs.
+The default view shows skips from the latest sync attempt. --all shows every skip in the window.
 
 \b
 Examples:
@@ -41,6 +43,7 @@ import typer
 
 SERVICES_DIR = Path(__file__).resolve().parent / "services"
 STATE_FILE = Path.home() / ".cache/sanand-scripts/servicestatus/seen.json"
+SYNC_LOG = STATE_FILE.parents[1] / "sync-plutonium/run.log"
 TZ_ABBR = {"Asia/Singapore": "SGT", "Asia/Kolkata": "IST", "Asia/Calcutta": "IST", "Europe/London": None}
 EMOJI = {"ok": "🟢", "warn": "🟡", "fail": "🔴"}
 COLOR = {"ok": "", "warn": "\x1b[33m", "fail": "\x1b[31m"}
@@ -51,6 +54,7 @@ STAMP_RE = re.compile(r"^(?:\S{1,2}\s+)?\d{4}-\d\d-\d\dT[\d:.,]+(?:Z|[+-]\d\d:?\
 JOB_RE = re.compile(r"^[\w.@-]+: (start|ok|failed|skip) ([\w.@-]+)(?::\s*(.*)|\s+(.*))?$")
 END_RE = re.compile(r"\bEND status=(\w+)")
 SKIP_RE = re.compile(r"\bSKIP reason=(\S+)")
+REPO_SKIP_RE = re.compile(r"REPO ((repo=.+?) status=skipped reason=\S+)")
 NOISE_RE = re.compile(r"^(\s|[│╭╰┃─━╮╯]|Traceback|File \"|[~^]+$)")
 STRONG_RE = re.compile(
     r"error|fail|fatal|denied|could not|cannot|unable|not found|no such|refused|timed? ?out|invalid"
@@ -238,6 +242,29 @@ def journal_runs(units: dict[str, tuple[str, str]], since: dt.datetime, until: d
     return runs
 
 
+def sync_repo_skips(since: dt.datetime, until: dt.datetime, show_all: bool) -> list[Run]:
+    """Read repo skips once from the sync log, which also covers runs outside systemd."""
+    runs = []
+    if not SYNC_LOG.exists():
+        return runs
+    with SYNC_LOG.open(encoding="utf-8") as log:
+        for line in log:
+            marker, _, rest = line.rstrip().partition(" ")
+            stamp, _, message = rest.partition(" ")
+            start = marker == "🟢" and message.startswith("START mode=")
+            skip = REPO_SKIP_RE.fullmatch(message) if marker == "🟠" else None
+            if not (start or skip):
+                continue
+            when = dt.datetime.fromisoformat(stamp).astimezone()
+            if when > until:
+                continue
+            if start and not show_all:
+                runs.clear()
+            if skip and when >= since:
+                runs.append(Run("sync-plutonium", skip[2], when, "warn", skip[1]))
+    return runs
+
+
 def tz_abbr(when: dt.datetime) -> str:
     zone = os.environ.get("TZ") or (os.path.realpath("/etc/localtime").split("zoneinfo/")[-1])
     return TZ_ABBR.get(zone) or when.tzname() or ""
@@ -316,8 +343,12 @@ def text_lines(rows: list[dict], width: int, use_color: bool):
     svc_w = max((len(r["service"]) for r in rows), default=0)
     job_w = max((len(r["job"]) for r in rows), default=0)
     for row in rows:
-        head = f"{EMOJI[row['level']]} {fmt_time(row['_end']):<33} {row['service']:<{svc_w}}  {row['job']:<{job_w}}"
+        repo_skip = row["service"] == "sync-plutonium" and row["job"].startswith("repo=")
+        emoji = "🟠" if repo_skip else EMOJI[row["level"]]
+        head = f"{emoji} {fmt_time(row['_end']):<33} {row['service']:<{svc_w}}  {row['job']:<{job_w}}"
         tail = row["message"]
+        if repo_skip:
+            tail = tail.removeprefix(f"{row['job']} ")
         if row["failed"] and row["runs"] > 1:
             tail = f"[{row['failed']}/{row['runs']} not ok] {tail}".rstrip()
         tail = tail[: max(width - len(head) - 4, 20)] if len(head) + 3 + len(tail) > width else tail
@@ -349,6 +380,8 @@ def main(
     start = now - dt.timedelta(days=lookback)
     runs = journal_runs(units, start, now)
     rows = every_run(runs, since) if show_all else summarize(runs, since, persistent)
+    if "sync-plutonium.service" in units:
+        rows += every_run(sync_repo_skips(since, now, show_all), since)
     rows += [] if until else overdue(periods, now)
     rows = [r for r in rows if name.lower() in f"{r['service']} {r['job']}".lower()]
     hidden = [r for r in rows if r["persistent"]]

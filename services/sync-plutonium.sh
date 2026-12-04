@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Hourly Graphene -> Plutonium sync; update changed files, never delete.
+# Full file reconciliation runs on the first sync and every 24 hours thereafter.
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
@@ -69,11 +70,14 @@ fi
 
 mode=apply
 dry_run=()
-case "${1:-}" in
-  "") ;;
-  --dry-run) mode=dry-run; dry_run=(--dry-run) ;;
-  *) printf 'Usage: %s [--dry-run]\n' "$0" >&2; exit 2 ;;
-esac
+force_full=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) mode=dry-run; dry_run=(--dry-run) ;;
+    --full) force_full=1 ;;
+    *) printf 'Usage: %s [--dry-run] [--full]\n' "$0" >&2; exit 2 ;;
+  esac
+done
 
 started=$(date +%s)
 status=ok
@@ -174,29 +178,72 @@ fi
 
 # Preserve Documents filenames containing ':' with Windows-safe '%3A' names.
 # Other invalid names, case collisions and unsafe symlinks still fail the sync.
-if ! python3 - "$work" "${SKIP_DIRS[@]}" -- "${validate_sources[@]}" >"$work/check.log" 2>&1 <<'PY_VALIDATE'
-import fnmatch, os, re, sys
+if ! python3 - "$work" "$cache" "$force_full" "$started" \
+    "${SKIP_DIRS[@]}" -- "${SYNC_DIRS[@]}" "${SYNC_FILES[@]}" -- "${WEB_SYNC_DIRS[@]}" -- \
+    "${validate_sources[@]}" >"$work/check.log" 2>&1 <<'PY_VALIDATE'
+import fnmatch, json, os, re, stat, sys
 from collections import Counter
 from pathlib import Path
 
-work = Path(sys.argv[1])
-split = sys.argv.index("--")
-skip_dirs = sys.argv[2:split]
-roots = [Path(arg).resolve() for arg in sys.argv[split + 1:]]
-documents = roots[0]
+work, cache = map(Path, sys.argv[1:3])
+force_full, started = map(int, sys.argv[3:5])
+args = iter(sys.argv[5:])
+
+
+def section():
+    result = []
+    for arg in args:
+        if arg == "--":
+            break
+        result.append(arg)
+    return result
+
+
+skip_dirs, paths, web_paths, roots = section(), section(), section(), section()
+home = Path.home()
+documents = Path(roots[0]).resolve()
+groups = {
+    home / "Documents": "documents",
+    **{home / path: "paths" for path in paths},
+    **{home / path: "web-paths" for path in web_paths},
+}
+files = {group: {} for group in (*dict.fromkeys(groups.values()), "documents-renamed")}
+
+
+def remember(group, relative, info):
+    kind = stat.S_IFMT(info.st_mode)
+    files[group][str(relative)] = (
+        [kind] if stat.S_ISDIR(kind)
+        else [kind, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    )
+
+
 renames = []
-for root in roots:
+for original in map(Path, roots):
+    group = groups.get(original)
+    root = original.resolve()
+    prefix = original.relative_to(home) if group and group != "documents" else Path()
     if root.is_file():
         if any(c in root.name for c in '<>:"\\|?*'):
             sys.exit(f"Unsafe Windows filename: {root}")
+        if group:
+            remember(group, prefix, root.stat())
         continue
-    for base, dirs, files in os.walk(root, followlinks=False):
+    if group and group != "documents":
+        remember(group, prefix, root.stat())
+    for base, dirs, names_in_dir in os.walk(root, followlinks=False):
         dirs[:] = [d for d in dirs
                    if not any(fnmatch.fnmatchcase(d, pattern) for pattern in skip_dirs)]
-        names = dirs + files
+        names = dirs + names_in_dir
+        relative_base = prefix / Path(base).relative_to(root)
         folded = Counter(n.casefold() for n in names)
         for name in names:
             path = Path(base, name)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            renamed = None
             stem = name.rstrip(" .").split(".")[0].upper()
             reserved = stem in {"CON", "PRN", "AUX", "NUL"} or bool(re.fullmatch(r"(COM|LPT)[1-9]", stem))
             forbidden = any(c in name for c in '<>:"\\|?*')
@@ -205,19 +252,26 @@ for root in roots:
             if (forbidden or trailing or reserved or collision):
                 # Only rename ordinary Documents files with colons, not directories.
                 safe = name.replace(":", "%3A")
-                if (root == documents and name in files and ":" in name
+                if (root == documents and name in names_in_dir and ":" in name
                     and not any(c in name for c in '<>"\\|?*')
                     and not trailing and not reserved and not collision
                     and "\n" not in name and "\r" not in name
                     and safe.casefold() not in folded):
                     rel = path.relative_to(documents)
-                    renames.append((rel, rel.with_name(safe), path))
+                    renamed = rel.with_name(safe)
+                    renames.append((rel, renamed, path))
                 else:
                     sys.exit(f"Unsafe Windows name or case collision: {path}")
-            if path.is_symlink():
+            if stat.S_ISLNK(info.st_mode):
                 target = path.resolve(strict=True)
                 if not target.is_relative_to(root) or not target.is_file():
                     sys.exit(f"Unsafe symlink target: {path} -> {target}")
+                info = target.stat()
+            if group:
+                if renamed is not None:
+                    remember("documents-renamed", renamed, info)
+                else:
+                    remember(group, relative_base / name, info)
 
 exclude = work / "documents-excludes"
 rename_log = work / "documents-renames.tsv"
@@ -230,6 +284,28 @@ with exclude.open("w") as exclusions, rename_log.open("w") as log:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(source)
         log.write(f"{rel}\t{safe_rel}\n")
+
+# Store the source state observed before transfer. A later change will differ
+# on the next run even if it happened while rsync was still working.
+policy = [1, skip_dirs, roots, paths, web_paths]
+previous = {}
+manifest = cache / "files.json"
+if manifest.exists():
+    try:
+        previous = json.loads(manifest.read_text())
+    except (UnicodeError, ValueError):
+        pass
+full_at = previous.get("full_at", 0)
+full = force_full or previous.get("policy") != policy or not 0 <= started - full_at < 86400
+(work / "file-mode").write_text("full\n" if full else "incremental\n")
+if not full:
+    for group, entries in files.items():
+        baseline = previous["files"][group]
+        changed = sorted(name for name, info in entries.items() if baseline.get(name) != info)
+        (work / f"{group}.list").write_bytes(b"".join(os.fsencode(name) + b"\0" for name in changed))
+(work / "files.json").write_text(json.dumps({
+    "policy": policy, "full_at": started if full else full_at, "files": files,
+}, separators=(",", ":")))
 PY_VALIDATE
 then
   fail 2 "NTFS-compatibility $(head -c 500 "$work/check.log")"
@@ -291,12 +367,25 @@ run_sync() {
   log '🟢' "SYNC group=$label status=ok"
 }
 
-# Keep the original Documents mirror unchanged.
-run_sync documents --exclude-from="$work/documents-excludes" \
-  "$HOME/Documents/" "Anand@plutonium:/cygdrive/c/Documents/"
-if [[ -s "$work/documents-renames.tsv" ]]; then
-  run_sync documents-renamed --relative \
-    "$work/windows-renamed/./Documents/" "Anand@plutonium:/cygdrive/c/"
+read -r file_mode <"$work/file-mode"
+log '🟢' "SYNC files=$file_mode"
+run_incremental() {
+  local group=$1
+  shift
+  [[ -s "$work/$group.list" ]] || return 0
+  run_sync "$group" --no-recursive --dirs --from0 --files-from="$work/$group.list" "$@"
+}
+
+if [[ "$file_mode" == full ]]; then
+  run_sync documents --exclude-from="$work/documents-excludes" \
+    "$HOME/Documents/" "Anand@plutonium:/cygdrive/c/Documents/"
+  if [[ -s "$work/documents-renames.tsv" ]]; then
+    run_sync documents-renamed --relative \
+      "$work/windows-renamed/./Documents/" "Anand@plutonium:/cygdrive/c/"
+  fi
+else
+  run_incremental documents "$HOME/Documents/" "Anand@plutonium:/cygdrive/c/Documents/"
+  run_incremental documents-renamed "$work/windows-renamed/Documents/" "Anand@plutonium:/cygdrive/c/Documents/"
 fi
 
 # Stage only links under a temporary 'graphene/' directory so rsync --relative
@@ -335,24 +424,34 @@ done
 for relative in "${SYNC_FILES[@]}"; do
   sync_paths+=("$HOME/./$relative")
 done
-run_sync paths --relative "${sync_paths[@]}" "Anand@plutonium:/cygdrive/c/"
 
 # Grant only group read/traversal on new web-browsable copies, not secrets.
 web_paths=()
 for relative in "${WEB_SYNC_DIRS[@]}"; do
   web_paths+=("$HOME/./$relative/")
 done
-run_sync web-paths --relative --chmod=g+rX "${web_paths[@]}" "Anand@plutonium:/cygdrive/c/"
+if [[ "$file_mode" == full ]]; then
+  run_sync paths --relative "${sync_paths[@]}" "Anand@plutonium:/cygdrive/c/"
+  run_sync web-paths --relative --chmod=g+rX "${web_paths[@]}" "Anand@plutonium:/cygdrive/c/"
+else
+  run_incremental paths "$HOME/" "Anand@plutonium:/cygdrive/c/"
+  run_incremental web-paths --chmod=g+rX "$HOME/" "Anand@plutonium:/cygdrive/c/"
+fi
+if [[ "$mode" == apply ]]; then
+  mv -- "$work/files.json" "$cache/files.json.new"
+  mv -f -- "$cache/files.json.new" "$cache/files.json"
+fi
 
 # Reflogs distinguish successful local pushes from commits and fetches.
 repo_pulls() {
-  local dotgit repo ref commit remote url push upstream create
+  local dotgit since repo ref commit remote url push upstream create id
   local -a pushes
   : >"$work/pulls"
-  while IFS= read -r -d '' dotgit; do
+  while IFS= read -r -d '' dotgit && IFS= read -r -d '' since; do
     repo=${dotgit%/.git}
+    repo_scan_count=$((repo_scan_count + 1))
     git rev-parse --resolve-git-dir "$dotgit" >/dev/null 2>&1 || continue
-    git -C "$repo" reflog show --remotes --since="@$REPO_PUSH_SINCE" \
+    git -C "$repo" reflog show --remotes --since="@$((since / 1000000000))" \
       --date=unix --format='%gD %H %gs' >"$work/reflog" 2>"$work/git.err" ||
       fail "$?" "group=git repo=${repo#"$HOME/code/"} reflog detail=$(head -c 500 "$work/git.err")"
     mapfile -t pushes < <(awk '/ update by push$/ {
@@ -360,6 +459,10 @@ repo_pulls() {
       if ($1 !~ /\/HEAD$/ && !seen[$1]++) print $1, $2
     }' "$work/reflog")
     (( ${#pushes[@]} )) || continue
+    id=$pull_repo_count
+    pull_repo_count=$((pull_repo_count + 1))
+    pull_repos+=("$dotgit")
+    pull_since+=("$since")
     upstream=$(git -C "$repo" rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null) || upstream=
     for push in "${pushes[@]}"; do
       read -r ref commit <<<"$push"
@@ -371,19 +474,69 @@ repo_pulls() {
       if [[ "$ref" == "$upstream" ]] || (( ${#pushes[@]} == 1 )); then
         create=yes
       fi
-      printf 'pull_repo %q %q %q %q %q %q\n' "${repo#"$HOME/code/"}" "$ref" "$commit" "$url" "$mode" "$create" >>"$work/pulls"
+      printf 'pull_repo %q %q %q %q %q %q %d\n' "${repo#"$HOME/code/"}" "$ref" "$commit" "$url" "$mode" "$create" "$id" >>"$work/pulls"
     done
-  done <"$work/repos"
+  done <"$work/updated-repos"
 }
 
 find_excludes=()
 for dir in "${SKIP_DIRS[@]}"; do
   find_excludes+=(-name "$dir" -prune -o)
 done
+: >"$work/git-scan-start"
 find "$HOME/code" "${find_excludes[@]}" \
   \( -name .git -prune -print0 \) -o \
   \( -type d \( -name '.*' -o ! -readable -o ! -executable \) -prune \) >"$work/repos" 2>"$work/git.err" ||
   fail "$?" "group=git discovery detail=$(head -c 500 "$work/git.err")"
+
+# Ordinary Git repositories expose remote-tracking reflogs as files. Check
+# their metadata cheaply, and let Git inspect linked worktrees and reftables.
+# Keep the older cutoff for repos whose last remote attempt was skipped.
+if ! python3 - "$work" "$cache" "$REPO_PUSH_SINCE" \
+    >"$work/updated-repos" 2>"$work/git.err" <<'PY_REPOS'
+import os, sys
+from pathlib import Path
+
+work, cache = map(Path, sys.argv[1:3])
+initial = int(sys.argv[3]) * 10**9
+started = (work / "git-scan-start").stat().st_mtime_ns
+(work / "git-next").write_text(f"{started}\n")
+state = cache / "git-cursor"
+since, pending = initial, {}
+if state.exists():
+    cursor, *items = state.read_bytes().split(b"\0")[:-1]
+    if initial <= int(cursor) <= started:
+        since = int(cursor)
+        pending = {path: int(stamp) for path, stamp in zip(items[::2], items[1::2], strict=True)}
+
+
+def failed_walk(error):
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def updated(git_dir, cutoff):
+    if not git_dir.is_dir() or (git_dir / "commondir").exists() or (git_dir / "reftable").exists():
+        return True
+    for base, _, names in os.walk(git_dir / "logs/refs/remotes", onerror=failed_walk):
+        for name in names:
+            try:
+                if os.stat(os.path.join(base, name)).st_ctime_ns >= cutoff:
+                    return True
+            except FileNotFoundError:
+                continue  # Git can remove a ref while we are walking its logs.
+    return False
+
+
+for path in (work / "repos").read_bytes().split(b"\0")[:-1]:
+    cutoff = pending.get(path, since)
+    git_dir = Path(os.fsdecode(path))
+    if path in pending or updated(git_dir, cutoff):
+        sys.stdout.buffer.write(path + b"\0" + str(cutoff).encode() + b"\0")
+PY_REPOS
+then
+  fail 2 "group=git discovery detail=$(head -c 500 "$work/git.err")"
+fi
 
 cat >"$work/pull.sh" <<'PULL_REPOS'
 set -Eeuo pipefail
@@ -401,6 +554,11 @@ repo_url() {
       ;;
     *) printf '%s' "$1" ;;
   esac
+}
+
+skip_repo() {
+  printf 'REPO repo=%s status=skipped reason=%s\n' "$repo" "$1"
+  printf 'RETRY %d\n' "$repo_id"
 }
 
 # Build a complete checkout beside its final path, then install it without
@@ -445,7 +603,7 @@ create_checkout() (
     output=$(cd -- "$repo" && git --git-dir="../${stage##*/}/.git" --work-tree=. \
       status --porcelain --untracked-files=normal --ignore-submodules=none)
     if [[ -n "$output" ]]; then
-      printf 'REPO repo=%s status=skipped reason=existing-files-differ\n' "$repo"
+      skip_repo existing-files-differ
       return 0
     fi
     mv --no-clobber --no-target-directory -- "$stage/.git" "$repo/.git"
@@ -465,7 +623,7 @@ create_checkout() (
 )
 
 pull_repo() (
-  local repo=$1 ref=$2 commit=$3 source_url=$4 mode=$5 create=$6
+  local repo=$1 ref=$2 commit=$3 source_url=$4 mode=$5 create=$6 repo_id=$7
   local branch head remote upstream url dirty state output prefix
   local pushed_remote=${ref#refs/remotes/} name tracking=no add_remote=no
   trap 'printf "repo=%s failed at line %s\n" "$repo" "$LINENO" >&2' ERR
@@ -482,7 +640,7 @@ pull_repo() (
   fi
   if [[ ! -e "$repo/.git" ]]; then
     if [[ -e "$repo" && ! -d "$repo" ]]; then
-      printf 'REPO repo=%s status=skipped reason=occupied-path\n' "$repo"
+      skip_repo occupied-path
     elif [[ "$create" == yes ]]; then
       create_checkout "$repo" "$ref" "$commit" "$source_url" "$mode"
     fi
@@ -495,7 +653,7 @@ pull_repo() (
     exit 1
   fi
   if ! branch=$(git symbolic-ref --quiet HEAD); then
-    printf 'REPO repo=%s status=skipped reason=detached-checkout\n' "$repo"
+    skip_repo detached-checkout
     return 0
   fi
   remote=$(git config --get "branch.${branch#refs/heads/}.remote") || remote=
@@ -503,21 +661,21 @@ pull_repo() (
   if [[ -z "$remote" || -z "$upstream" ]]; then
     if [[ "$branch" != "refs/heads/$name" || "${remote:-$pushed_remote}" != "$pushed_remote" ||
           "${upstream:-refs/heads/$name}" != "refs/heads/$name" ]]; then
-      printf 'REPO repo=%s status=skipped reason=different-branch\n' "$repo"
+      skip_repo different-branch
       return 0
     fi
     tracking=yes
     remote=$pushed_remote
     upstream=refs/heads/$name
   elif [[ "$remote" != "$pushed_remote" || "$upstream" != "refs/heads/$name" ]]; then
-    printf 'REPO repo=%s status=skipped reason=different-upstream\n' "$repo"
+    skip_repo different-upstream
     return 0
   fi
   if ! url=$(git remote get-url "$remote" 2>/dev/null); then
     add_remote=yes
     tracking=yes
   elif [[ "$(repo_url "$url")" != "$(repo_url "$source_url")" ]]; then
-    printf 'REPO repo=%s status=skipped reason=different-remote\n' "$repo"
+    skip_repo different-remote
     return 0
   fi
   local current=no
@@ -530,13 +688,13 @@ pull_repo() (
   head=$(git rev-parse HEAD)
   for state in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer BISECT_START; do
     if [[ -e "$(git rev-parse --git-path "$state")" ]]; then
-      printf 'REPO repo=%s status=skipped reason=git-operation-in-progress\n' "$repo"
+      skip_repo git-operation-in-progress
       return 0
     fi
   done
   dirty=$(git status --porcelain --untracked-files=normal --ignore-submodules=none)
   if [[ -n "$dirty" ]]; then
-    printf 'REPO repo=%s status=skipped reason=dirty-checkout\n' "$repo"
+    skip_repo dirty-checkout
     return 0
   fi
   if [[ "$mode" == dry-run ]]; then
@@ -580,6 +738,11 @@ pull_repo() (
   fi
 )
 PULL_REPOS
+pull_repos=()
+pull_since=()
+retry_repos=()
+pull_repo_count=0
+repo_scan_count=0
 repo_pulls
 if [[ -s "$work/pulls" ]]; then
   cat "$work/pulls" >>"$work/pull.sh"
@@ -587,6 +750,10 @@ if [[ -s "$work/pulls" ]]; then
   $ssh_cmd Anand@plutonium 'C:/cygwin/bin/bash.exe -lc "cd /cygdrive/c/code && exec bash -s"' \
     <"$work/pull.sh" >"$work/git.log" 2>"$work/git.err" || code=$?
   while IFS= read -r line; do
+    if [[ "$line" =~ ^RETRY\ (0|[1-9][0-9]{0,8})$ ]] && (( BASH_REMATCH[1] < pull_repo_count )); then
+      retry_repos[${BASH_REMATCH[1]}]=1
+      continue
+    fi
     marker='🟢'
     [[ "$line" != REPO\ * ]] || marker='🟠'
     log "$marker" "$line"
@@ -595,6 +762,17 @@ if [[ -s "$work/pulls" ]]; then
     fail "$code" "group=git detail=$(head -c 500 "$work/git.err")"
   fi
 fi
+if [[ "$mode" == apply ]]; then
+  read -r git_next <"$work/git-next"
+  {
+    printf '%s\0' "$git_next"
+    for id in "${!retry_repos[@]}"; do
+      printf '%s\0%s\0' "${pull_repos[id]}" "${pull_since[id]}"
+    done
+  } >"$cache/git-cursor.new"
+  mv -f -- "$cache/git-cursor.new" "$cache/git-cursor"
+fi
+log '🟢' "SYNC group=git status=ok scanned=$repo_scan_count"
 
 # Plutonium's Twitter CLI can't decrypt its own browser cookies (Windows DPAPI),
 # so export Graphene's auth_token + ct0 and install them as ~/.twitter-auth.

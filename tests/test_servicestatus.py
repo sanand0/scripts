@@ -139,8 +139,48 @@ def test_all_lists_every_run_in_window():
     assert (row["level"], row["failed"], row["runs"]) == ("ok", 1, 3)  # a recovered failure is still counted
 
 
+def test_sync_repo_skips_from_run_log(monkeypatch, tmp_path):
+    log = tmp_path / "run.log"
+    log.write_text(
+        "🟢 2026-12-04T09:13:38+08:00 START mode=apply\n"
+        "🟠 2026-12-04T09:16:54+08:00 REPO repo=old status=skipped reason=existing-files-differ\n"
+        "🟢 2026-12-04T09:22:00+08:00 START mode=apply\n"
+        "🟠 2026-12-04T09:25:14+08:00 REPO repo=scripts status=skipped reason=dirty-checkout\n"
+        "🟠 2026-12-04T09:25:14+08:00 REPO repo=tools status=skipped reason=different-upstream\n"
+        "🟢 2026-12-04T09:25:14+08:00 PULLED repo=another commit=abc\n"
+        "🟢 2026-12-04T09:25:16+08:00 END status=ok mode=apply\n"
+        "🟢 2026-12-04T09:27:00+08:00 START mode=apply\n"
+        "🟠 2026-12-04T09:28:00+08:00 REPO repo=future status=skipped reason=dirty-checkout\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ss, "SYNC_LOG", log)
+    latest_time = dt.datetime.fromisoformat("2026-12-04T09:25:14+08:00").astimezone()
+    monkeypatch.setattr(ss, "journal_runs", lambda *args: [
+        ss.Run("daily-activities", "backupgoogle", latest_time, "warn", "skipped: metered"),
+    ])
+    args = ["--no-ok", "--until", "2026-12-04T09:26:00+08:00"]
+    runner = CliRunner()
+    last = ss.fmt_time(latest_time)
+    earlier = ss.fmt_time(dt.datetime.fromisoformat("2026-12-04T09:16:54+08:00").astimezone())
+    expected = [
+        f"🟡 {last:<33} daily-activities  backupgoogle  skipped: metered",
+        f"🟠 {last:<33} sync-plutonium    repo=scripts  status=skipped reason=dirty-checkout",
+        f"🟠 {last:<33} sync-plutonium    repo=tools    status=skipped reason=different-upstream",
+    ]
+    latest = runner.invoke(ss.app, args)
+    assert latest.exit_code == 0, latest.output
+    assert latest.output.splitlines() == expected
+    history = runner.invoke(ss.app, [*args, "--all"])
+    assert history.exit_code == 0, history.output
+    assert history.output.splitlines() == [
+        f"🟠 {earlier:<33} sync-plutonium    repo=old      status=skipped reason=existing-files-differ",
+        *expected,
+    ]
+
+
 def test_prompt_refresh_keeps_unread_alerts_and_skips_seen_or_ok(monkeypatch, tmp_path):
     monkeypatch.setattr(ss, "STATE_FILE", tmp_path / "seen.json")
+    monkeypatch.setattr(ss, "SYNC_LOG", tmp_path / "missing.log")
     end = T0 + dt.timedelta(hours=1)
     runs = [ss.Run("example", "backup", end, "warn", "disk almost full"),
             ss.Run("example", "index", end, "ok")]

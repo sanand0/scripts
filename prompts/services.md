@@ -1,6 +1,53 @@
 # services
 
-## Sync repos
+## Faster sync, 04 Sep 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+How can we speed up `services/sync-plutonium.sh` as much as possible?
+It shouldn't take so long to transfer files incrementally.
+What's taking time? What's the best (native, minimally invasive) way to speed it up?
+
+---
+
+I prefer the fastest hourly runs - so use the change list.
+Also, locally, just scan git repos updated since the last successful remote pull.
+Implement and test.
+
+<!-- codex resume 01a23eaa-79fc-7150-aa21-bf1416448854 -->
+
+## Service status logs, 04 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+`servicestatus` did not show the following rows that sync-plutonium.sh reported:
+
+🟠 2026-12-04T09:25:14+08:00 REPO repo=scripts status=skipped reason=dirty-checkout
+🟠 2026-12-04T09:25:14+08:00 REPO repo=private-research status=skipped reason=dirty-checkout
+🟠 2026-12-04T09:25:14+08:00 REPO repo=chatgpt-to-markdown status=skipped reason=dirty-checkout
+🟠 2026-12-04T09:25:14+08:00 REPO repo=tds-network-games status=skipped reason=dirty-checkout
+🟠 2026-12-04T09:25:14+08:00 REPO repo=exam status=skipped reason=dirty-checkout
+🟠 2026-12-04T09:25:14+08:00 REPO repo=tools status=skipped reason=different-upstream
+🟠 2026-12-04T09:25:14+08:00 REPO repo=infra status=skipped reason=dirty-checkout
+🟠 2026-12-04T09:25:14+08:00 REPO repo=blog status=skipped reason=dirty-checkout
+
+I would like it to have shown the same lines, re-formatted, like this:
+
+🟠 Fri 4 Dec 2026, 09:25:14 am SGT\tsync-plutonium\trepo=scripts status=skipped reason=dirty-checkout
+
+---
+
+Rather than using tabs use the same alignment servicestatus used before. I want it to look like a single seamless table. See if this can help simplify the code.
+
+<!-- codex resume 01a23eab-36ed-75d0-ae79-1f0cc8a8d777 -->
+
+## Sync repos, 04 Dec 2026
 
 <!--
 cd ~/code/scripts
