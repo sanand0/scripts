@@ -1,5 +1,19 @@
 # backupchatgpt.py
 
+## Evaluate need, 04 Dec 2026
+
+<!--
+cd ~/code/scripts/
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+`chatcli backup` works well. It saves files into `~/Documents/chatgpt/` instead of `~/Documents/data/chatgpt/`.
+That serves my need. Do we still need this file? Can I archive it? Any dependencies?
+Does anything trigger `backupchatgpt.py` and when (e.g. keyboard shortcut, service, timer, other script, etc.)?
+Let me know if I can stop it from being triggered.
+
+<!-- codex resume 01a23e90-3f6e-7871-a44c-35dd8ebeb8f7 -->
+
 ## Switch to anand-chrome-tools, 19 Nov 2026
 
 <!--

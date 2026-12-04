@@ -1,5 +1,21 @@
 # services
 
+## Sync repos
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Modify `services/sync-plutonium.sh` to safely `git pull` repos pushed from `~/code` since the commit.
+Log errors in a single line that `servicestatus` can report in a single 🔴 line.
+
+---
+
+Create the upstream and checkout if required.
+
+<!-- codex resume 01a23e7e-4b41-7bb3-8105-dc3d6bf041e6 -->
+
 ## Sync Twitter CLI auth to Plutonium
 
 <!--
