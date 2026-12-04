@@ -15,6 +15,7 @@ Examples:
   phoneaudio off                    # Disable phone → meeting audio
   phoneaudio --format json | jaq .
 
+While sharing, Mic + Phone follows the microphone selected in Settings → Sound.
 Turning sharing off keeps Bluetooth and your microphone connected.
 """
 
@@ -22,6 +23,7 @@ import json
 import subprocess
 import sys
 import time
+from collections.abc import Iterable, Iterator
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, NoReturn
@@ -32,6 +34,7 @@ app = typer.Typer(add_completion=False)
 MIX_IN, MIX_OUT = "phone_mix_in", "phone_mix_out"
 SHARE_UNIT = "phoneaudio-share.service"
 PHONE_LINK = "phoneaudio.phone"
+DEFAULT_SOURCE = "default.audio.source"
 # Use the local user bus, including from shells without direct access to systemd's private socket.
 USER_MANAGER = ("--user", "--machine=@.host")
 
@@ -57,20 +60,40 @@ def fail(message: str) -> NoReturn:
     raise typer.Exit(1)
 
 
+def graph_updates(lines: Iterable[str]) -> Iterator[dict[int, dict]]:
+    """Apply pw-dump's initial array and subsequent change arrays."""
+    objects: dict[int, dict] = {}
+    batch: list[str] = []
+    for line in lines:
+        batch.append(line)
+        if line.rstrip() not in {"]", "[]"}:
+            continue
+        changed = False
+        for obj in json.loads("".join(batch)):
+            key = obj["id"]
+            kind = obj.get("type", "").rsplit(":", 1)[-1]
+            if kind in {"Node", "Port", "Link", "Device"} and obj.get("info"):
+                changed |= objects.get(key, {}).get("info", {}).get("props") != obj["info"]["props"]
+                objects[key] = obj
+            elif kind == "Metadata" and obj.get("props", {}).get("metadata.name") == "default":
+                # Metadata updates contain only the entries that changed.
+                for entry in obj["metadata"]:
+                    if entry["subject"] == 0 and entry["key"] in {DEFAULT_SOURCE, None}:
+                        objects[key] = obj | {"default_source": (entry.get("value") or {}).get("name", "")}
+                        changed = True
+            elif not kind and key in objects:
+                del objects[key]
+                changed = True
+        batch.clear()
+        if changed:
+            yield objects
+
+
 class Graph:
     def __init__(self) -> None:
-        # During a profile switch, pw-dump can append changes to its initial snapshot.
-        remaining = run("pw-dump")
-        decoder = json.JSONDecoder()
         objects = {}
-        while remaining:
-            batch, end = decoder.raw_decode(remaining)
-            for obj in batch:
-                if obj.get("type") and obj.get("info"):
-                    objects[obj["id"]] = obj
-                else:
-                    objects.pop(obj["id"], None)
-            remaining = remaining[end:].lstrip()
+        for objects in graph_updates(run("pw-dump").splitlines(keepends=True)):
+            pass
         self.nodes = {o["id"]: o["info"]["props"] for o in objects.values()
                       if o["type"].endswith(":Node")}
         self.sources = {p["node.name"] for p in self.nodes.values()
@@ -86,6 +109,7 @@ class Graph:
                        and (p := o["info"]["props"]).get("device.form-factor") == "phone"
                        and p.get("device.api") == "bluez5" and p.get("api.bluez5.address")}
         self.phone_profiles = {i: objects[i]["info"].get("params", {}) for i in self.phones}
+        self.default_source = next((o["default_source"] for o in objects.values() if "default_source" in o), "")
 
     def name(self, port: int) -> str:
         return self.nodes.get(self.ports.get(port, {}).get("node.id"), {}).get("node.name", "")
@@ -110,12 +134,34 @@ class Graph:
         return [i for i, (src, dst) in self.links.items()
                 if self.name(dst) == MIX_IN and (i in self.tagged_links or self.name(src) in streams)]
 
+    def mic_links(self) -> dict[int, str]:
+        sources = self.mic_sources()
+        return {i: self.name(src) for i, (src, dst) in self.links.items()
+                if self.name(dst) == MIX_IN and self.name(src) in sources}
+
+    def mic_sources(self) -> set[str]:
+        return self.sources - {MIX_OUT} - set(self.phone_streams())
+
+    def microphone(self, previous: str = "") -> str:
+        sources = self.mic_sources()
+        if self.default_source in sources:
+            return self.default_source
+        # If the virtual mix is the system default, keep the last physical mic.
+        if previous in sources:
+            return previous
+        return min(self.mic_links().values(), default="")
+
     def mix_has_mic(self) -> bool:
-        phone_links = set(self.mix_phone_links())
-        sources = {self.name(src) for i, (src, dst) in self.links.items()
-                   if self.name(dst) == MIX_IN and i not in phone_links}
-        return any(pairs <= self.connected for name in sources & self.sources - {MIX_OUT}
-                   if (pairs := self.pairs(name)))
+        pairs = self.pairs(self.microphone())
+        return bool(pairs) and pairs <= self.connected
+
+    def route_mic(self, previous: str = "") -> str:
+        mic = self.microphone(previous)
+        if not (pairs := self.pairs(mic)):
+            return previous
+        self.unlink(i for i, source in self.mic_links().items() if source != mic)
+        self.link(mic, pairs)
+        return mic
 
     def pairs(self, source: str) -> set[tuple[int, int]]:
         src, dst = self.channels(source, "out"), self.channels(MIX_IN, "in")
@@ -134,6 +180,14 @@ class Graph:
                 # Profile changes can remove the ports between the dump and link.
                 current = Graph()
                 if (src, dst) in current.pairs(source) - current.connected:
+                    raise
+
+    def unlink(self, links: Iterable[int]) -> None:
+        for link in links:
+            try:
+                run("pw-link", "-d", str(link))
+            except subprocess.CalledProcessError:
+                if Graph().links.get(link) == self.links[link]:
                     raise
 
 
@@ -183,19 +237,10 @@ def sharing_enabled() -> bool:
 
 
 def share(graph: Graph, address: str) -> None:
-    if not graph.mix_has_mic():
-        source = run("wpctl", "inspect", "@DEFAULT_AUDIO_SOURCE@")
-        mic = next((line.split('"')[1] for line in source.splitlines() if "node.name =" in line), "")
-        if not mic or mic == MIX_OUT or mic in graph.phone_streams():
-            fail("Select your microphone in Settings → Sound first.")
-        graph = ensure_mix(graph)
-        pairs = graph.pairs(mic)
-        if not pairs:
-            fail("Cannot connect your microphone to Mic + Phone. Check your input in Settings → Sound.")
-        graph.link(mic, pairs)
-        graph = Graph()
-        if not graph.mix_has_mic():
-            fail("Your microphone disconnected during setup. Reconnect it, then run phoneaudio on.")
+    if not graph.microphone():
+        fail("Select your microphone in Settings → Sound first.")
+    graph = ensure_mix(graph)
+    graph.route_mic()
     prepare_audio(graph, address)
     run("systemd-run", *USER_MANAGER, "--quiet", "--collect", f"--unit={SHARE_UNIT}",
         "--property=Type=exec", "--property=Restart=on-failure", "--property=RestartSec=1s",
@@ -203,19 +248,19 @@ def share(graph: Graph, address: str) -> None:
 
 
 def watch(address: str) -> None:
-    # The monitor reports ports already present at startup, then additions and removals.
-    with subprocess.Popen(["stdbuf", "-oL", "pw-link", "-m", "-io"],
+    mic = ""
+    with subprocess.Popen(["stdbuf", "-oL", "pw-dump", "-m", "-N"],
                           text=True, stdout=subprocess.PIPE) as monitor:
         try:
             assert monitor.stdout is not None
-            for line in monitor.stdout:
-                if " bluez_input." not in line and f" {MIX_IN}:" not in line:
-                    continue
+            for _ in graph_updates(monitor.stdout):
+                # Several queued updates can describe ports that PipeWire has already replaced.
                 graph = Graph()
+                mic = graph.route_mic(mic)
                 streams = graph.phone_streams(address)
                 if len(streams) == 1:
                     graph.link(streams[0], graph.pairs(streams[0]), phone=True)
-            raise RuntimeError("PipeWire port monitor exited")
+            raise RuntimeError("PipeWire graph monitor exited")
         finally:
             if monitor.poll() is None:
                 monitor.terminate()
@@ -250,18 +295,17 @@ def cli(
         if armed:
             run("systemctl", *USER_MANAGER, "stop", SHARE_UNIT)
         graph = Graph()
-        for link in graph.mix_phone_links():
-            try:
-                run("pw-link", "-d", str(link))
-            except subprocess.CalledProcessError:
-                if link in Graph().mix_phone_links():
-                    raise
+        graph.unlink(graph.mix_phone_links())
         graph, armed = Graph(), False
 
     streams = graph.phone_streams()
     virtual_mic = MIX_OUT in graph.sources
     sharing = virtual_mic and any(pairs <= graph.connected for stream in streams if (pairs := graph.pairs(stream)))
-    if sharing:
+    mic_routed = virtual_mic and graph.mix_has_mic()
+    if (armed or sharing) and not mic_routed:
+        indicator, state = "🟡", "DEGRADED"
+        message = "Microphone missing from Mic + Phone. Check your input in Settings → Sound."
+    elif sharing:
         indicator, state, message = "🟢", "ON", "Phone audio routed to Mic + Phone."
     else:
         count = blocked_count if blocked_count is not None else len(connected_phones(graph))
@@ -281,7 +325,7 @@ def cli(
         enabled = armed or sharing
         typer.echo(json.dumps({
             "sharing": sharing, "phone_streams": streams, "virtual_microphone": virtual_mic,
-            "phone_links": len(graph.mix_phone_links()), "enabled": enabled,
+            "phone_links": len(graph.mix_phone_links()), "enabled": enabled, "microphone_routed": mic_routed,
             "state": state.lower(), "message": message,
             "next_steps": [{"command": "phoneaudio off", "description": "Stop sharing phone audio."} if enabled
                            else {"command": "phoneaudio on", "description": message}],

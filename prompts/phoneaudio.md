@@ -1,5 +1,20 @@
 # phoneaudio
 
+## Fix phoneaudio, 04 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=high
+-->
+
+`phoneaudio on` still picks up output from my phone on the 'Mic + Phone' device but not the Mic output.
+Is that because I changed my headset instrument today?
+But people reported this problem yesterday as well.
+Can you test? Make sure the fix is robust - and it might be important to make sure you know WHAT changed from last time to do that.
+Let me know if you need me to do anything.
+
+<!-- codex resume 01a2400f-0d1e-7d41-80f2-835c2f4a9951 -->
+
 ## Simplify phoneaudio usage, 01 Dec 2026
 
 <!--
