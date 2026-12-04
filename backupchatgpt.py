@@ -1084,7 +1084,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
             elif verbose:
                 if action:
                     actions.add(action)
-                print(f"{icon} {label:<{label_width}}\t{cid}\t{updated_at or '—'}\t{message['title']}", flush=True)
+                filename = message.get("file") or (matches[0].name if matches else f"[UNSAVED] {message['title']}")
+                print(f"{icon} {label:<{label_width}}\t{cid}\t{updated_at or '—'}\t{filename}", flush=True)
             elif not severity:
                 print(f"{cid}\t{message.get('renameStatus', status)}\t{message.get('file', '')}", flush=True)
             return result

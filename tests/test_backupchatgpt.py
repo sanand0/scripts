@@ -1109,13 +1109,13 @@ def test_raw_publication_preserves_exports_and_is_idempotent(tmp_path, capsys, m
     rows = {cid: (label.rstrip(), updated, title) for cid, (label, updated, title) in rows.items()}
     updated = "1970-01-01T00:00:30Z"
     assert rows == {
-        released: ("🟢 would-update", updated, "Same title"), current: ("🟢 done", updated, "Same title"),
-        partial: ("🟡 part", updated, "Same title"), placeholder: ("🟡 wait", updated, "Same title"),
-        working: ("🟡 wait", updated, "Working chat"), image_working: ("🟡 wait", updated, "Working chat"),
-        missing: ("🟡 missing", "1970-01-01T00:00:40Z", "Catalog chat"),
-        legacy: ("🟡 missing", "1970-01-01T00:00:40Z", "—"),
-        stale: ("🟡 stale", "1970-01-01T00:00:31.250000Z", "Renamed in ChatGPT"),
-        corrupt: ("🔴 check", "—", "—"), unknown: ("🔴 check", updated, "Same title"),
+        released: ("🟢 would-update", updated, "Old name.md"), current: ("🟢 done", updated, "Same title.md"),
+        partial: ("🟡 part", updated, "[UNSAVED] Same title"), placeholder: ("🟡 wait", updated, "[UNSAVED] Same title"),
+        working: ("🟡 wait", updated, "[UNSAVED] Working chat"), image_working: ("🟡 wait", updated, "[UNSAVED] Working chat"),
+        missing: ("🟡 missing", "1970-01-01T00:00:40Z", "[UNSAVED] Catalog chat"),
+        legacy: ("🟡 missing", "1970-01-01T00:00:40Z", "[UNSAVED] —"),
+        stale: ("🟡 stale", "1970-01-01T00:00:31.250000Z", "[UNSAVED] Renamed in ChatGPT"),
+        corrupt: ("🔴 check", "—", "[UNSAVED] —"), unknown: ("🔴 check", updated, "Undated.md"),
     }
     assert statuses(True, verbose=False) == attention | {released: "would-update"}
     assert sorted(p.name for p in output.iterdir()) == ["Old name.md", "Same title.md", "Undated.md"]

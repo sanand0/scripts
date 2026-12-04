@@ -1,5 +1,20 @@
 # chatcli
 
+## Show filenames not titles, 04 Dec 2026
+
+<!--
+cd ~/code/anand-chrome-tools
+codex --model gpt-6-luna --config model_reasoning_effort=high
+-->
+
+Modify `chatcli backup --verbose` minimally to display the saved filename (not title) at the end of each line in the logs.
+
+---
+
+Rows without a saved file should show "[UNSAVED] $title" - $title being the actual title.
+
+<!-- codex resume 01a23e42-bbab-7e22-b957-8890e31c2a0d -->
+
 ## Implement reconversion with ChatGPT Rich Text, 01 Dec 2026
 
 <!-- Read Aloud for ai-chat-viewer: https://chatgpt.com/c/6b0e3e9f-7ed0-83ec-b72e-d904baf44f60 -->
