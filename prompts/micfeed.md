@@ -1,5 +1,31 @@
 # phoneaudio
 
+## Convert to micfeed and handle system audio, 04 Dec 2026
+
+<!--
+cd $PWD
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Like `phoneaudio` which plays my phone speakers through my `Mic + Phone` mic, create a `systemaudio` that plays my system's sound output through a `Mic + System` mic so that the system speaker output also goes into mic on GMeet, etc. If you think there are enough commonalities between the two, and it's better to create a common application, feel fre - and think about how best to keep the invocation simple. For example, I'm OK to rename everything to a common command invoked like `micfeed phone on`, `micfeed system on`, etc. Your call.
+
+---
+
+I think it's better to create a single `micfeed phone on|off` and `micfeed system on|off` command. Integrate the two.
+This should manipulate a single mic called "Mic Feed". So I can turn `micfeed phone on` as well as `micfeed system on` at the same time and use it as the default mic.
+BTW, Google Meet, or my tool at https://tools.s-anand.net/record/#?mode=audio - neither could pick up the system audio, I think.
+Implement the change and test it.
+
+--- <!-- steering -->
+
+I'll keep playing music on the system and phone and keep saying something - to help you
+
+---
+
+Is this the simplest, cleanest, most elegant and robust that this application can be? Or can you do better?
+
+<!-- codex resume 01a2403e-cf5c-7492-8080-04232abddd1b -->
+
 ## Fix phoneaudio, 04 Dec 2026
 
 <!--

@@ -1,0 +1,358 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer"]
+# ///
+"""Mix your microphone, Bluetooth phone audio, and Linux playback into Mic Feed.
+
+Select Mic Feed in the app or as the default input in Settings → Sound.
+Turn each feed on or off independently. With both off, Mic Feed carries
+your microphone alone. Pair your phone and select the laptop as its output.
+
+Examples:
+  micfeed system on              # Add the default sound output
+  micfeed phone on               # Add Bluetooth phone audio
+  micfeed system off             # Stop adding the default sound output
+  micfeed --format json | jaq .  # Show both feeds
+
+System sharing captures everything on the default output, including call
+audio and any phone audio playing there. Use a different speaker for the
+call to avoid sending callers their own voices. For the Record tool, choose
+Raw · mono or Raw · stereo to bypass browser voice processing.
+"""
+
+import json
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterable, Iterator
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, NoReturn
+
+import typer
+
+app = typer.Typer(add_completion=False)
+MIX_IN, MIX_OUT = "micfeed_mix_in", "micfeed_mix_out"
+UNIT = "micfeed.service"
+ROUTE = "micfeed.route"
+DEFAULT_SOURCE, DEFAULT_SINK = "default.audio.source", "default.audio.sink"
+SETTINGS = {"phone": "micfeed.phone", "system": "micfeed.system"}
+MIX_SOURCES = {MIX_OUT, "phone_mix_out", "system_mix_out"}
+MIX_SINKS = {MIX_IN, "phone_mix_in", "system_mix_in"}
+# Reach the desktop user manager even from shells without its private socket.
+USER_MANAGER = ("--user", "--machine=@.host")
+Pairs = set[tuple[int, int]]
+
+
+class Feed(StrEnum):
+    phone = "phone"
+    system = "system"
+
+
+class Action(StrEnum):
+    status = "status"
+    on = "on"
+    off = "off"
+
+
+class Output(StrEnum):
+    text = "text"
+    json = "json"
+
+
+def run(*args: str) -> str:
+    return subprocess.check_output(args, text=True).strip()
+
+
+def fail(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(1)
+
+
+def graph_updates(lines: Iterable[str]) -> Iterator[dict[int, dict]]:
+    """Apply pw-dump's initial array and subsequent change arrays."""
+    objects: dict[int, dict] = {}
+    batch: list[str] = []
+    for line in lines:
+        batch.append(line)
+        if line.rstrip() not in {"]", "[]"}:
+            continue
+        changed = False
+        for obj in json.loads("".join(batch)):
+            key = obj["id"]
+            kind = obj.get("type", "").rsplit(":", 1)[-1]
+            if kind in {"Node", "Port", "Link", "Device"} and obj.get("info"):
+                changed |= objects.get(key, {}).get("info", {}).get("props") != obj["info"]["props"]
+                objects[key] = obj
+            elif kind == "Metadata" and obj.get("props", {}).get("metadata.name") == "default":
+                old = objects.get(key, {}).get("settings", {})
+                settings = old.copy()
+                for entry in obj["metadata"]:
+                    if entry["subject"] == 0:
+                        if entry["key"] is None:
+                            settings.clear()
+                        else:
+                            settings[entry["key"]] = entry.get("value")
+                changed |= settings != old
+                objects[key] = obj | {"settings": settings}
+            elif not kind and key in objects:
+                del objects[key]
+                changed = True
+        batch.clear()
+        if changed:
+            yield objects
+
+
+class Graph:
+    @classmethod
+    def read(cls) -> "Graph":
+        objects = {}
+        for objects in graph_updates(run("pw-dump").splitlines(keepends=True)):
+            pass
+        return cls(objects)
+
+    def __init__(self, objects: dict[int, dict]) -> None:
+        self.nodes = {o["id"]: o["info"]["props"] for o in objects.values() if o["type"].endswith(":Node")}
+        self.sources = {p["node.name"]: p for p in self.nodes.values()
+                        if "node.name" in p and p.get("media.class", "").startswith("Audio/Source")}
+        self.ports = {o["id"]: o["info"]["props"] for o in objects.values() if o["type"].endswith(":Port")}
+        links = {o["id"]: o["info"] for o in objects.values() if o["type"].endswith(":Link")}
+        self.links = {i: (link["output-port-id"], link["input-port-id"]) for i, link in links.items()}
+        self.routes = {i: route for i, link in links.items() if (route := link.get("props", {}).get(ROUTE))}
+        self.connected = set(self.links.values())
+        self.phones = {o["id"]: p["api.bluez5.address"] for o in objects.values()
+                       if o["type"].endswith(":Device")
+                       and (p := o["info"]["props"]).get("device.form-factor") == "phone"
+                       and p.get("device.api") == "bluez5" and p.get("api.bluez5.address")}
+        self.phone_profiles = {i: objects[i]["info"].get("params", {}) for i in self.phones}
+        settings = next((o["settings"] for o in objects.values() if "settings" in o), {})
+        self.default_source = (settings.get(DEFAULT_SOURCE) or {}).get("name", "")
+        sink = (settings.get(DEFAULT_SINK) or {}).get("name", "")
+        self.default_sink = "" if sink in MIX_SINKS else sink
+        self.enabled = {feed: (settings.get(key) or {}).get("value", "") for feed, key in SETTINGS.items()}
+
+    def name(self, port: int) -> str:
+        return self.nodes.get(self.ports.get(port, {}).get("node.id"), {}).get("node.name", "")
+
+    def channels(self, name: str, direction: str, *, monitor: bool = False) -> dict[str, int]:
+        return {p["audio.channel"]: i for i, p in self.ports.items()
+                if p.get("port.direction") == direction and bool(p.get("port.monitor")) == monitor
+                and "audio.channel" in p and self.name(i) == name}
+
+    def phone_streams(self, address: str) -> list[str]:
+        return sorted({p["node.name"] for p in self.nodes.values()
+                       if p.get("node.name", "").startswith("bluez_input.")
+                       and address in {self.phones.get(p.get("device.id")), p.get("api.bluez5.address")}})
+
+    def microphone(self, preferred: str = "") -> str:
+        phones = {stream for address in self.phones.values() for stream in self.phone_streams(address)}
+        candidates = self.sources.keys() - MIX_SOURCES - phones
+        if self.default_source in candidates:
+            return self.default_source
+        if preferred in candidates:
+            return preferred
+        for i, route in self.routes.items():
+            if route == "microphone" and (name := self.name(self.links[i][0])) in candidates:
+                return name
+        hardware = (name for name in candidates if self.sources[name].get("device.id") is not None)
+        return max(hardware, key=lambda name: self.sources[name].get("priority.session", 0), default="")
+
+    def pairs(self, source: str, *, monitor: bool = False) -> Pairs:
+        src = self.channels(source, "out", monitor=monitor)
+        dst = self.channels(MIX_IN, "in")
+        if dst and "MONO" in src:
+            return {(src["MONO"], d) for d in dst.values()}
+        return {(src[c], d) for c, d in dst.items()} if dst.keys() <= src.keys() else set()
+
+    def routes_for(self, preferred: str = "") -> tuple[dict[str, Pairs], bool]:
+        system = self.pairs(self.default_sink, monitor=True) if self.enabled["system"] else set()
+        address = self.enabled["phone"]
+        streams = self.phone_streams(address) if address else []
+        phone = streams[0] if len(streams) == 1 else ""
+        phone_pairs = self.pairs(phone)
+        # A Bluetooth stream playing through the monitored output is already in the mix.
+        # Only deduplicate when all its channels actually reach the monitored output.
+        phone_outputs = {src for src, _ in phone_pairs}
+        playback_inputs = set(self.channels(self.default_sink, "in").values())
+        via_system = bool(system and phone_outputs) and phone_outputs <= {
+            src for src, dst in self.connected if dst in playback_inputs
+        }
+        return {"microphone": self.pairs(self.microphone(preferred)), "system": system,
+                "phone": set() if via_system else phone_pairs}, via_system
+
+    def changes(self, routes: dict[str, Pairs]) -> tuple[list[int], dict[str, Pairs]]:
+        obsolete = [i for i, route in self.routes.items() if self.links[i] not in routes[route]]
+        missing = {route: pairs - self.connected for route, pairs in routes.items()}
+        return obsolete, {route: pairs for route, pairs in missing.items() if pairs}
+
+    def reconcile(self, preferred: str) -> None:
+        obsolete, missing = self.changes(self.routes_for(preferred)[0])
+        # Add replacement paths before removing old ones to minimize gaps when switching feeds.
+        for route, pairs in missing.items():
+            for src, dst in sorted(pairs):
+                try:
+                    run("pw-link", "--props", f'{{ {ROUTE} = "{route}" }}', str(src), str(dst))
+                except subprocess.CalledProcessError:
+                    # Queued updates may describe a port that disappeared or a link we just made.
+                    current = Graph.read()
+                    if (src, dst) in current.routes_for(preferred)[0][route] - current.connected:
+                        raise
+        for i in obsolete:
+            try:
+                run("pw-link", "-d", str(i))
+            except subprocess.CalledProcessError:
+                if Graph.read().links.get(i) == self.links[i]:
+                    raise
+
+    def settled(self, feed: Feed, value: str) -> bool:
+        return self.enabled[feed] == value and not any(self.changes(self.routes_for()[0]))
+
+
+def select_phone(graph: Graph) -> str:
+    phones = set(graph.phones.values())
+    connected = {address for address in phones if graph.phone_streams(address)}
+    if phones - connected:
+        bluetooth = {line.split(maxsplit=2)[1]
+                     for line in run("bluetoothctl", "devices", "Connected").splitlines()
+                     if line.startswith("Device ")}
+        connected |= phones & bluetooth
+    if len(connected) != 1:
+        fail("Connect one phone via Bluetooth, then run micfeed phone on.")
+    return connected.pop()
+
+
+def prepare_audio(graph: Graph, address: str) -> None:
+    if graph.phone_streams(address):
+        return
+    for device, params in graph.phone_profiles.items():
+        if graph.phones[device] != address:
+            continue
+        current = {profile["index"] for profile in params.get("Profile", [])}
+        for profile in params.get("EnumProfile", []):
+            if (profile["name"] == "audio-gateway" and profile.get("available") != "no"
+                    and profile["index"] not in current):
+                run("wpctl", "set-profile", str(device), str(profile["index"]))
+                return
+
+
+def watch(preferred: str) -> None:
+    with subprocess.Popen([
+        "pw-loopback",
+        f"--capture-props=media.class=Audio/Sink node.name={MIX_IN} priority.session=0",
+        f'--playback-props=media.class=Audio/Source node.name={MIX_OUT} node.description="Mic Feed" priority.session=0',
+    ]) as mix, subprocess.Popen(["stdbuf", "-oL", "pw-dump", "-m", "-N"],
+                                text=True, stdout=subprocess.PIPE) as monitor:
+        try:
+            assert monitor.stdout is not None
+            for objects in graph_updates(monitor.stdout):
+                if mix.poll() is not None:
+                    break
+                graph = Graph(objects)
+                if (mic := graph.microphone()) == graph.default_source and mic:
+                    preferred = mic
+                if any(graph.changes(graph.routes_for(preferred)[0])):
+                    # Link notifications can lag behind our writes. Verify only dirty graphs
+                    # before acting so queued updates cannot make us recreate existing links.
+                    Graph.read().reconcile(preferred)
+            raise RuntimeError("Mic Feed loopback or PipeWire monitor exited")
+        finally:
+            for process in (monitor, mix):
+                if process.poll() is None:
+                    process.terminate()
+
+
+def wait_for(check: Callable[[Graph], bool], error: str) -> Graph:
+    for _ in range(30):
+        graph = Graph.read()
+        if check(graph):
+            return graph
+        time.sleep(0.1)
+    fail(error)
+
+
+def start_mix(graph: Graph) -> None:
+    if MIX_OUT in graph.sources:
+        return
+    if not (mic := graph.microphone()):
+        fail("Select your microphone in Settings → Sound first.")
+    try:
+        run("systemd-run", *USER_MANAGER, "--quiet", "--collect", f"--unit={UNIT}",
+            "--property=Type=exec", "--property=Restart=on-failure", "--property=RestartSec=1s",
+            sys.executable, str(Path(__file__).resolve()), "--watch", mic)
+    except subprocess.CalledProcessError:
+        state = run("systemctl", *USER_MANAGER, "show", "-p", "ActiveState", "--value", UNIT)
+        if state not in {"active", "activating"}:
+            raise
+    wait_for(lambda g: MIX_OUT in g.sources and bool(g.channels(MIX_IN, "in")),
+             "Mic Feed did not appear. Check journalctl --user -u micfeed.")
+
+
+def set_feed(feed: Feed, action: Action, graph: Graph) -> Graph:
+    value = ""
+    if action == Action.on:
+        if feed == Feed.phone:
+            value = graph.enabled[feed] or select_phone(graph)
+            prepare_audio(graph, value)
+        else:
+            value = "on"
+        start_mix(graph)
+    elif not graph.enabled[feed] and feed not in graph.routes.values():
+        return graph
+    run("pw-metadata", "-n", "default", "0", SETTINGS[feed],
+        json.dumps({"value": value}), "Spa:String:JSON")
+    return wait_for(lambda g: g.settled(feed, value),
+                    f"Mic Feed did not update the {feed} route. Check journalctl --user -u micfeed.")
+
+
+@app.command(help=__doc__)
+def cli(
+    feed: Annotated[Feed | None, typer.Argument(help="Show or control a feed.")] = None,
+    action: Annotated[Action, typer.Argument(help="Show status or change sharing.")] = Action.status,
+    format: Annotated[Output, typer.Option("--format")] = Output.text,
+    describe: Annotated[bool, typer.Option("--describe", help="Print machine-readable CLI metadata.")] = False,
+    watch_mic: Annotated[str | None, typer.Option("--watch", hidden=True)] = None,
+) -> None:
+    if watch_mic is not None:
+        watch(watch_mic)
+        return
+    if describe:
+        typer.echo(json.dumps({"command": "micfeed", "feeds": list(Feed), "actions": list(Action),
+                               "default": "status"}))
+        return
+    graph = Graph.read()
+    if action != Action.status:
+        if feed is None:
+            fail("Choose phone or system.")
+        graph = set_feed(feed, action, graph)
+    routes, via_system = graph.routes_for()
+    mic = routes["microphone"]
+    mic_routed = bool(mic) and mic <= graph.connected
+    status = {}
+    for item in [feed] if feed else Feed:
+        enabled = bool(graph.enabled[item])
+        pairs = routes["system"] if item == Feed.phone and via_system else routes[item]
+        sharing = enabled and bool(pairs) and pairs <= graph.connected
+        state = "on" if sharing else "ready" if enabled else "off"
+        message = {
+            "on": "Already in the shared system output." if item == Feed.phone and via_system
+            else "Routed to Mic Feed.",
+            "ready": "Play on your phone with the laptop as its output." if item == Feed.phone
+            else "Waiting for the default sound output.",
+            "off": f"Run micfeed {item} on.",
+        }[state]
+        status[item] = {"state": state, "enabled": enabled, "sharing": sharing, "message": message}
+    if format == Output.json:
+        typer.echo(json.dumps({"feeds": status, "microphone_routed": mic_routed,
+                               "virtual_microphone": MIX_OUT in graph.sources,
+                               "system_output": graph.default_sink}))
+    else:
+        for item, info in status.items():
+            icon = {"on": "🟢", "ready": "🟡", "off": "🔴"}[info["state"]]
+            typer.echo(f"{icon} {item.title()} {info['state'].upper()}. {info['message']}")
+        if MIX_OUT in graph.sources and not mic_routed:
+            typer.echo("🟡 Voice input missing. Select your microphone in Settings → Sound.")
+
+
+if __name__ == "__main__":
+    app()
