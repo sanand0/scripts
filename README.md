@@ -94,6 +94,7 @@ Here are the setup details for my laptops.
   - `chatcli backup --verbose` updates `~/Documents/chatgpt/*.md` from `~/Documents/data/anand-chrome-tools/chatgpt-raw/`. It runs in `daily-activities`.
   - `chatcli backup --sync` scans the full local inventory, latest 10 chats at a time.
   - `chatcli backup --reconvert --dry-run` previews safe same-version Markdown reconversion; remove `--dry-run` to apply, archiving old bytes.
+  - `chatcli reconcile-export [--export-dir DIR]` lists official export UUIDs missing from the Markdown archive. It scans all shards on disk and reports manifest discrepancies without writing files.
 - [claudecli](claudecli) sends prompts and optional files through the signed-in Claude browser at CDP port 9222. Use `--no-submit` to leave a draft or `--save TARGET` to save the reply as Markdown.
   - `claudecli backup --verbose` updates `~/Documents/claude/*.md` from `~/Documents/data/anand-chrome-tools/claude-raw/`. It runs in `daily-activities`.
 - [chatgpt-export](chatgpt-export) exports ChatGPT data dumps avoiding the 3-minute OpenAI server timeout via HTTP ranges in an authenticated Edge tab. Copy the export link from email, then run: `chatgpt-export`. <!-- https://chatgpt.com/c/6aed288f-c17c-83e8-91de-bc294d1654f9 -->

@@ -1766,8 +1766,8 @@ def test_raw_backup_renders_newer_retained_branch_beside_accepted_tree(tmp_path,
     assert (raw / f"{cid}.json").read_text() == tree
 
 
-@pytest.mark.parametrize("plain", [False, True])
-def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, capsys, plain):
+@pytest.mark.parametrize("mode", ["legacy", "plain", "pre-voice"])
+def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, capsys, mode):
     raw, output = tmp_path / "raw", tmp_path / "md"
     raw.mkdir()
     output.mkdir()
@@ -1775,12 +1775,19 @@ def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, ca
     payload = b.encoded(dict(conversation_id=cid, title="Rich", update_time=30, current_node=mid,
                              page_info=dict(has_previous_page=False, has_next_page=False),
                              messages=[dict(id=mid, author=dict(role="assistant"),
-                                            content=dict(content_type="text", parts=['<box gap={2}><caption>Hello</caption></box>']))]))
+                                            content=dict(content_type="multimodal_text", parts=[
+                                                '<box gap={2}><caption>Hello</caption></box>',
+                                                dict(content_type="audio_transcription", text="Spoken example"),
+                                                dict(content_type="audio_transcription", text=" Spoken example "),
+                                                dict(content_type="audio_asset_pointer"),
+                                            ]))]))
     (raw / f"{cid}.json").write_text(payload)
     (raw / f"{cid}.backup.json").write_text(b.encoded(dict(
         coverage="branch", hash=b.hashlib.sha256(payload.encode()).hexdigest(), updateTime=30)))
     with b.snapshot_renderer(tmp_path) as render:
-        legacy = render(payload.encode(), False, legacy=not plain, plain=plain).read_bytes()
+        legacy = render(payload.encode(), False, previous=mode).read_bytes()
+    assert legacy.count(b"\naudio_transcription\n") == 2
+    assert b"Spoken example" not in legacy
     path = output / "Rich.md"
     path.write_bytes(legacy)
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True) == 0
@@ -1796,7 +1803,43 @@ def test_reconvert_same_version_only_when_old_native_render_matches(tmp_path, ca
     path.write_bytes(legacy)
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True, reconvert=True) == 0
     assert b"<box data-markdown>\n\nHello\n\n</box>" in path.read_bytes()
+    assert path.read_bytes().count(b"Spoken example") == 1
+    assert b"audio_transcription" not in path.read_bytes()
     assert next((output / ".revisions" / cid).glob("*.md")).read_bytes() == legacy
     converted = path.read_bytes()
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True, reconvert=True) == 0
     assert path.read_bytes() == converted
+
+
+def test_reconcile_export_scans_unlisted_shards_and_legacy_owners(tmp_path):
+    from typer.testing import CliRunner
+
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    markdown_dir = tmp_path / "markdown"
+    markdown_dir.mkdir()
+    legacy, modern, missing = [str(uuid4()) for _ in range(3)]
+    (markdown_dir / "Legacy.md").write_text(f"# Legacy\n\n- Link: https://chatgpt.com/c/{legacy}\n")
+    (markdown_dir / "Modern.md").write_text(
+        f'---\nsource: "https://chatgpt.com/c/{modern}"\n---\n\n# User\n\n'
+        f'- Link: https://chatgpt.com/c/{missing}\n'
+    )
+    listed, unlisted = "conversations-000.json", "conversations-026.json"
+    (export_dir / listed).write_text(json.dumps([{"conversation_id": legacy}, {"id": modern}, {}]))
+    (export_dir / unlisted).write_text(json.dumps([{"conversation_id": missing.upper(), "title": "Missing title"}]))
+    (export_dir / "export_manifest.json").write_text(json.dumps({"logical_files": {"conversations.json": {
+        "files": [listed, "conversations-001.json"], "shard_count": 3,
+    }}}))
+    before = {p: p.read_bytes() for p in tmp_path.glob("*/*")}
+    result = CliRunner().invoke(b.reconcile_app, [
+        "--export-dir", str(export_dir), "--markdown-dir", str(markdown_dir), "--format", "jsonl",
+    ])
+    assert result.exit_code == 0
+    assert [json.loads(line) for line in result.stdout.splitlines()] == [
+        {"id": missing, "title": "Missing title", "shard": unlisted},
+    ]
+    assert "unlisted in logical_files: conversations-026.json" in result.stderr
+    assert "missing from disk: conversations-001.json" in result.stderr
+    assert "shard_count" in result.stderr
+    assert "1 unmatched" in result.stderr
+    assert {p: p.read_bytes() for p in tmp_path.glob("*/*")} == before

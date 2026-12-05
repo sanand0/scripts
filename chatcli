@@ -11,6 +11,7 @@ Examples:
   chatcli --file report.pdf --project "Transcripts" "Analyze this file"
   cat prompt.md | chatcli --connector "Google Drive" --format json | jaq .
   chatcli backup --dry-run --verbose --format jsonl | jaq .
+  chatcli reconcile-export --format jsonl | jaq .
   chatcli --describe | jaq .
 """
 
@@ -173,7 +174,10 @@ def describe() -> dict[str, Any]:
         "default_cdp_url": CDP_URL,
         "source": CHATGPT_URL,
         "actions": ["inspect", "new_tab", "project", "model", "reasoning", "connector", "file", "prompt", "submit", "save"],
-        "subcommands": {"backup": {"flags": ["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format", "--sync", "--limit", "--reconvert"], "formats": ["text", "jsonl"], "defaults": {"limit": 10}}},
+        "subcommands": {
+            "backup": {"flags": ["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format", "--sync", "--limit", "--reconvert"], "formats": ["text", "jsonl"], "defaults": {"limit": 10}},
+            "reconcile-export": {"flags": ["--export-dir", "--markdown-dir", "--format"], "formats": ["text", "jsonl"]},
+        },
         "formats": ["text", "json"],
         "default_format": "text",
         "input": {
@@ -623,7 +627,8 @@ def main(
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["backup"]:
+    commands = {"backup": "raw", "reconcile-export": "reconcile-export"}
+    if len(sys.argv) > 1 and (command := commands.get(sys.argv[1])):
         script = str(Path(__file__).resolve().with_name("backupchatgpt.py"))
-        os.execvp("uv", ["uv", "run", "--script", script, "raw", *sys.argv[2:]])
+        os.execvp("uv", ["uv", "run", "--script", script, command, *sys.argv[2:]])
     app(args=normalize_save_args(sys.argv[1:]))

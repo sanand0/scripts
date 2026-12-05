@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 import datetime as dt
 import fcntl
@@ -754,7 +755,7 @@ def snapshot_renderer(directory: Path):
             process.communicate()
             process = None
 
-    def render(data: bytes, replay: bool, *, legacy: bool = False, plain: bool = False) -> Path:
+    def render(data: bytes, replay: bool, *, previous: str | None = None) -> Path:
         nonlocal process
         source.write_bytes(data)
         if process is None:
@@ -765,7 +766,9 @@ import readline from 'node:readline';
 for await (const mode of readline.createInterface({input: process.stdin})) {
   try {
     const {renderSnapshot} = await import(process.argv[1]);
-    let markdown = renderSnapshot(JSON.parse(fs.readFileSync('input.json', 'utf8')), {rich: mode !== 'legacy', wrappers: mode !== 'plain'});
+    let markdown = renderSnapshot(JSON.parse(fs.readFileSync('input.json', 'utf8')), {
+      rich: mode !== 'legacy', wrappers: mode !== 'plain', voice: mode === 'native' || mode === 'replay',
+    });
     if (mode === 'replay') markdown = markdown.replace('\n---\n', '\ncapture: "stream-replay"\n---\n');
     fs.writeFileSync('render.md', markdown);
     process.stdout.write('1');
@@ -778,7 +781,8 @@ for await (const mode of readline.createInterface({input: process.stdin})) {
                 stderr=subprocess.DEVNULL, bufsize=0,
             )
         try:
-            process.stdin.write(b"legacy\n" if legacy else b"plain\n" if plain else b"replay\n" if replay else b"native\n")
+            mode = previous or ("replay" if replay else "native")
+            process.stdin.write(f"{mode}\n".encode())
             if not wait_readable([process.stdout], [], [], 30)[0]:
                 raise subprocess.TimeoutExpired("ChatGPT Markdown renderer", 30)
             result = process.stdout.read(1)
@@ -998,13 +1002,19 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                         ):
                             previous_bytes = matches[0].read_bytes()
                             header = previous_bytes.partition(b"\n---\n")[0]
-                            plain_export = b'converter: "chatgpt-to-markdown/1.16.0"' in header.splitlines()
-                            legacy_export = re.search(rb"<(?:box|card|grid|row|Chart|WritingBlock|CodeBlock|Cite|Entity)\b|\{@body", previous_bytes)
-                            if (plain_export or legacy_export) and all(p.read_bytes() == previous_bytes for p in matches):
+                            marked = b'converter: "chatgpt-to-markdown/1.16.0"' in header.splitlines()
+                            voice_labels = re.search(rb"(?m)^(?:audio_transcription|audio_asset_pointer|real_time_user_audio_video_asset_pointer)$", previous_bytes)
+                            legacy_rich = re.search(rb"<(?:box|card|grid|row|Chart|WritingBlock|CodeBlock|Cite|Entity)\b|\{@body", previous_bytes)
+                            if (marked or voice_labels or legacy_rich) and all(p.read_bytes() == previous_bytes for p in matches[1:]):
                                 payload = data if data is not None else encoded(value).encode()
-                                original = render_snapshot(payload, False, plain=plain_export, legacy=not plain_export).read_bytes()
-                                if previous_bytes == original and render_snapshot(payload, False).read_bytes() != original:
-                                    replace_same, blocks = original, False
+                                modes = ["plain"] if marked else ["legacy"]
+                                if marked and voice_labels:
+                                    modes.insert(0, "pre-voice")
+                                for mode in modes:
+                                    if render_snapshot(payload, False, previous=mode).read_bytes() == previous_bytes:
+                                        if render_snapshot(payload, False).read_bytes() != previous_bytes:
+                                            replace_same, blocks = previous_bytes, False
+                                        break
                         if blocks:
                             if replay:
                                 status = "up-to-date" if all(t is not None for t, _ in versions) else "replay-held"
@@ -1896,6 +1906,110 @@ def main(
 
 
 raw_app = typer.Typer(add_completion=False)
+reconcile_app = typer.Typer(add_completion=False)
+EXPORT_SHARD = re.compile(r"conversations(?:-\d+)?\.json")
+
+
+def export_manifest_warnings(directory: Path, shards: dict[str, Path]) -> Iterator[str]:
+    """Check the manifest against the files we will scan, even if its index is stale."""
+    try:
+        manifest = json.loads((directory / "export_manifest.json").read_bytes())
+    except (OSError, ValueError) as exc:
+        yield f"Cannot read export_manifest.json: {exc}"
+        return
+
+    def compare(label: str, files: list[str]) -> Iterator[str]:
+        listed = set(files)
+        if len(listed) != len(files):
+            yield f"{label} lists duplicate conversation shards"
+        if extras := sorted(shards.keys() - listed):
+            yield f"Shards on disk unlisted in {label}: {', '.join(extras)}"
+        if missing := sorted(listed - shards.keys()):
+            yield f"{label} lists shards missing from disk: {', '.join(missing)}"
+
+    try:
+        logical = manifest["logical_files"]["conversations.json"]
+        files = logical["files"]
+        if not isinstance(files, list) or not all(isinstance(f, str) and EXPORT_SHARD.fullmatch(f) for f in files):
+            raise ValueError
+        yield from compare("logical_files", files)
+        if "shard_count" in logical and (type(logical["shard_count"]) is not int or logical["shard_count"] != len(shards)):
+            yield f"logical_files shard_count disagrees with the {len(shards)} shards on disk"
+    except (KeyError, TypeError, ValueError):
+        yield "Invalid conversation index in export_manifest.json"
+    if isinstance(manifest, dict) and "export_files" in manifest:
+        inventory = manifest["export_files"]
+        if not isinstance(inventory, list) or not all(isinstance(f, dict) and isinstance(f.get("path"), str) for f in inventory):
+            yield "Invalid export_files inventory in export_manifest.json"
+            return
+        entries = [f for f in inventory if EXPORT_SHARD.fullmatch(f["path"])]
+        yield from compare("export_files", [f["path"] for f in entries])
+        for entry in entries:
+            if (path := shards.get(entry["path"])) and "size_bytes" in entry and path.stat().st_size != entry["size_bytes"]:
+                yield f"export_files size_bytes disagrees with {path.name} on disk"
+
+
+def export_conversations(shard: Path) -> Iterator[tuple[str, str]]:
+    try:
+        rows = json.loads(shard.read_bytes())
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {shard.name}") from exc
+    if not isinstance(rows, list):
+        raise ValueError(f"Expected a conversation array in {shard.name}")
+    for index, row in enumerate(rows, 1):
+        if row == {}:  # Official shards may end with an empty object.
+            continue
+        cid = (row.get("conversation_id") or row.get("id")) if isinstance(row, dict) else None
+        if not isinstance(cid, str) or not re.fullmatch(UUID_PATTERN, cid):
+            raise ValueError(f"Invalid conversation UUID in {shard.name}, entry {index}")
+        title = row.get("title")
+        yield cid.lower(), title if isinstance(title, str) else ""
+
+
+@reconcile_app.command()
+def reconcile_export(
+    export_dir: Path | None = typer.Option(None, help="Extracted official export directory. Defaults to --markdown-dir."),
+    markdown_dir: Path = typer.Option(Path.home() / "Documents/chatgpt", help="Existing Markdown archive directory."),
+    format: str = typer.Option("text", help="Output format: text (UUID, title, shard as TSV) or jsonl."),
+):
+    """List official export conversations missing from the Markdown archive.
+
+    The scan is read-only. It includes every conversation shard on disk and
+    reports manifest discrepancies and a summary on stderr.
+
+    Examples:
+      chatcli reconcile-export
+      chatcli reconcile-export --export-dir ~/Downloads/chatgpt-export
+      chatcli reconcile-export --format jsonl | jaq -r '.title'
+    """
+    if format not in {"text", "jsonl"}:
+        raise typer.BadParameter("--format must be text or jsonl")
+    markdown_dir = markdown_dir.expanduser()
+    export_dir = export_dir.expanduser() if export_dir else markdown_dir
+    try:
+        shards = {p.name: p for p in sorted(export_dir.iterdir()) if EXPORT_SHARD.fullmatch(p.name) and p.is_file()}
+        if not shards:
+            raise ValueError(f"No official conversation shards found in {export_dir}")
+        if not markdown_dir.is_dir():
+            raise ValueError(f"Markdown archive directory is missing: {markdown_dir}")
+        for warning in export_manifest_warnings(export_dir, shards):
+            typer.echo(f"warning[chatcli-reconcile-export]: {warning}", err=True)
+        typer.echo(f"Comparing {len(shards)} export shards with Markdown ownership.", err=True)
+        owners = set(markdown_index(markdown_dir).values()) - {None}
+        seen = set()
+        for shard in shards.values():
+            for cid, title in export_conversations(shard):
+                seen.add(cid)
+                if cid not in owners:
+                    if format == "jsonl":
+                        typer.echo(encoded(dict(id=cid, title=title, shard=shard.name)))
+                    else:
+                        title = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", title)
+                        typer.echo(f"{cid}\t{title}\t{shard.name}")
+        typer.echo(f"{len(seen)} export UUIDs, {len(owners)} Markdown UUIDs, {len(seen - owners)} unmatched export UUIDs.", err=True)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"error[chatcli-reconcile-export]: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 @raw_app.command()
@@ -1944,5 +2058,7 @@ def backup_raw(
 if __name__ == "__main__":
     if sys.argv[1:2] == ["raw"]:
         raw_app(args=sys.argv[2:], prog_name="chatcli backup")
+    elif sys.argv[1:2] == ["reconcile-export"]:
+        reconcile_app(args=sys.argv[2:], prog_name="chatcli reconcile-export")
     else:
         app()

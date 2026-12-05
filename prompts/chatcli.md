@@ -1,5 +1,53 @@
 # chatcli
 
+## Reconcile with export too, 05 Dec 2026
+
+<!--
+cd ~/code/scripts/
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Fix ChatGPT voice backup and add a read-only way to reconcile official
+exports with my Markdown archive. Work across ~/code/chatgpt-to-markdown,
+~/code/scripts, and ~/code/anand-chrome-tools as needed.
+
+1. Fix voice rendering on the path `chatcli backup` uses. A complete native
+   snapshot already contained 11 nonempty `audio_transcription` parts.
+   `renderSnapshot` emitted their type labels and dropped all 11 texts.
+   Reproduce this from the saved data under
+   ~/Documents/data/anand-chrome-tools/chatgpt-raw/, then reuse the export
+   converter's voice rendering and deduplication for native snapshots.
+   Preserve the exact legacy rendering used for migration comparisons.
+   Verify the fix through the backup entry point and preview any existing
+   transcript repairs with `chatcli backup --reconvert --dry-run`.
+
+2. Add an explicit, read-only export reconciliation command to `chatcli`.
+   Compare conversation UUIDs from the official shards with UUIDs from
+   the existing Markdown ownership reader, including legacy `- Link:`
+   headers. Report unmatched IDs with their titles and source shards.
+   Surface manifest discrepancies so a stale manifest cannot silently
+   hide shards. On the previous scan, six export UUIDs had no matching
+   Markdown, all in conversations-026.json. Recompute this from disk.
+   Keep reconciliation read-only and separate from the regular backup run.
+
+Keep browser capture passive. Change the extension only if saved native
+responses demonstrate a separate capture defect. Preserve raw snapshots,
+existing Markdown, and revision history. Keep private chat text out of
+logs and test fixtures.
+
+---
+
+Is it safe to delete the raw logs in ~/Documents/data/anand-chrome-tools/chatgpt-raw/ after the backup is complete?
+If yes, add a chatcli command for that - or incorporate that into an existing command.
+
+---
+
+Give me a specific concise example of why the raw archive helped.
+
+<!-- One ChatGPT voice chat had 11 transcript passages in its raw snapshot, but the Markdown contained only audio_transcription placeholders. -->
+
+<!-- codex resume 01a244f9-cb02-7970-9ffe-a7a2da82114b -->
+
 ## Show filenames not titles, 04 Dec 2026
 
 <!--
