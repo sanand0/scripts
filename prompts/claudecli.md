@@ -1,5 +1,24 @@
 # claudecli
 
+## Ensure titles in backup, 05 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6-luna --config model_reasoning_effort=high
+-->
+
+I want `claudecli backup --verbose` updates `~/Documents/claude/` with .md files based on the title of the conversations, not the IDs, unless the title is not available.
+The data is captured by `~/code/anand-chrome-tools`. Doesn't it capture the title?
+I see that for the last week, there are no titles in the filenames.
+If it DOES capture the titles, modify to ensure that the chat filenames include the titles.
+If it does NOT capture the titles, let me know.
+
+---
+
+Set the file's last modified time to the chat's updated date. Re-run and verify.
+
+<!-- codex resume 01a2446a-eb0a-7590-9eeb-afd98b6e7dfe -->
+
 ## Sort latest first, 24 Nov 2026
 
 <!--

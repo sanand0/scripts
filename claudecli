@@ -50,8 +50,44 @@ def checksum(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def markdown_stem(title: str, cid: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", " ", title).strip() or cid
+
+
+def markdown_path(folder: Path, title: str, cid: str, org: str, matches: list) -> Path:
+    base = markdown_stem(title, cid) if title else f"{cid} [{org}]"
+    path = folder / f"{base}.md"
+    suffix = 2
+    while os.path.lexists(path) and all(match[0] != path for match in matches):
+        path = folder / f"{base} ({suffix}).md"
+        suffix += 1
+    return path
+
+
+def sync_mtime(path: Path, updated_ms: int | float, dry_run: bool) -> bool:
+    expected_ns = round(updated_ms * 1_000_000)
+    stat = path.stat()
+    if stat.st_mtime_ns == expected_ns:
+        return False
+    if not dry_run:
+        os.utime(path, ns=(stat.st_atime_ns, expected_ns))
+    return True
+
+
 def stamp(ms: int | float) -> str:
     return datetime.fromtimestamp(ms / 1000, UTC).isoformat().replace("+00:00", "Z")
+
+
+def updated_milliseconds(value: str) -> float:
+    """Parse an export's Updated date without the legacy freshness rounding."""
+    try:
+        date = datetime.fromisoformat(value)
+        return round(date.timestamp() * 1000) if date.tzinfo else 0
+    except ValueError:
+        try:
+            return round(datetime.strptime(value, "%b %d, %Y, %I:%M %p").timestamp() * 1000)
+        except ValueError:
+            return 0
 
 
 def version(value: str) -> float:
@@ -278,11 +314,37 @@ def scan(directory: Path, suffix: str) -> list[os.DirEntry]:
 def markdown_index(directory: Path, scopes: dict, previous: dict, current: dict) -> dict:
     index = defaultdict(list)
     for entry in scan(directory, ".md"):
-        if entry.is_file(follow_symlinks=False) and (match := cached_file(entry, previous, current, read_markdown)):
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        saved = current.get(entry.name)
+        match = (saved[1] if saved and saved[0] == file_stamp(entry)
+                 else cached_file(entry, previous, current, read_markdown))
+        if match:
             cid, fields, title = match
             if cid in scopes:
                 index[cid].append((Path(entry.path), fields, title))
     return index
+
+
+def normalize_markdown_mtimes(directory: Path, dry_run: bool, previous: dict, current: dict,
+                             update_times: dict, scopes: dict) -> None:
+    for entry in scan(directory, ".md"):
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        match = cached_file(entry, previous, current, read_markdown)
+        if match:
+            cid, fields, _ = match
+            org = fields.get("Organization")
+            if not org and len(scopes[cid]) == 1:
+                org = next(iter(scopes[cid]))
+            updated = max(updated_milliseconds(fields.get("Updated", "")),
+                          update_times.get((org, cid), 0))
+        else:
+            updated = 0
+        if updated:
+            path = Path(entry.path)
+            if sync_mtime(path, updated, dry_run):
+                current[entry.name] = [file_stamp(path), match]
 
 
 def atomic(path: Path, data: bytes, *, replace: bool = True) -> None:
@@ -373,7 +435,6 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dr
             catalog_entry: dict | None = None) -> dict:
     value, rows, info, source = selected
     when = info["updateTime"]
-    path = matches[0][0] if matches else folder / f"{cid} [{org}].md"
     name = value.get("name")
     native_title = name.strip() if isinstance(name, str) else ""
     catalog_title = ""
@@ -384,12 +445,22 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dr
             catalog_title = candidate.strip()
     prompt = next((b["text"] for b in rows[0].get("content") or []
                    if isinstance(b.get("text"), str) and b["text"].strip()), rows[0].get("text") or "")
-    title = catalog_title or native_title or (matches[0][2] if matches else "") or next(
+    existing_title = matches[0][2] if matches else ""
+    if matches and matches[0][0].name == f"{cid} [{org}].md":
+        prompt_title = " ".join(next(iter(prompt.strip().splitlines()), "").split())
+        if existing_title == prompt_title:
+            existing_title = ""
+    available_title = catalog_title or native_title or existing_title
+    title = available_title or next(
         iter(prompt.strip().splitlines()), "Untitled")[:100]
     title = " ".join(title.split()) or "Untitled"
+    path = markdown_path(folder, title if available_title else "", cid, org, matches)
     result = dict(title=title, source=source, file=path.name, messages=len(rows))
-    if len(matches) > 1 or (not matches and os.path.lexists(path)):
+    if len(matches) > 1:
         return dict(result, status="held", warning="Conflicting Markdown paths")
+    previous_path = matches[0][0] if matches else None
+    if previous_path and previous_path != path and os.path.lexists(path):
+        return dict(result, status="held", warning=f"Target already exists: {path.name}")
     original = None
     replacement = None
     if matches:
@@ -401,8 +472,16 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dr
             retitle = catalog_title and title != matches[0][2]
             if (previous > when + 0.001 or metadata.get("Capture SHA-256") != info["hash"]
                     or (metadata.get("Renderer") and not retitle)):
-                return dict(result, status="up-to-date")
-            original = path.read_bytes()
+                if previous_path and previous_path != path and not dry_run:
+                    atomic(path, previous_path.read_bytes(), replace=False)
+                    previous_path.unlink()
+                moved = previous_path is not None and previous_path != path
+                exact_previous = updated_milliseconds(metadata.get("Updated", ""))
+                changed = sync_mtime(path if not dry_run or not moved else previous_path,
+                                     max(exact_previous, when), dry_run) or moved
+                status = "would-update" if dry_run and changed else "done" if changed else "up-to-date"
+                return dict(result, status=status)
+            original = previous_path.read_bytes()
             if retitle:
                 heading, newline, rest = original.partition(b"\n")
                 if newline and heading.startswith(b"# "):
@@ -416,7 +495,18 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dr
                     if content != legacy:
                         replacement = header + b"\n- Renderer: 2\n\n" + content
             if replacement is None:
-                return dict(result, status="up-to-date")
+                if previous_path and previous_path != path:
+                    if not dry_run:
+                        atomic(path, original, replace=False)
+                        previous_path.unlink()
+                    if not dry_run:
+                        exact_previous = updated_milliseconds(metadata.get("Updated", ""))
+                        sync_mtime(path, max(exact_previous, when), dry_run)
+                    return dict(result, status="would-update" if dry_run else "done")
+                exact_previous = updated_milliseconds(metadata.get("Updated", ""))
+                changed = sync_mtime(path, max(exact_previous, when), dry_run)
+                return dict(result, status="would-update" if dry_run and changed
+                            else "done" if changed else "up-to-date")
     if replacement is None:
         created = value.get("created_at") or rows[0].get("created_at")
         lines = [f"# {title}", "", f"- Link: {URL}/chat/{cid}", f"- Organization: {org}",
@@ -428,8 +518,11 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, matches: list, dr
         content = "\n\n".join(map(turn, rows)) + "\n"
         replacement = ("\n".join(lines) + "\n- Renderer: 2\n\n" + content).encode()
     if not dry_run:
-        old = (original if original is not None else path.read_bytes()) if matches else None
+        old = (original if original is not None else previous_path.read_bytes()) if previous_path else None
         save_markdown(path, replacement, org, cid, old)
+        sync_mtime(path, when, dry_run)
+        if previous_path and previous_path != path:
+            previous_path.unlink()
     status = ("would-update" if matches else "would-create") if dry_run else "done"
     return dict(result, status=status)
 
@@ -486,6 +579,9 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
         raise ValueError(f"No Claude conversation snapshots in {raw}. Enable Claude backups in anand-chrome-tools.")
     # Sort by the timestamp reported in each status row, placing unknown dates last.
     inputs.sort(key=lambda item: item[0] or math.inf)
+    update_times = {(folder.name, cid): latest for latest, folder, cid, *_ in inputs if latest}
+    normalize_markdown_mtimes(output, dry_run, previous.get("markdown", {}), state["markdown"],
+                              update_times, scopes)
     index = markdown_index(output, scopes, previous.get("markdown", {}), state["markdown"])
     failures = 0
     for latest, folder, cid, info, eligible, warning, catalog_entry, capture_stamp in inputs:
@@ -524,16 +620,22 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
             explicit = rename and rename_time >= max(verified_title_time, catalog_time if type(catalog_time) in (int, float) else 0)
             try:
                 if explicit and len(matches) == 1 and selected_time <= fresh <= rename_time and fresh:
-                    path, _, old_title = matches[0]
+                    old_path, _, old_title = matches[0]
                     title = " ".join(rename["title"].split())
+                    path = markdown_path(output, title, cid, org, matches)
                     result.update(title=title, file=path.name, source="rename-event", status="up-to-date")
-                    if old_title != title:
-                        original = path.read_bytes()
-                        replacement = conversation_renames.retitle_markdown(original, title)
-                        if replacement != original:
-                            if not dry_run:
-                                save_markdown(path, replacement, org, cid, original)
-                            result["status"] = "would-update" if dry_run else "done"
+                    original = old_path.read_bytes()
+                    replacement = conversation_renames.retitle_markdown(original, title)
+                    updated_ms = updated_milliseconds(matches[0][1].get("Updated", "")) or fresh
+                    changed = (replacement != original or path != old_path
+                               or old_path.stat().st_mtime_ns != round(updated_ms * 1_000_000))
+                    if changed:
+                        if not dry_run:
+                            save_markdown(path, replacement, org, cid, original)
+                            if path != old_path:
+                                old_path.unlink()
+                            sync_mtime(path, updated_ms, dry_run)
+                        result["status"] = "would-update" if dry_run else "done"
                 elif selected:
                     if explicit:
                         catalog_entry = dict(updateTime=rename_time, title=rename["title"])

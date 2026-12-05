@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 from uuid import UUID
@@ -75,6 +76,8 @@ def test_dry_run_publish_and_idempotence(cli, tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert not result.stdout
     target, = output.glob("*.md")
+    assert target.name == f"{CID} [{ORG}].md"  # No title in this hub capture.
+    assert target.stat().st_mtime_ns == 1795000000000 * 1_000_000
     assert f"- Link: https://claude.ai/chat/{CID}" in target.read_text()
     assert "## User\n\nThe prompt" in target.read_text()
     assert "report.pdf" in target.read_text()
@@ -104,6 +107,37 @@ def test_dry_run_publish_and_idempotence(cli, tmp_path, monkeypatch):
     assert json.loads(backup(cli, raw, output, "--dry-run").stdout)["status"] == "would-create"
     assert reads == [raw / ORG / f"{CID}.json"]
     assert not target.exists()
+
+
+def test_backup_repairs_markdown_mtime_from_conversation_updated_date(cli, tmp_path):
+    raw, output = tmp_path / "raw", tmp_path / "out"
+    updated = 1795000000000
+    capture(raw, when=updated)
+    assert backup(cli, raw, output).exit_code == 0
+    target, = output.glob("*.md")
+    expected_ns = updated * 1_000_000
+    os.utime(target, None)
+    assert target.stat().st_mtime_ns != expected_ns
+    result = backup(cli, raw, output, "--verbose")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["status"] == "up-to-date"
+    assert target.stat().st_mtime_ns == expected_ns
+
+
+def test_backup_normalizes_existing_exports_without_current_captures(cli, tmp_path):
+    raw, output = tmp_path / "raw", tmp_path / "out"
+    capture(raw)
+    output.mkdir()
+    old_id = str(UUID(int=99))
+    updated = 1750000000123
+    archived = output / "Historical.md"
+    archived.write_text(
+        f"# Historical\n\n- Link: https://claude.ai/chat/{old_id}\n"
+        f"- Organization: {ORG}\n- Updated: {cli['stamp'](updated)}\n\nTranscript\n"
+    )
+    os.utime(archived, None)
+    assert backup(cli, raw, output).exit_code == 0
+    assert archived.stat().st_mtime_ns == updated * 1_000_000
 
 
 def test_backup_processes_oldest_update_first(cli, tmp_path, monkeypatch):
@@ -149,6 +183,7 @@ def test_newer_observed_branch_replaces_and_revisions_preserve_exact_bytes(cli, 
     result = backup(cli, raw, output, "--verbose")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["source"] == "history"
+    target, = output.glob("*.md")
     assert "Regenerated" in target.read_text()
     assert "Old branch" not in target.read_text()
     revision, = (output / ".revisions").rglob("*.md")
@@ -186,7 +221,7 @@ def test_catalog_titles_update_warm_backups_without_replacing_transcripts(cli, t
     assert backup(cli, raw, output).exit_code == 0
     assert backup(cli, raw, output).exit_code == 0  # Warm per-chat cache.
     target = output / f"{CID} [{ORG}].md"
-    other = output / f"{CID} [{OTHER}].md"
+    other = output / "Official title.md"
     original = target.read_bytes() + b"\nLocal notes\n"
     target.write_bytes(original)
     catalog = raw / ORG / "catalog.json"
@@ -194,24 +229,27 @@ def test_catalog_titles_update_warm_backups_without_replacing_transcripts(cli, t
     (raw / OTHER / "catalog.json").write_text(json.dumps({
         CID: dict(updateTime=1794999999000, title="Stale title"),
     }))
+    renamed_target = output / "T3 Code use cases.md"
     before = other.read_bytes()
     dry_run = backup(cli, raw, output, "--dry-run")
     assert dry_run.exit_code == 0, dry_run.output
     assert json.loads(dry_run.stdout)["title"] == "T3 Code use cases"
     assert target.read_bytes() == original
     assert backup(cli, raw, output).exit_code == 0
-    assert target.read_bytes() == b"# T3 Code use cases\n" + original.split(b"\n", 1)[1]
+    assert renamed_target.read_bytes() == b"# T3 Code use cases\n" + original.split(b"\n", 1)[1]
+    assert not target.exists()
     assert other.read_bytes() == before
     revision, = (output / ".revisions").rglob("*.md")
     assert revision.read_bytes() == original
     assert backup(cli, raw, output).exit_code == 0
-    renamed = target.read_bytes()
+    renamed = renamed_target.read_bytes()
     catalog.write_text(json.dumps({CID: dict(updateTime=1795000001000, title="Renamed in Claude")}))
     assert backup(cli, raw, output).exit_code == 0
-    assert target.read_bytes() == b"# Renamed in Claude\n" + renamed.split(b"\n", 1)[1]
+    final_target = output / "Renamed in Claude.md"
+    assert final_target.read_bytes() == b"# Renamed in Claude\n" + renamed.split(b"\n", 1)[1]
     fresh = tmp_path / "fresh"
     assert backup(cli, raw, fresh).exit_code == 0
-    assert (fresh / target.name).read_text().startswith("# Renamed in Claude\n")
+    assert (fresh / final_target.name).read_text().startswith("# Renamed in Claude\n")
 
 
 def test_confirmed_claude_rename_updates_only_its_organization_without_a_snapshot(cli, tmp_path):
@@ -220,7 +258,8 @@ def test_confirmed_claude_rename_updates_only_its_organization_without_a_snapsho
     capture(raw, org=OTHER, hub=False)
     assert backup(cli, raw, output).exit_code == 0
     target = output / f"{CID} [{ORG}].md"
-    other = output / f"{CID} [{OTHER}].md"
+    other = output / "Official title.md"
+    assert other.exists()
     original = target.read_bytes() + b"\nMy notes\n"
     target.write_bytes(original)
     saved_other = other.read_bytes()
@@ -245,7 +284,10 @@ def test_confirmed_claude_rename_updates_only_its_organization_without_a_snapsho
     assert json.loads(dry_run.stdout)["source"] == "rename-event"
     assert target.read_bytes() == original
     assert backup(cli, raw, output).exit_code == 0
-    assert target.read_bytes() == b"# A new title\n" + original.split(b"\n", 1)[1]
+    renamed_target = output / "A new title.md"
+    assert renamed_target.read_bytes() == b"# A new title\n" + original.split(b"\n", 1)[1]
+    assert renamed_target.stat().st_mtime_ns == 1795000000000 * 1_000_000
+    assert not target.exists()
     assert other.read_bytes() == saved_other
     assert next((output / ".revisions").rglob("*.md")).read_bytes() == original
     assert backup(cli, raw, output).exit_code == 0
@@ -393,6 +435,7 @@ def test_text_only_reply_and_existing_frontmatter_export(cli, tmp_path):
     existing = output / "Official.md"
     existing.write_text(f'---\ntitle: "Official"\ndate: 2030-01-01T00:00:00Z\nsource: "https://claude.ai/chat/{CID}"\n---\n')
     assert backup(cli, raw, output).exit_code == 0
+    existing = output / "Official title.md"
     assert list(output.glob("*.md")) == [existing]
     existing.write_text(existing.read_text().replace("2030", "2020"))
     assert backup(cli, raw, output).exit_code == 0
@@ -407,11 +450,12 @@ def test_refresh_original_render_but_protect_local_edits(cli, tmp_path):
     current = capture(raw, messages=[message(HUMAN, ROOT, "human", "Prompt"), reply], when=now)
     hash = hashlib.sha256(current.read_bytes()).hexdigest()
     output.mkdir()
-    target = output / "Original.md"
+    original_path = output / "Original.md"
+    target = output / "My title.md"
     header = (f"# My title\n\n- Link: https://claude.ai/chat/{CID}\n- Organization: {ORG}\n"
               f"- Updated: {cli['stamp'](now)}\n- Capture SHA-256: {hash}\n\n")
     body = "## User\n\nPrompt\n\n## Assistant\n\nAnswer\n\nTools: Lookup\n"
-    target.write_text(header + body + "Manual edit\n")
+    original_path.write_text(header + body + "Manual edit\n")
     assert backup(cli, raw, output).exit_code == 0
     assert target.read_text().endswith("Manual edit\n")
     target.write_text(header + body)
