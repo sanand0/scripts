@@ -164,6 +164,7 @@ declare -a MENU_LABELS=(
     "HTML → Markdown                (from clipboard HTML)"
     "Rich text → Markdown           (from clipboard HTML)"
     "Rich text → HTML               (from clipboard HTML)"
+    "Rich text → Strip link paras"
     "URL: Decode                    (%20 → space, etc.)"
     "URL: Encode                    (space → %20, etc.)"
     "URL: Strip tracking params     (utm_, gclid, ref, …)"
@@ -191,6 +192,7 @@ declare -A MENU_FNS=(
     ["HTML → Markdown                (from clipboard HTML)"]="transform_html_to_md"
     ["Rich text → Markdown           (from clipboard HTML)"]="transform_richtext_to_md"
     ["Rich text → HTML               (from clipboard HTML)"]="transform_richtext_to_html"
+    ["Rich text → Strip link paras"]="transform_strip_link_paras"
     ["URL: Decode                    (%20 → space, etc.)"]="transform_url_decode"
     ["URL: Encode                    (space → %20, etc.)"]="transform_url_encode"
     ["URL: Strip tracking params     (utm_, gclid, ref, …)"]="transform_strip_tracking"
@@ -564,6 +566,40 @@ transform_richtext_to_html() {
     html_content=$(clipboard_get_html)
     [[ -z "$html_content" ]] && die "No HTML content in clipboard. Copy rich text first."
     printf '%s' "$html_content"
+}
+
+transform_strip_link_paras() {
+    local html_content transformed
+    html_content=$(clipboard_get_html)
+    [[ -z "$html_content" ]] && die "No HTML content in clipboard. Copy rich text first."
+    INPUT="$html_content"
+    transformed=$(with_input_file uv run --isolated --no-project --python 3.14 python - <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+html = Path(sys.argv[1]).read_text(encoding='utf-8')
+li_pattern = re.compile(r'(<li\b[^>]*>)(.*?)(</li\s*>)', re.IGNORECASE | re.DOTALL)
+p_pattern = re.compile(r'^(\s*)<p\b[^>]*>((?:(?!</p\s*>).)*)</p>(\s*)$', re.IGNORECASE | re.DOTALL)
+span_pattern = re.compile(r'^(\s*)<span\b[^>]*>((?:(?!</span\s*>).)*)</span>(\s*)$', re.IGNORECASE | re.DOTALL)
+
+def unwrap_list_paragraph(match):
+    content = match.group(2)
+    paragraph = p_pattern.fullmatch(content)
+    if not paragraph:
+        return match.group(0)
+
+    body = paragraph.group(2)
+    span = span_pattern.fullmatch(body)
+    if span:
+        body = span.group(2)
+    return match.group(1) + paragraph.group(1) + body + paragraph.group(3) + match.group(3)
+
+sys.stdout.write(li_pattern.sub(unwrap_list_paragraph, html))
+PYEOF
+)
+    printf '%s' "$transformed" | clipboard_set "text/html"
+    SKIP_WRITE=1
 }
 
 transform_ask_chatgpt() {

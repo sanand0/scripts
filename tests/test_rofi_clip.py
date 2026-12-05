@@ -78,6 +78,29 @@ def test_vtt_to_text_menu_is_wired():
     assert result.stdout == "transform_vtt_to_text"
 
 
+def test_strip_link_paras_menu_is_wired():
+    result = run_shell('source "$1"; printf "%s" "${MENU_FNS["Rich text → Strip link paras"]}"')
+    assert result.stdout == "transform_strip_link_paras"
+
+
+def test_strip_link_paras_updates_only_clipboard_html(tmp_path):
+    html = '<ul><li><p><span class="x"><a href="/">One</a></span></p></li><li><p>Two <b>bold</b></p></li><li><p>Three</p><p>Four</p></li><li>Five</li></ul>'
+    capture = tmp_path / "clipboard-write"
+    result = run_shell(f'''
+        source "$1"
+        ACTIVATION_LOG='{tmp_path}/activations.tsv'
+        clipboard_get() {{ printf 'preserve this plain text'; }}
+        clipboard_get_html() {{ printf '%s' '{html}'; }}
+        clipboard_set() {{ printf '%s\\n%s' "$1" "$(cat)" > '{capture}'; }}
+        rofi() {{ cat >/dev/null; printf 'Rich text → Strip link paras'; }}
+        main
+    ''')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert capture.read_text() == 'text/html\n<ul><li><a href="/">One</a></li><li>Two <b>bold</b></li><li><p>Three</p><p>Four</p></li><li>Five</li></ul>'
+    assert "Rich text → Strip link paras" in (tmp_path / "activations.tsv").read_text()
+
+
 def test_vtt_to_text_runs_through_clipboard_menu(tmp_path):
     result = run_shell(f'''
         source "$1"

@@ -1,5 +1,31 @@
 # Rofi Clip
 
+## Strip paras from ChatGPT lists, 05 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6-luna --config model_reasoning_effort=high
+-->
+
+When I copy HTML from ChatGPT, the HTML copied to the clipboard often has:
+
+
+```html
+<ul>
+  <li><p><span>...</span></p></li>
+  <li><p><span>....</span></p></li>
+  ... etc.
+</ul>
+```
+
+If an `<li>` only has a single `<p>` or `<p><span>` child, the outer wrapper is unnecessary. Strip it, and replace it with the contents inside.
+
+Remember that the clipboard may also have text, not just HTML, so the transform should replace only the HTML in the clipboard, and leave the text as-is.
+
+Implement this in `rofi-clip.sh` so that it appears on rofi as Rich text -> Strip link paras. Run and test.
+
+<!-- codex resume 01a24475-db97-7e23-873d-583f74268c8b -->
+
 ## Update strip-tracking, 17 Aug 2026
 
 <!--
