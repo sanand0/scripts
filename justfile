@@ -10,7 +10,7 @@ fastmcp := "3.4.7"
 verify: test
 
 # Run the complete test suite, failing on the first test module with an error.
-test: test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-daily-activities test-servicestatus test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-call test-meetcall test-callprompt test-transcribe test-translate test-timestamp
+test: test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-call test-meetcall test-callprompt test-transcribe test-translate test-timestamp
 
 # Run the offline subscription usage adapters and widget tests.
 test-ai-usage:
@@ -75,6 +75,10 @@ test-context:
 # Run the local memory pilot tests without model calls.
 test-memory:
     {{ pytest }} --with typer pytest -q tests/test_memory.py
+
+# Run mail archiving, password detection and non-destructive filing tests.
+test-mail-archive:
+    {{ pytest }} --with pyyaml --with 'pypdf[crypto]' pytest -q tests/test_mail_archive.py
 
 # Run daily backup scheduling and failure reporting tests without live jobs.
 test-daily-activities:

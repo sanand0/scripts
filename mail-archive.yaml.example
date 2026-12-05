@@ -1,0 +1,61 @@
+# Copy to ~/Dropbox/scripts/mail-archive.yaml; keep this outside Git.
+root: ~/Documents/archive
+accounts:
+  personal@example.com:
+    config_dir: ~/.config/gws-personal@example.com
+    rules:
+      - name: bank statement
+        senders: [statements@example.com]
+        subject: 'Monthly Statement'
+        include: '\.pdf$'
+        exclude: 'Important_Notes|FAQ'
+        destination: Bank-statements/Example/Email originals
+        filename: '{month}.pdf'
+        # Document password format from the issuer delivery email.
+        password: null  # fill with a quoted password if reported
+        # password_env: EXAMPLE_BANK_PDF_PASSWORD
+        alternate_passwords: []
+        # For older formats, replace [] with a list, e.g.:
+        #   # Previous statement format, as specified in the email.
+        #   - "example-only"
+        archive_match: '^Bank-statements/Example/.*\.pdf$'
+        action: archive
+      - name: payment receipt
+        senders: [payments@example.com]
+        subject: '^Payment Notification$'
+        include: '^Payment Advice.*\.pdf$'
+        pdf_text: ['YOUR NAME', 'YOUR PROPERTY']
+        destination: Property/Rental receipts
+        filename: '{date} {filename}'
+        action: archive
+      - name: portal notification
+        senders: [portal@example.com]
+        subject: 'Statement ready'
+        action: review
+      - name: email-only receipt
+        senders: [receipts@example.com]
+        subject: 'Your receipt'
+        mode: email
+        destination: Expenses/{year}/Example
+        action: keep
+      - name: explicitly disposable status alert
+        senders: [alerts@example.com]
+        subject: '^Daily Status$'
+        mode: discard
+        action: trash
+  work@example.com:
+    config_dir: ~/.config/gws
+    rules:
+      - name: payslips
+        senders: [payroll@example.com]
+        subject: 'Payslip for period \d{6}'
+        include: '^employee\.pdf$'
+        destination: Payslips/Email originals
+        filename: '{month}.pdf'
+        action: archive
+
+# Optional: map existing manually filed PDFs (no Gmail sender).
+archive_rules:
+  - name: manually filed statement
+    archive_match: '^Other/statement\.pdf$'
+    password: null

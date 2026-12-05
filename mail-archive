@@ -1,0 +1,625 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["pyyaml>=6", "pypdf[crypto]>=5"]
+# ///
+"""File selected Gmail records without overwriting originals. Dry run by default."""
+import argparse
+import concurrent.futures
+import base64
+import datetime as dt
+import email
+import email.policy
+import email.utils
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import tempfile
+import zipfile
+import uuid
+import io
+import yaml
+from pypdf import PdfReader, PdfWriter
+
+CONFIG = Path.home() / "Dropbox/scripts/mail-archive.yaml"
+STATE = Path.home() / ".cache/sanand-scripts/mail-archive"
+EXTS = {".pdf", ".zip", ".xlsx", ".xls", ".docx", ".doc", ".csv", ".eml", ".original"}
+ACTIONS = {"keep", "archive", "trash", "review", "skip"}
+PASSWORD_PENDING = {"password_required", "incorrect_password", "decryption_failed"}
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+MONTHS = {m.lower(): f"{i:02}" for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def file_sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def matches(pattern, value):
+    return re.search(pattern, value, re.I) is not None
+
+def safe_name(value):
+    return re.sub(r'[\x00-\x1f<>:"/\\|?*]', "-", value).strip(" .")[:200]
+
+def date_fields(subject, filename, date):
+    """Explicit period only; don't use the arrival month as a substitute."""
+    s = subject + " " + filename
+    month = ""
+    m = re.search(r"(20\d{2})MTH(0[1-9]|1[0-2])", s, re.I)
+    if m:
+        month = "-".join(m.groups())
+    elif (m := re.search(r"\b(20\d{2})(0[1-9]|1[0-2])\b", subject)):
+        month = "-".join(m.groups())
+    elif (m := re.search(r"(?<!\d)([0-3]\d)(0[1-9]|1[0-2])(20\d{2})(?!\d)", filename)):
+        month = f"{m[3]}-{m[2]}"
+    elif (m := re.search(r"(?<!\d)[0-3]\d[-/](0[1-9]|1[0-2])[-/](20\d{2})(?!\d)", s)):
+        month = f"{m[2]}-{m[1]}"
+    elif (m := re.search(r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)[ -]+(?:\d{1,2},? +)?(20\d{2})", s, re.I)):
+        month = f"{m[2]}-{MONTHS[m[1][:3].lower()]}"
+    ay = ""
+    if (m := re.search(r"\bAY\s*[: -]?\s*(20\d{2})\s*[-–/]\s*(\d{2})\b", subject, re.I)):
+        ay = f"IN AY{m[1]}-{m[2]}"
+    elif month:
+        y, mo = map(int, month.split("-"))
+        y += mo >= 4
+        ay = f"IN AY{y}-{str(y+1)[-2:]}"
+    return dict(date=date, month=month, ay=ay, year=date[:4], filename=safe_name(filename), stem=safe_name(Path(filename).stem), ext=Path(filename).suffix.lower())
+
+def format_path(template, fields):
+    for k in re.findall(r"\{(\w+)\}", template):
+        if not fields.get(k):
+            raise ValueError(f"missing template field: {k}")
+    return template.format_map(fields)
+
+def destination(root, folder, name):
+    p = root / folder / safe_name(name)
+    if not p.resolve().is_relative_to(root.resolve()) or not safe_name(name):
+        raise ValueError("unsafe destination")
+    return p
+
+def valid_file(name, data):
+    ext = Path(name).suffix.lower()
+    if ext == ".pdf":
+        return b"%PDF-" in data[:1024]
+    if ext in {".zip", ".docx", ".xlsx"}:
+        return zipfile.is_zipfile(io.BytesIO(data))
+    if ext in {".xls", ".doc"}:
+        return data.startswith(b"\xd0\xcf\x11\xe0")
+    return ext in {".csv", ".eml", ".original"} and bool(data)
+
+def pdf_text(data):
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted:
+            raise ValueError("encrypted PDF: text not available")
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception:
+        raise ValueError("PDF text extraction failed") from None
+
+def decrypt_pdf(data, password):
+    """Keep source bytes; decrypt with an in-process password, not argv/logs."""
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if not reader.is_encrypted:
+            return None
+        if not reader.decrypt(password):
+            raise ValueError("incorrect password")
+        n = len(reader.pages)
+        writer = PdfWriter(clone_from=reader)
+        buf = io.BytesIO()
+        writer.write(buf)
+        decrypted = buf.getvalue()
+        check = PdfReader(io.BytesIO(decrypted), strict=True)
+        if check.is_encrypted or len(check.pages) != n:
+            raise ValueError("PDF verification failed")
+        return decrypted
+    except Exception:
+        raise ValueError("PDF decryption or verification failed") from None
+
+def index_files(root):
+    result = {}
+    for p in root.rglob("*"):
+        if p.suffix.lower() not in EXTS or not p.is_file() or p.is_symlink():
+            continue
+        result.setdefault(file_sha(p), p)
+    return result
+
+def save(target, data, hashes, apply):
+    h = sha(data)
+    if h in hashes:
+        old = hashes[h]
+        if not apply or (old.is_file() and file_sha(old) == h):
+            return "duplicate", old, h
+        raise ValueError("previously indexed file no longer matches")
+    if target.exists() or target in hashes.values():
+        target = target.with_name(f"{target.stem} [{h[:12]}]{target.suffix}")
+        if target.exists() or target in hashes.values():
+            raise ValueError("name collision")
+    if apply:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Atomic, exclusive publication. No existing file can be replaced.
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".mail-archive-")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            if file_sha(Path(tmp)) != h:
+                raise ValueError("staged file hash mismatch")
+            os.link(tmp, target)
+            if file_sha(target) != h:
+                raise ValueError("saved file hash mismatch")
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    hashes[h] = target
+    return ("saved" if apply else "would_save"), target, h
+
+class Gmail:
+    def __init__(self, address, account):
+        self.env = dict(os.environ, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(Path(account["config_dir"]).expanduser()))
+        self.exe = account.get("gws") or shutil.which("gws.exe") or shutil.which("gws") or shutil.which("gws.cmd")
+        if not self.exe:
+            raise ValueError("gws not found")
+        profile = self.call(["users", "getProfile"], {"userId": "me"})
+        if profile["emailAddress"].lower() != address.lower():
+            raise ValueError("Gmail profile does not match configured account")
+
+    def call(self, path, params, body=None):
+        args = [self.exe, "gmail", *path, "--params", json.dumps(params)]
+        if body is not None:
+            args += ["--json", json.dumps(body)]
+        r = subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
+        if r.returncode:
+            raise ValueError(f"gws {' '.join(path)} failed (exit {r.returncode})")
+        return json.loads(r.stdout or "{}")
+
+    def ids(self, q):
+        params = dict(userId="me", q=q, maxResults=500, includeSpamTrash=True)
+        while True:
+            page = self.call(["users", "messages", "list"], params)
+            yield from (r["id"] for r in page.get("messages", []))
+            if not page.get("nextPageToken"):
+                break
+            params["pageToken"] = page["nextPageToken"]
+
+    def get(self, ident):
+        x = self.call(["users", "messages", "get"], dict(userId="me", id=ident, format="raw"))
+        b = x["raw"]
+        raw = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4))
+        return raw, x.get("labelIds", []), int(x.get("internalDate", 0))
+
+    def action(self, ident, action, labels):
+        if action == "archive" and "INBOX" in labels and "TRASH" not in labels:
+            result = self.call(["users", "messages", "modify"], dict(userId="me", id=ident), {"removeLabelIds": ["INBOX"]})
+            if "labelIds" not in result or "INBOX" in result["labelIds"]:
+                raise ValueError("archive not confirmed by Gmail")
+            return "archived"
+        if action == "trash" and "TRASH" not in labels:
+            result = self.call(["users", "messages", "trash"], dict(userId="me", id=ident))
+            if "TRASH" not in result.get("labelIds", []):
+                raise ValueError("trash not confirmed by Gmail")
+            return "trashed"
+        return "unchanged"
+
+def collect_candidates(g, rules, prefix, jobs):
+    """Combine sender-only queries, retain custom query constraints and YAML precedence."""
+    default = [i for i, r in enumerate(rules) if not r.get("query")]
+    queries = []
+    if default:
+        senders = sorted({s for i in default for s in rules[i]["senders"]})
+        queries.append((default, "{" + " ".join("from:" + s for s in senders) + "}"))
+    queries.extend(([i], r["query"]) for i, r in enumerate(rules) if r.get("query"))
+    def search(item):
+        indexes, query = item
+        try:
+            return indexes, list(g.ids(prefix + query)), None
+        except Exception:
+            return indexes, [], "Gmail query failed"
+    ids, errors = {}, []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        for indexes, found, error in ex.map(search, queries):
+            if error:
+                errors.append([rules[i]["name"] for i in indexes])
+            for ident in found:
+                ids.setdefault(ident, set()).update(indexes)
+    return {ident: [rules[i] for i in sorted(indexes)] for ident, indexes in ids.items()}, errors
+
+def log(message, *, quiet=False):
+    if not quiet:
+        print(message, file=sys.stderr, flush=True)
+
+def status_label(status):
+    return {
+        "would_save": "🟡 PLAN", "saved": "🟢 SAVED", "duplicate": "🟢 EXISTS",
+        "review": "🔵 NOTICE", "error": "🔴 ERROR", "verified": "🟢 OK",
+        "planned": "🟡 PLAN", "password_scan": "🔵 SCAN", "skip": "🔵 SKIP",
+        "explicit_discard": "🔵 DISCARD", "password": "🟠 PASSWORD",
+        "password_required": "🟠 PASSWORD REQUIRED", "incorrect_password": "🟠 INCORRECT PASSWORD",
+        "decryption_failed": "🟠 DECRYPTION FAILED", "inspection_failed": "🔴 INSPECTION FAILED",
+        "password_valid": "🟢 PASSWORD VALID", "no_password_required": "🟢 NO PASSWORD REQUIRED",
+        "decrypted": "🟢 DECRYPTED", "would_decrypt": "🟡 WOULD DECRYPT",
+    }.get(status, status.replace("_", " ").upper())
+
+def text_result(row):
+    """One aligned line per file; explicit action for items that need attention."""
+    rule = row.get("rule", "")
+    mail = row.get("mail_action", "")
+    files = row.get("files", [])
+    passwords = {p.get("path"): p for p in row.get("passwords", []) if p.get("path")}
+    for f in files:
+        p = passwords.get(f["path"], {})
+        status = p.get("status")
+        extra = f" | {status.replace('_', ' ')}" if status else ""
+        if mail in {"archived", "trashed"}:
+            extra += f" | email {mail}"
+        state = "password" if status in PASSWORD_PENDING else f["status"]
+        yield f"{status_label(state):<10} {rule:<28} {f['path']}{extra}"
+    for p in row.get("passwords", []):
+        if not p.get("path"):
+            yield f"{status_label(p['status']):<24} {rule:<28} {p['file']}"
+    if row["status"] in {"review", "error"} and row.get("reason") != "PDF password/decryption needs attention":
+        subject = row.get("subject") or row.get("id", "")
+        reason = row.get("reason")
+        if row["status"] == "review" and row.get("date"):
+            date = row["date"]
+            if date != "Undated":
+                date = dt.date.fromisoformat(date).strftime("%a %d %b %Y")
+            subject = f"{date} | {row.get('sender') or 'Unknown sender'} | {subject}"
+        detail = f"{subject} | {reason}" if reason and reason != "inspect email" else subject
+        yield f"{status_label(row['status']):<10} {rule:<28} {detail}"
+    elif not files and not row.get("passwords") and row["status"] != "password_scan":
+        yield f"{status_label(row['status']):<10} {rule:<28} {row.get('subject') or row.get('id', '')}"
+
+def summary_text(counts, files, mail, failures, elapsed):
+    return (f"Done in {elapsed:.1f}s: {files.get('saved', 0)} saved, {files.get('would_save', 0)} to save, "
+            f"{files.get('duplicate', 0)} existing; {mail.get('archived', 0)} archived, {mail.get('trashed', 0)} trashed; "
+            f"{counts.get('review', 0)} notices, {failures} errors.")
+
+def msg_date(msg, ms):
+    if ms > 86400000:
+        return dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc).date().isoformat()
+    try:
+        return email.utils.parsedate_to_datetime(str(msg["Date"])).date().isoformat()
+    except (ValueError, TypeError, AttributeError):
+        return "Undated"
+
+def password_for(rule):
+    primary = rule.get("password")
+    if primary in (None, "") and "password_env" in rule:
+        primary = os.environ.get(rule["password_env"])
+    values = [primary, *rule.get("alternate_passwords", [])]
+    return tuple(dict.fromkeys(str(value) for value in values if value not in (None, ""))) or None
+
+def inspect_pdf(data, password):
+    """Distinguish user-password encryption from permission-only encryption."""
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if not reader.is_encrypted:
+            return None, None
+        if reader.decrypt(""):
+            return "no_password_required", ""
+        if password is None:
+            return "password_required", None
+        for candidate in (password,) if isinstance(password, str) else password:
+            if reader.decrypt(candidate):
+                return "password_valid", candidate
+        return "incorrect_password", None
+    except Exception:
+        raise ValueError("PDF encryption inspection failed") from None
+
+def process(root, raw, ms, rule, hashes, apply, passwords_only=False):
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    sender = email.utils.parseaddr(str(msg["From"] or ""))[1]
+    subject = str(msg["Subject"] or "")
+    if sender.lower() not in [s.lower() for s in rule.get("senders", [])] or not matches(rule.get("subject", ".*"), subject):
+        return None
+    action = rule.get("action", "keep")
+    mode = rule.get("mode", "attachments")
+    date = msg_date(msg, ms)
+    records, passwords, issues, parts = [], [], [], []
+    # Inspect every selected PDF before any early return (including review rules).
+    for part in msg.walk():
+        name = part.get_filename()
+        if not name or not matches(rule.get("include", r"\.(pdf|zip|xlsx?|docx?|csv)$"), name) or matches(rule.get("exclude", r"(?!)"), name):
+            continue
+        data = part.get_payload(decode=True)
+        if not data or not valid_file(name, data):
+            issues.append(f"invalid attachment: {safe_name(name)}")
+            continue
+        status, secret = None, None
+        if Path(name).suffix.lower() == ".pdf":
+            try:
+                status, secret = inspect_pdf(data, password_for(rule))
+            except ValueError:
+                issues.append(f"PDF inspection failed: {safe_name(name)}")
+                continue
+        entry = None
+        if status:
+            entry = dict(file=safe_name(name), status=status, sha256=sha(data))
+            passwords.append(entry)
+        parts.append((name, data, status, secret, entry))
+    def finish(status, reason=None, action="keep"):
+        result = dict(status=status, files=records, passwords=passwords, action=action, subject=subject, date=date, sender=sender)
+        if reason:
+            result["reason"] = reason
+        return result
+    if passwords_only:
+        return finish("review" if issues else "password_scan", "; ".join(issues) or None)
+    if action in {"skip", "review"}:
+        return finish(action)
+    if mode == "discard":
+        return finish("review", "encrypted or invalid attachment; discard blocked") if issues or passwords else finish("explicit_discard", action=action)
+    if mode == "email":
+        parts = [(safe_name(subject) + ".eml", raw, None, None, None)]
+    for name, data, status, secret, entry in parts:
+        derived = None
+        if status and secret is not None and mode != "email":
+            try:
+                derived = decrypt_pdf(data, secret)
+            except ValueError:
+                entry["status"] = "decryption_failed"
+        if "pdf_text" in rule:
+            if status and derived is None:
+                issues.append(f"cannot verify PDF content: {safe_name(name)}")
+                continue
+            try:
+                if not all(matches(p, pdf_text(derived if derived is not None else data)) for p in rule["pdf_text"]):
+                    continue
+            except ValueError:
+                issues.append(f"PDF text extraction failed: {safe_name(name)}")
+                continue
+        fields = date_fields(subject, name, date)
+        for k, v in rule.get("captures", {}).items():
+            m = re.search(v, subject + " " + name, re.I)
+            if m:
+                fields[k] = safe_name(m.group(1))
+        target = destination(root, format_path(rule["destination"], fields), format_path(rule.get("filename", "{date} {filename}"), fields))
+        st, path, h = save(target, data, hashes, apply)
+        records.append(dict(status=st, path=str(path.relative_to(root)), sha256=h, original=name))
+        if entry:
+            entry["path"] = str(path.relative_to(root))
+        if derived is not None and (status != "no_password_required" or rule.get("decrypt_pdf")):
+            target = path.with_name(path.stem + " decrypted.pdf")
+            st, dp, h = save(target, derived, hashes, apply)
+            records.append(dict(status=st, path=str(dp.relative_to(root)), sha256=h, derived=True))
+            entry["status"] = "decrypted" if apply else "would_decrypt"
+    if issues or any(p["status"] in PASSWORD_PENDING for p in passwords):
+        return finish("review", "; ".join(issues) or "PDF password/decryption needs attention")
+    if not records:
+        return finish("review", "no matching document")
+    return finish("verified" if apply else "planned", action=action)
+
+def archive_passwords(root, cfg, apply, selected=None):
+    """Inspect existing PDFs; match rules by private archive_match regex, not guessed filenames."""
+    rules = [(addr, r) for addr, a in cfg["accounts"].items() for r in a["rules"] if r.get("archive_match")]
+    rules.extend(("local archive", r) for r in cfg.get("archive_rules", []))
+    hashes = index_files(root) if apply else {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink() or path.suffix.lower() != ".pdf":
+            continue
+        rel = path.relative_to(root).as_posix()
+        matching = [(addr, r) for addr, r in rules if matches(r["archive_match"], rel)]
+        addr, rule = matching[0] if len(matching) == 1 else ("", {})
+        if selected and rule.get("name") not in selected:
+            continue
+        try:
+            data = path.read_bytes()
+            status, secret = inspect_pdf(data, password_for(rule))
+            if not status:
+                continue
+            out = dict(file=rel, account=addr, rule=rule.get("name", "UNASSIGNED" if not matching else "AMBIGUOUS"), status=status)
+            if apply and rule and secret is not None and (status != "no_password_required" or rule.get("decrypt_pdf")):
+                decoded = decrypt_pdf(data, secret)
+                if decoded is not None:
+                    st, target, h = save(path.with_name(path.stem+" decrypted.pdf"), decoded, hashes, True)
+                    out.update(status="decrypted", derivative=str(target.relative_to(root)), result=st)
+            yield out
+        except (ValueError, OSError):
+            yield dict(file=rel, account=addr, rule=rule.get("name", "UNASSIGNED"), status="inspection_failed")
+
+def load_config(path):
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        raise ValueError("Cannot read/parse private YAML configuration") from None
+    for address, account in cfg["accounts"].items():
+        for r in account["rules"]:
+            if not isinstance(r.get("alternate_passwords", []), list):
+                raise ValueError("alternate_passwords must be a YAML list")
+            if not r.get("senders") or r.get("action", "keep") not in ACTIONS:
+                raise ValueError(f"invalid rule: {r.get('name')}")
+            if r.get("mode", "attachments") not in {"attachments", "email", "discard"}:
+                raise ValueError(f"invalid mode: {r.get('name')}")
+            if r.get("mode") == "discard" and r.get("action") not in {"archive", "trash"}:
+                raise ValueError("discard requires explicit archive or trash")
+    return cfg
+
+def new_run_report() -> Path:
+    """Keep private run logs on this machine, outside the synced document archive."""
+    runs = STATE / "runs"
+    runs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    report = runs / (dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8] + ".jsonl")
+    fd = os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    return report
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--account", action="append")
+    parser.add_argument("--days", type=int, default=14)
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--rule", action="append")
+    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--passwords-only", action="store_true", help="report encrypted PDFs in matching mail without filing or mail actions")
+    parser.add_argument("--archived-passwords", action="store_true", help="inspect PDFs already in the archive; --apply decrypts mapped files")
+    parser.add_argument("--format", choices=["text", "jsonl"], default="text", help="human-readable text or machine-readable JSONL")
+    parser.add_argument("--quiet", action="store_true", help="only print aggregate counts and warnings; details in private run log")
+    parser.add_argument("--apply", action="store_true", help="write files and manifest")
+    parser.add_argument("--mail-actions", action="store_true", help="also execute configured inbox actions")
+    parser.add_argument("--allow-trash", action="store_true", help="allow explicit reversible Trash rules")
+    a = parser.parse_args()
+    if a.passwords_only and (a.apply or a.archived_passwords) or a.archived_passwords and a.mail_actions:
+        parser.error("passwords-only is read-only; archived-passwords does not modify mail")
+    if a.mail_actions and not a.apply or a.allow_trash and not a.mail_actions:
+        parser.error("mail actions require --apply; trash additionally requires --mail-actions")
+    if a.days < 1 or a.jobs < 1 or a.limit is not None and a.limit < 1:
+        parser.error("days and limit must be positive")
+    started = time.monotonic()
+    cfg = load_config(a.config)
+    if a.account and set(a.account) - set(cfg["accounts"]):
+        parser.error("unknown account")
+    root = Path(cfg["root"]).expanduser().resolve()
+    if not root.is_dir():
+        parser.error("configured archive root does not exist")
+    if a.archived_passwords:
+        counts = {}
+        report = new_run_report() if a.apply else None
+        log(f"Scanning archived PDFs in {root}", quiet=a.quiet)
+        for row in archive_passwords(root, cfg, a.apply, a.rule):
+            counts[row["status"]] = counts.get(row["status"], 0) + 1
+            if report:
+                with report.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            if a.format == "jsonl":
+                print(json.dumps(row, ensure_ascii=False), flush=True)
+            elif not a.quiet:
+                print(f"{status_label(row['status']):<24} {row['rule']:<28} {row['file']}", flush=True)
+        print(json.dumps(dict(summary=counts)) if a.format == "jsonl" else "PDFs: " + "; ".join(f"{n} {k.replace('_', ' ')}" for k,n in counts.items()), flush=True)
+        if report:
+            with report.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(dict(summary=counts)) + "\n")
+            print(f"mail-archive: details: {report}", file=sys.stderr, flush=True)
+        return int(bool(counts.get("inspection_failed")))
+    log(f"{'Apply' if a.apply else 'Dry run'}: {'all matching mail' if a.all else f'past {a.days} days'}; {'with' if a.mail_actions else 'without'} email actions", quiet=a.quiet)
+    log("Indexing existing documents", quiet=a.quiet or a.passwords_only)
+    hashes = {} if a.passwords_only else index_files(root)
+    counts = {}
+    password_counts = {}
+    file_counts = {}
+    mail_counts = {}
+    pending = 0
+    failures = 0
+    db = None
+    report = None
+    if a.apply:
+        report = new_run_report()
+        # Local pre-action audit survives interruption between verification and Gmail changes.
+        STATE.mkdir(parents=True, exist_ok=True)
+        dbpath = STATE / "mail-archive.sqlite"
+        db = sqlite3.connect(dbpath)
+        db.execute("CREATE TABLE IF NOT EXISTS events (time TEXT, account TEXT, message TEXT, rule TEXT, result TEXT)")
+        db.commit()
+    for addr, account in cfg["accounts"].items():
+        if a.account and addr not in a.account:
+            continue
+        try:
+            g = Gmail(addr, account)
+        except Exception:
+            failures += 1
+            print("error[mail-archive]: 🔴 Gmail authentication/profile check failed for a configured account", flush=True)
+            if not a.quiet:
+                print(f"account failed: {addr}", flush=True)
+            continue
+        rules = [r for r in account["rules"] if not a.rule or r["name"] in a.rule]
+        log(f"{addr}: searching {len(rules)} rules", quiet=a.quiet)
+        prefix = "in:anywhere -in:spam " + ("" if a.all else f"newer_than:{a.days}d ")
+        ids, errors = collect_candidates(g, rules, prefix, a.jobs)
+        for names in errors:
+            failures += 1
+            print("error[mail-archive]: 🔴 Gmail query failed for a configured rule", file=sys.stderr, flush=True)
+            log(f"query failed: {addr} / {', '.join(names)}", quiet=a.quiet)
+        log(f"{addr}: {len(ids)} candidates", quiet=a.quiet)
+        selected = list(ids.items())[:a.limit]
+        def fetch(item):
+            try:
+                return g.get(item[0])
+            except Exception as e:
+                return e
+        # Bounded batches keep raw messages from accumulating in memory.
+        def batches():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
+                for offset in range(0, len(selected), a.jobs * 2):
+                    batch = selected[offset:offset + a.jobs * 2]
+                    for (i, candidate_rules), retrieved in zip(batch, ex.map(fetch, batch)):
+                        yield i, candidate_rules, retrieved
+        for pos, (i, candidate_rules, retrieved) in enumerate(batches(), 1):
+            if pos % 50 == 0:
+                log(f"{addr}: checked {pos}/{len(selected)} messages", quiet=a.quiet)
+            result = None
+            rule_name = ""
+            try:
+                if isinstance(retrieved, Exception):
+                    raise retrieved
+                raw, labels, ms = retrieved
+                for r in candidate_rules:
+                    rule_name = r["name"]
+                    result = process(root, raw, ms, r, hashes, a.apply, a.passwords_only)
+                    if result is not None:
+                        break
+                if result is None:
+                    continue
+                desired = result["action"]
+                # Record verification before touching Gmail. Failed or partial saves never trigger actions.
+                result["mail_action"] = "unchanged"
+                if db:
+                    db.execute("INSERT INTO events VALUES (?,?,?,?,?)", (dt.datetime.now(dt.timezone.utc).isoformat(), addr, i, rule_name, json.dumps(result)))
+                    db.commit()
+                if a.mail_actions and result["status"] in {"verified", "explicit_discard"} and desired in {"archive", "trash"}:
+                    if desired != "trash" or a.allow_trash:
+                        result["mail_action"] = g.action(i, desired, labels)
+                    else:
+                        result["mail_action"] = "trash_disabled"
+                    if db:
+                        db.execute("INSERT INTO events VALUES (?,?,?,?,?)", (dt.datetime.now(dt.timezone.utc).isoformat(), addr, i, rule_name, json.dumps(result)))
+                        db.commit()
+            except Exception as e:
+                failures += 1
+                result = dict(status="error", reason=str(e)[:200], files=[], mail_action="unchanged")
+                if a.quiet:
+                    print("error[mail-archive]: 🔴 document or Gmail action failed; see private run log", flush=True)
+            counts[result["status"]] = counts.get(result["status"], 0) + 1
+            for p in result.get("passwords", []):
+                password_counts[p["status"]] = password_counts.get(p["status"], 0) + 1
+                pending += p["status"] in PASSWORD_PENDING
+            for f in result.get("files", []):
+                file_counts[f["status"]] = file_counts.get(f["status"], 0) + 1
+            if "mail_action" in result:
+                mail_counts[result["mail_action"]] = mail_counts.get(result["mail_action"], 0) + 1
+            row = dict(account=addr, id=i, rule=rule_name, **result)
+            line = json.dumps(row, ensure_ascii=False)
+            if not a.quiet and (not a.passwords_only or result.get("passwords") or result["status"] in {"error", "review"}):
+                if a.format == "jsonl":
+                    print(line, flush=True)
+                else:
+                    for message in text_result(row):
+                        print(message, flush=True)
+            if report:
+                with report.open("a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+    summary = json.dumps(dict(summary=counts, files=file_counts, mail=mail_counts, passwords=password_counts, errors=failures))
+    print(summary if a.format == "jsonl" else summary_text(counts, file_counts, mail_counts, failures, time.monotonic()-started), flush=True)
+    if report:
+        with report.open("a", encoding="utf-8") as f:
+            f.write(summary + "\n")
+    if db:
+        db.close()
+    if pending or counts.get("review"):
+        print(f"warning[mail-archive]: {pending} PDFs need password/decryption; {counts.get('review', 0)} messages need review. See private run log." if report else f"warning[mail-archive]: {pending} PDFs need password/decryption; {counts.get('review', 0)} messages need review. See scan output.", file=sys.stderr, flush=True)
+    if report:
+        print(f"mail-archive: details: {report}", file=sys.stderr, flush=True)
+    return int(bool(failures))
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

@@ -224,3 +224,11 @@ def test_chatcli_backup_reports_only_actionable_diagnostics_in_job_status():
         ("warn", "uuid Check the update date in Undated.md before replacing the Markdown."),
         ("fail", "error[chatcli-backup]: uuid Snapshot identity or sidecar hash mismatch"),
     ]
+
+def test_mail_archive_password_warning_is_actionable():
+    runs = ss.parse_invocation("daily-activities", "daily-activities", records(
+        "2026-11-18T01:30:00+08:00 daily-activities: start mail-archive: uv run --script mail-archive",
+        "warning[mail-archive]: 3 PDFs need password/decryption; 2 messages need review. See private run log.",
+        "2026-11-18T01:30:01+08:00 daily-activities: ok mail-archive (1s)",
+    ))
+    assert by_job(runs) == {"mail-archive": ("warn", "3 PDFs need password/decryption; 2 messages need review. See private run log.")}
