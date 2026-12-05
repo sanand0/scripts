@@ -3,8 +3,8 @@
 // Download a ChatGPT data export in resumable HTTP ranges through an authenticated Edge tab.
 // Usage: copy "Download data export" link from Gmail, then run: chatgpt-export
 import {execFileSync, spawn, spawnSync} from 'node:child_process';
-import {existsSync, mkdirSync, openSync, closeSync, readSync, writeSync, fsyncSync, renameSync, statSync, unlinkSync} from 'node:fs';
-import {join} from 'node:path';
+import {existsSync, mkdirSync, readdirSync, copyFileSync, openSync, closeSync, readSync, writeSync, fsyncSync, renameSync, statSync} from 'node:fs';
+import {join, basename} from 'node:path';
 import {homedir} from 'node:os';
 const CHUNK = 4 * 1024 * 1024;
 const PORT = Number(process.env.CHATGPT_CDP_PORT || '9222');
@@ -125,6 +125,35 @@ async function main() {
     const date=process.env.CHATGPT_EXPORT_DATE || new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Singapore'});
     const final=join(folder,`chatgpt-export-${date}.zip`);
     const partial=final+'.part';
+    // Browser downloads that ended early may have a .zip name despite being incomplete.
+    // Reuse one only when its beginning and end match this exact export.
+    if (!existsSync(partial) && !existsSync(final)) {
+      const name=basename(new URL(url).searchParams.get('id') || '');
+      const stem=name.endsWith('.zip') ? name.slice(0,-4) : '';
+      if (stem) {
+        const files=readdirSync(folder)
+          .filter(n=>n===name || (n.startsWith(stem+' (') && n.endsWith(').zip') && /^[0-9]+$/.test(n.slice(stem.length+2,-5))))
+          .map(n=>join(folder,n))
+          .filter(p=>statSync(p).isFile() && statSync(p).size>0 && statSync(p).size<=total)
+          .sort((a,b)=>statSync(b).size-statSync(a).size);
+        for (const source of files) {
+          const size=statSync(source).size;
+          let matches=true;
+          for (const start of new Set([0,Math.max(0,size-65536)])) {
+            const end=Math.min(size-1,start+65535);
+            const bytes=await retry(()=>getBytes(evalCDP,url,start,end,total));
+            const actual=Buffer.alloc(bytes.length), fd=openSync(source,'r');
+            try{readSync(fd,actual,0,actual.length,start);}finally{closeSync(fd);}
+            if(!bytes.equals(actual)){matches=false;break;}
+          }
+          if (matches) {
+            log('Reusing browser download:',source,'('+size.toLocaleString()+' bytes)');
+            copyFileSync(source,partial);
+            break;
+          }
+        }
+      }
+    }
     const candidate=existsSync(partial)?partial:final;
     let current=existsSync(candidate)?statSync(candidate).size:0;
     if(current>total) throw new Error('Local file larger than server export; rename '+candidate);
@@ -141,28 +170,29 @@ async function main() {
     }
     if(current===total){
       log('Already fully downloaded:',candidate);
-      if(candidate===partial){renameSync(partial,final);}
     }else{
       log('Downloading',total.toLocaleString(),'bytes to',partial,'; resuming at',current.toLocaleString());
       // Keep old partials intact; only a matching archive is resumed.
-      if(candidate===final) renameSync(final,partial);
+      if(candidate===final && existsSync(final)) renameSync(final,partial);
       const fd=openSync(partial,existsSync(partial)?'r+':'w+');
       try{
+        let lastLogged=current;
         while(current<total){
           const start=current,end=Math.min(current+CHUNK,total)-1;
           const bytes=await retry(()=>getBytes(evalCDP,url,start,end,total));
           let offset=0;
           while(offset<bytes.length){offset+=writeSync(fd,bytes,offset,bytes.length-offset,start+offset);}
           current=end+1;
-          if(current%(CHUNK*8)===0||current===total){fsyncSync(fd);log((100*current/total).toFixed(1)+'% ('+current.toLocaleString()+'/'+total.toLocaleString()+')');}
+          if(current-lastLogged>=CHUNK*8||current===total){fsyncSync(fd);lastLogged=current;log((100*current/total).toFixed(1)+'% ('+current.toLocaleString()+'/'+total.toLocaleString()+')');}
         }
         fsyncSync(fd);
       }finally{closeSync(fd);}
-      renameSync(partial,final);
     }
     log('Verifying ZIP CRC (all entries)...');
-    const check=spawnSync('python3',['-c',`import zipfile,sys;f=sys.argv[1];z=zipfile.ZipFile(f);bad=z.testzip();print('ZIP entries:',len(z.infolist()),'CRC:', 'OK' if bad is None else bad);sys.exit(0 if bad is None else 1)`,final],{stdio:'inherit'});
-    if(check.status!==0)throw new Error('ZIP validation FAILED. Kept '+final);
+    const verifyPath=existsSync(partial)?partial:final;
+    const check=spawnSync('python3',['-c',`import zipfile,sys;f=sys.argv[1];z=zipfile.ZipFile(f);bad=z.testzip();print('ZIP entries:',len(z.infolist()),'CRC:', 'OK' if bad is None else bad);sys.exit(0 if bad is None else 1)`,verifyPath],{stdio:'inherit'});
+    if(check.status!==0)throw new Error('ZIP validation FAILED. Kept '+verifyPath);
+    if(verifyPath===partial)renameSync(partial,final);
     log('SUCCESS:',final);
   } finally {ws.close();}
 }
