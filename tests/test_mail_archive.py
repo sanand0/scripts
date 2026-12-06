@@ -55,6 +55,37 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(m.date_fields("TDS for period July 1 to September 30, 2026", "tds.pdf", "2026-11-06")["ay"], "IN AY2027-28")
         self.assertEqual(m.date_fields("bank", "Statement_2026MTH11_12345678.pdf", "2026-12-01")["month"], "2026-11")
 
+    def test_canonical_alias_follows_move(self):
+        raw = b"old bytes"
+        output = b"readable bytes"
+        target = self.root / "old.pdf"
+        target.write_bytes(raw)
+        hashes = m.index_files(self.root)
+        aliases = {}
+        st, path, digest = m.canonical_save(self.root, target, output, hashes, aliases, True, raw)
+        self.assertEqual(path, target)
+        self.assertEqual(target.read_bytes(), output)
+        self.assertEqual(len(list(self.root.glob("*.pdf"))), 1)
+        moved = self.root / "new.pdf"
+        target.rename(moved)
+        self.assertEqual(m.resolve_alias(m.sha(raw), m.index_files(self.root), m.load_aliases(self.root)), (digest, moved))
+
+    def test_pdf_optimizer_keeps_small_files(self):
+        data = pdf()
+        self.assertEqual(m.optimize_pdf(data), data)
+
+    def test_statement_names(self):
+        for filename, expected in [
+            ("Statement_2026MTH11_12345678.pdf", "2026-11.pdf"),
+            ("Example-30112026.pdf", "2026-11.pdf"),
+            ("Report-Sep-22.pdf", "2022-09.pdf"),
+        ]:
+            fields = m.date_fields("", filename, "2026-12-05")
+            self.assertEqual(m.document_name({"naming": "month"}, "", filename, "2026-12-05", fields), expected)
+        filename = "05DEC2026.pdf"
+        fields = m.date_fields("", filename, "2026-12-06")
+        self.assertEqual(m.document_name({"naming":"report-date","default_label":"Statement"}, "", filename, "2026-12-06", fields), "2026-12-05 Statement.pdf")
+
     def test_dry_run(self):
         result = m.process(self.root, message(pdf()), 0, self.rule, {}, False)
         self.assertEqual(result["status"], "planned")
@@ -83,9 +114,15 @@ class ArchiveTests(unittest.TestCase):
         rule = dict(self.rule, password="test-secret")
         r = m.process(self.root, message(source), 0, rule, {}, True)
         self.assertEqual(r["status"], "verified")
-        self.assertEqual((self.root / r["files"][0]["path"]).read_bytes(), source)
-        self.assertFalse(PdfReader(self.root / r["files"][1]["path"]).is_encrypted)
-        self.assertEqual(len(PdfReader(self.root / r["files"][1]["path"]).pages), 1)
+        self.assertEqual(len(r["files"]), 1)
+        canonical = self.root / r["files"][0]["path"]
+        self.assertFalse(PdfReader(canonical).is_encrypted)
+        self.assertEqual(len(PdfReader(canonical).pages), 1)
+        self.assertEqual(m.load_aliases(self.root)[m.sha(source)], m.file_sha(canonical))
+        retry = m.process(self.root, message(source), 0, dict(rule, password="wrong"), m.index_files(self.root), True)
+        self.assertEqual(retry["status"], "verified")
+        self.assertEqual(retry["files"][0]["status"], "duplicate")
+        self.assertEqual(len(list(self.root.rglob("*.pdf"))), 1)
 
     def test_bad_password_keeps_message(self):
         r = m.process(self.root, message(pdf("correct")), 0, dict(self.rule, password="wrong"), {}, True)
@@ -138,7 +175,7 @@ class ArchiveTests(unittest.TestCase):
         writer.write(output)
         self.assertEqual(m.inspect_pdf(output.getvalue(), None), ("no_password_required", ""))
 
-    def test_local_scan_assigns_rule_and_keeps_original(self):
+    def test_local_scan_assigns_rule_and_replaces_original(self):
         original = pdf("secret")
         path = self.root / "manual.pdf"
         path.write_bytes(original)
@@ -149,8 +186,9 @@ class ArchiveTests(unittest.TestCase):
         cfg["archive_rules"][0]["password"] = "secret"
         r = list(m.archive_passwords(self.root, cfg, True))
         self.assertEqual(r[0]["status"], "decrypted")
-        self.assertEqual(path.read_bytes(), original)
-        self.assertFalse(PdfReader(self.root / r[0]["derivative"]).is_encrypted)
+        self.assertNotEqual(path.read_bytes(), original)
+        self.assertFalse(PdfReader(path).is_encrypted)
+        self.assertEqual(len(list(self.root.rglob("*.pdf"))), 1)
 
     def test_combined_queries_preserve_rule_precedence_and_custom_filter(self):
         rules = [
@@ -201,7 +239,7 @@ class ArchiveTests(unittest.TestCase):
         rule = dict(self.rule, password="first", alternate_passwords=["second"])
         r = m.process(self.root, message(source), 0, rule, {}, True)
         self.assertEqual(r["status"], "verified")
-        self.assertEqual(len(r["files"]), 2)
+        self.assertEqual(len(r["files"]), 1)
 
     def test_archive_confirmation(self):
         g = object.__new__(m.Gmail)

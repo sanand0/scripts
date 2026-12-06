@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyyaml>=6", "pypdf[crypto]>=5"]
 # ///
-"""File selected Gmail records without overwriting originals. Dry run by default."""
+"""File selected Gmail records as readable canonical documents. Dry run by default."""
 import argparse
 import concurrent.futures
 import base64
@@ -31,7 +31,7 @@ from pypdf import PdfReader, PdfWriter
 
 CONFIG = Path.home() / "Dropbox/scripts/mail-archive.yaml"
 STATE = Path.home() / ".cache/sanand-scripts/mail-archive"
-EXTS = {".pdf", ".zip", ".xlsx", ".xls", ".docx", ".doc", ".csv", ".eml", ".original"}
+EXTS = {".pdf", ".zip", ".xlsx", ".xls", ".docx", ".doc", ".csv", ".eml", ".htm", ".html", ".original"}
 ACTIONS = {"keep", "archive", "trash", "review", "skip"}
 PASSWORD_PENDING = {"password_required", "incorrect_password", "decryption_failed"}
 logging.getLogger("pypdf").setLevel(logging.ERROR)
@@ -74,6 +74,45 @@ def date_fields(subject, filename, date):
         ay = f"IN AY{y}-{str(y+1)[-2:]}"
     return dict(date=date, month=month, ay=ay, year=date[:4], filename=safe_name(filename), stem=safe_name(Path(filename).stem), ext=Path(filename).suffix.lower())
 
+def statement_month(filename):
+    """Read a statement period from an issuer filename, not the delivery date."""
+    stem = Path(filename).stem
+    if m := re.search(r"(?i)(20\d{2})MTH(0[1-9]|1[0-2])", stem):
+        return f"{m[1]}-{m[2]}"
+    if m := re.search(r"(?i)(?:^|[^0-9])(20\d{2})-(0[1-9]|1[0-2])(?:$|[^0-9])", stem):
+        return f"{m[1]}-{m[2]}"
+    if m := re.search(r"(?<!\d)[0-3]\d[-_/]?(0[1-9]|1[0-2])[-_/]?(20\d{2})(?!\d)", stem):
+        return f"{m[2]}-{m[1]}"
+    if m := re.search(r"(?i)(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ _-]?(20\d{2}|\d{2})(?!\d)", stem):
+        return f"{'20'+m[2] if len(m[2])==2 else m[2]}-{MONTHS[m[1].lower()]}"
+    return ""
+
+def document_name(rule, subject, filename, date, fields, data=None):
+    """Use an explicit issuer period; fall back to a descriptive source name."""
+    mode = rule.get("naming")
+    blob = filename + " " + subject
+    if mode == "range":
+        if m := re.search(r"(?i)([A-Z]{3})_(20\d\d-\d\d-\d\d)_(20\d\d-\d\d-\d\d)", filename):
+            return f"{m[2]} to {m[3]} {m[1].upper()}{fields['ext']}"
+    elif mode in ("month", "report-date") and not (rule.get("name_period_exclude") and matches(rule["name_period_exclude"], blob)):
+        period = statement_month(filename) or fields.get("month")
+        if mode == "report-date":
+            if m := re.search(r"(?i)(?<!\d)([0-3]\d)(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(20\d\d)(?!\d)", filename):
+                period = f"{m[3]}-{MONTHS[m[2].lower()]}-{m[1]}"
+        if period:
+            label = next((v for k, v in rule.get("name_labels", {}).items() if matches(k, blob)), rule.get("default_label", ""))
+            if data is not None and rule.get("content_labels"):
+                try:
+                    text = pdf_text(data)
+                    labels = [v for k,v in rule["content_labels"].items() if matches(k, text)]
+                    if len(set(labels)) == 1:
+                        label = labels[0]
+                except ValueError:
+                    pass  # A locked report keeps its descriptive fallback label.
+            return period + (" "+label if label else "") + fields["ext"]
+    return format_path(rule.get("filename", "{date} {filename}"), fields)
+
+
 def format_path(template, fields):
     for k in re.findall(r"\{(\w+)\}", template):
         if not fields.get(k):
@@ -92,6 +131,8 @@ def valid_file(name, data):
         return b"%PDF-" in data[:1024]
     if ext in {".zip", ".docx", ".xlsx"}:
         return zipfile.is_zipfile(io.BytesIO(data))
+    if ext in {".htm", ".html"}:
+        return bool(re.search(rb"(?i)<(?:!doctype\s+html|html\b)", data[:65536]))
     if ext in {".xls", ".doc"}:
         return data.startswith(b"\xd0\xcf\x11\xe0")
     return ext in {".csv", ".eml", ".original"} and bool(data)
@@ -106,7 +147,7 @@ def pdf_text(data):
         raise ValueError("PDF text extraction failed") from None
 
 def decrypt_pdf(data, password):
-    """Keep source bytes; decrypt with an in-process password, not argv/logs."""
+    """Decrypt with an in-process password, not argv/logs."""
     try:
         reader = PdfReader(io.BytesIO(data))
         if not reader.is_encrypted:
@@ -125,6 +166,57 @@ def decrypt_pdf(data, password):
     except Exception:
         raise ValueError("PDF decryption or verification failed") from None
 
+def pdf_equivalent(a, b):
+    """Conservatively compare readable PDFs, including every rendered page."""
+    try:
+        ra, rb = PdfReader(a), PdfReader(b)
+        for r in (ra, rb):
+            if r.is_encrypted and not r.decrypt(""):
+                return False
+            if r.get_fields() or r.attachments or any(p.get("/Annots") for p in r.pages):
+                return False
+        if not len(ra.pages) or len(ra.pages) != len(rb.pages):
+            return False
+        if any(x.rotation != y.rotation or any(abs(float(i)-float(j)) > 0.001 for u,v in ((x.mediabox,y.mediabox),(x.cropbox,y.cropbox)) for i,j in zip(u,v)) for x,y in zip(ra.pages,rb.pages)):
+            return False
+        with tempfile.TemporaryDirectory(prefix="mail-archive-render-") as tmp:
+            directory = Path(tmp)
+            def render(p, label):
+                text = subprocess.run(["pdftotext", "-layout", str(p), "-"], capture_output=True, check=True, timeout=60).stdout
+                subprocess.run(["pdftoppm", "-r", "120", "-png", str(p), str(directory/label)], capture_output=True, check=True, timeout=90)
+                images = [file_sha(f) for f in sorted(directory.glob(label+"-*.png"))]
+                return text, images
+            ta, ia = render(a,"a")
+            tb, ib = render(b,"b")
+            return ta == tb and len(ia) == len(ra.pages) and ia == ib
+    except Exception:
+        return False
+
+def optimize_pdf(data):
+    """Lossless optimization only when worthwhile and independently verified."""
+    if len(data) < 500_000 or b"/ByteRange" in data or not all(shutil.which(x) for x in ("qpdf","pdftotext","pdftoppm")):
+        return data
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted or reader.get_fields() or reader.attachments or any(p.get("/Annots") for p in reader.pages):
+            return data
+        with tempfile.TemporaryDirectory(prefix="mail-archive-optimize-") as tmp:
+            source, target = Path(tmp)/"source.pdf", Path(tmp)/"target.pdf"
+            source.write_bytes(data)
+            result = subprocess.run(["qpdf","--object-streams=generate","--recompress-flate","--compression-level=9",str(source),str(target)], capture_output=True, timeout=90)
+            if result.returncode != 0 or not target.is_file():
+                return data
+            size = target.stat().st_size
+            if len(data)-size < max(50_000, len(data)*.1):
+                return data
+            candidate = PdfReader(target)
+            if reader.metadata != candidate.metadata or not pdf_equivalent(source,target):
+                return data
+            return target.read_bytes()
+    except Exception:
+        return data
+
+
 def index_files(root):
     result = {}
     for p in root.rglob("*"):
@@ -132,6 +224,66 @@ def index_files(root):
             continue
         result.setdefault(file_sha(p), p)
     return result
+
+def alias_path(root):
+    return root / "_Document-Archive" / "canonical.jsonl"
+
+def load_aliases(root):
+    path = alias_path(root)
+    if not path.exists():
+        return {}
+    result = {}
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            result[row["source_sha256"]] = row["canonical_sha256"]
+    return result
+
+def resolve_alias(source, hashes, aliases):
+    seen = set()
+    h = source
+    while h in aliases and h not in seen:
+        seen.add(h)
+        h = aliases[h]
+    return (h, hashes[h]) if h != source and h not in seen and h in hashes else (None, None)
+
+def record_alias(root, source, canonical, path, aliases, apply):
+    if source == canonical or aliases.get(source) == canonical:
+        return
+    if apply:
+        logpath = alias_path(root)
+        logpath.parent.mkdir(parents=True, exist_ok=True)
+        with logpath.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(source_sha256=source, canonical_sha256=canonical, path=path.relative_to(root).as_posix()))+"\n")
+            f.flush()
+            os.fsync(f.fileno())
+    aliases[source] = canonical
+
+def canonical_save(root, target, data, hashes, aliases, apply, original):
+    """Publish verified readable bytes before retiring a redundant encrypted source."""
+    source = sha(original)
+    h, path = resolve_alias(source, hashes, aliases)
+    if path is not None and (not apply or path.is_file() and file_sha(path) == h):
+        status = "duplicate"
+    else:
+        status, path, h = save(target, data, hashes, apply)
+    if source != h:
+        old = hashes.get(source)
+        replacing = old is not None and old == target and status in {"saved", "would_save"}
+        record_alias(root, source, h, old if replacing else path, aliases, apply)
+        if old is not None and old != path:
+            if apply:
+                if not old.is_file() or file_sha(old) != source or file_sha(path) != h:
+                    raise ValueError("canonical replacement verification failed")
+                if replacing:
+                    os.replace(path, old)
+                    path = old
+                else:
+                    old.unlink()
+            hashes.pop(source, None)
+            hashes[h] = path
+    return status, path, h
+
 
 def save(target, data, hashes, apply):
     h = sha(data)
@@ -316,7 +468,7 @@ def inspect_pdf(data, password):
     except Exception:
         raise ValueError("PDF encryption inspection failed") from None
 
-def process(root, raw, ms, rule, hashes, apply, passwords_only=False):
+def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=None):
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     sender = email.utils.parseaddr(str(msg["From"] or ""))[1]
     subject = str(msg["Subject"] or "")
@@ -325,6 +477,7 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False):
     action = rule.get("action", "keep")
     mode = rule.get("mode", "attachments")
     date = msg_date(msg, ms)
+    aliases = load_aliases(root) if aliases is None else aliases
     records, passwords, issues, parts = [], [], [], []
     # Inspect every selected PDF before any early return (including review rules).
     for part in msg.walk():
@@ -362,6 +515,14 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False):
         parts = [(safe_name(subject) + ".eml", raw, None, None, None)]
     for name, data, status, secret, entry in parts:
         derived = None
+        mapped_hash, mapped_path = resolve_alias(sha(data), hashes, aliases)
+        if mapped_path is not None and mapped_path.is_file() and file_sha(mapped_path) == mapped_hash:
+            if entry:
+                entry["status"] = "decrypted" if apply else "would_decrypt"
+                entry["path"] = str(mapped_path.relative_to(root))
+            if "pdf_text" not in rule or all(matches(p, pdf_text(mapped_path.read_bytes())) for p in rule["pdf_text"]):
+                records.append(dict(status="duplicate", path=str(mapped_path.relative_to(root)), sha256=mapped_hash, original=name, source_sha256=sha(data)))
+            continue
         if status and secret is not None and mode != "email":
             try:
                 derived = decrypt_pdf(data, secret)
@@ -382,16 +543,19 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False):
             m = re.search(v, subject + " " + name, re.I)
             if m:
                 fields[k] = safe_name(m.group(1))
-        target = destination(root, format_path(rule["destination"], fields), format_path(rule.get("filename", "{date} {filename}"), fields))
-        st, path, h = save(target, data, hashes, apply)
-        records.append(dict(status=st, path=str(path.relative_to(root)), sha256=h, original=name))
+        target = destination(root, format_path(rule["destination"], fields), document_name(rule, subject, name, date, fields, derived if derived is not None else data))
+        output = derived if derived is not None and (status != "no_password_required" or rule.get("decrypt_pdf")) else data
+        if fields["ext"] == ".pdf" and (not status or output is not data) and rule.get("optimize_pdf", True):
+            output = optimize_pdf(output)
+        if output != data:
+            st, path, h = canonical_save(root, target, output, hashes, aliases, apply, original=data)
+            if entry:
+                entry["status"] = "decrypted" if apply else "would_decrypt"
+        else:
+            st, path, h = save(target, data, hashes, apply)
+        records.append(dict(status=st, path=str(path.relative_to(root)), sha256=h, original=name, source_sha256=sha(data)))
         if entry:
             entry["path"] = str(path.relative_to(root))
-        if derived is not None and (status != "no_password_required" or rule.get("decrypt_pdf")):
-            target = path.with_name(path.stem + " decrypted.pdf")
-            st, dp, h = save(target, derived, hashes, apply)
-            records.append(dict(status=st, path=str(dp.relative_to(root)), sha256=h, derived=True))
-            entry["status"] = "decrypted" if apply else "would_decrypt"
     if issues or any(p["status"] in PASSWORD_PENDING for p in passwords):
         return finish("review", "; ".join(issues) or "PDF password/decryption needs attention")
     if not records:
@@ -403,6 +567,7 @@ def archive_passwords(root, cfg, apply, selected=None):
     rules = [(addr, r) for addr, a in cfg["accounts"].items() for r in a["rules"] if r.get("archive_match")]
     rules.extend(("local archive", r) for r in cfg.get("archive_rules", []))
     hashes = index_files(root) if apply else {}
+    aliases = load_aliases(root)
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.is_symlink() or path.suffix.lower() != ".pdf":
             continue
@@ -420,8 +585,8 @@ def archive_passwords(root, cfg, apply, selected=None):
             if apply and rule and secret is not None and (status != "no_password_required" or rule.get("decrypt_pdf")):
                 decoded = decrypt_pdf(data, secret)
                 if decoded is not None:
-                    st, target, h = save(path.with_name(path.stem+" decrypted.pdf"), decoded, hashes, True)
-                    out.update(status="decrypted", derivative=str(target.relative_to(root)), result=st)
+                    st, target, h = canonical_save(root, path, optimize_pdf(decoded), hashes, aliases, True, original=data)
+                    out.update(status="decrypted", derivative=str(target.relative_to(root)), result=st, source_sha256=sha(data), canonical_sha256=h)
             yield out
         except (ValueError, OSError):
             yield dict(file=rel, account=addr, rule=rule.get("name", "UNASSIGNED"), status="inspection_failed")
@@ -462,7 +627,7 @@ def main():
     parser.add_argument("--rule", action="append")
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--passwords-only", action="store_true", help="report encrypted PDFs in matching mail without filing or mail actions")
-    parser.add_argument("--archived-passwords", action="store_true", help="inspect PDFs already in the archive; --apply decrypts mapped files")
+    parser.add_argument("--archived-passwords", action="store_true", help="inspect existing PDFs; --apply replaces encrypted files with verified readable copies")
     parser.add_argument("--format", choices=["text", "jsonl"], default="text", help="human-readable text or machine-readable JSONL")
     parser.add_argument("--quiet", action="store_true", help="only print aggregate counts and warnings; details in private run log")
     parser.add_argument("--apply", action="store_true", help="write files and manifest")
@@ -504,6 +669,7 @@ def main():
     log(f"{'Apply' if a.apply else 'Dry run'}: {'all matching mail' if a.all else f'past {a.days} days'}; {'with' if a.mail_actions else 'without'} email actions", quiet=a.quiet)
     log("Indexing existing documents", quiet=a.quiet or a.passwords_only)
     hashes = {} if a.passwords_only else index_files(root)
+    aliases = load_aliases(root)
     counts = {}
     password_counts = {}
     file_counts = {}
@@ -564,7 +730,7 @@ def main():
                 raw, labels, ms = retrieved
                 for r in candidate_rules:
                     rule_name = r["name"]
-                    result = process(root, raw, ms, r, hashes, a.apply, a.passwords_only)
+                    result = process(root, raw, ms, r, hashes, a.apply, a.passwords_only, aliases)
                     if result is not None:
                         break
                 if result is None:

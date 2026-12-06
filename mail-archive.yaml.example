@@ -9,8 +9,9 @@ accounts:
         subject: 'Monthly Statement'
         include: '\.pdf$'
         exclude: 'Important_Notes|FAQ'
-        destination: Bank-statements/Example/Email originals
-        filename: '{month}.pdf'
+        destination: Bank-statements/Example
+        naming: month  # explicit statement period, otherwise descriptive filename
+        # name_labels: {'wealth report': Wealth}
         # Document password format from the issuer delivery email.
         password: null  # fill with a quoted password if reported
         # password_env: EXAMPLE_BANK_PDF_PASSWORD
@@ -20,6 +21,7 @@ accounts:
         #   - "example-only"
         archive_match: '^Bank-statements/Example/.*\.pdf$'
         action: archive
+        # optimize_pdf: false  # skip lossless optimization for this rule
       - name: payment receipt
         senders: [payments@example.com]
         subject: '^Payment Notification$'
@@ -50,7 +52,7 @@ accounts:
         senders: [payroll@example.com]
         subject: 'Payslip for period \d{6}'
         include: '^employee\.pdf$'
-        destination: Payslips/Email originals
+        destination: Payslips
         filename: '{month}.pdf'
         action: archive
 
