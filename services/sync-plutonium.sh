@@ -1,11 +1,33 @@
 #!/usr/bin/env bash
 # Hourly Graphene -> Plutonium sync; update changed files, never delete.
 # Full file reconciliation runs on the first sync and every 24 hours thereafter.
-set -Eeuo pipefail
-umask 077
-export LC_ALL=C
+#
+# Sync scope (edit here). Paths are relative to Graphene's home.
+# The whole Documents tree goes to C:\Documents\, including landmark/,
+# iimb/, iitm/, and data/applog/ whenever present. Add directories outside
+# that tree to SYNC_DIRS and individual files outside it to SYNC_FILES.
+DOCUMENTS_DIR=Documents
 
-# Archive Graphene's agent data under C:\graphene\, separate from live agent state.
+# Additional paths copied under C:\ with the same relative paths.
+SYNC_DIRS=(
+  r2
+  Music
+  code/tds-network-games/.private
+  code/exam/dumps
+)
+SYNC_FILES=(
+  code/exam/.env
+  code/exam/.dev.vars
+  code/tds-network-games/.dev.vars
+  code/scripts/.env
+)
+# Same mapping, with group read/traversal for Tailscale's web server.
+WEB_SYNC_DIRS=(
+  code/exam/.private
+)
+
+# Agent history and settings go under C:\graphene\.
+GRAPHENE_ARCHIVE=graphene
 GRAPHENE_DIRS=(
   .codex/sessions
   .codex/archived_sessions
@@ -21,26 +43,12 @@ GRAPHENE_FILES=(
   .claude/settings.json
   .claude/CLAUDE.md
 )
-# The Copilot session-store.db gets a consistent SQLite snapshot.
+# The Copilot database is copied as a consistent SQLite snapshot.
+COPILOT_DB=.copilot/session-store.db
 
-# Mirror these home-relative paths as-is into C:\ on Plutonium.
-SYNC_DIRS=(
-  r2
-  Music
-  code/tds-network-games/.private
-  code/exam/dumps
-)
-# Explicitly web-browsable paths: Cygwin rsync otherwise creates 0600 files
-# with ACLs that deny Tailscale's LocalSystem service read access.
-WEB_SYNC_DIRS=(
-  code/exam/.private
-)
-SYNC_FILES=(
-  code/exam/.env
-  code/exam/.dev.vars
-  code/tds-network-games/.dev.vars
-  code/scripts/.env
-)
+# Git checkouts under C:\code\ follow successful pushes from ~/code/.
+REPO_PUSH_SINCE=1796028847  # Initial cutoff from commit 04265a4.
+# Apply runs also refresh Plutonium's ~/.twitter-auth from Graphene's X session.
 
 # Re-creatable Linux dependencies and tool caches. Match directory names at
 # any depth in both the preflight validator and every rsync transfer.
@@ -57,8 +65,11 @@ SKIP_DIRS=(
   .rsync-partial
 )
 
-# Consider pushes since 04265a4, the last sync-script commit before repo sync.
-REPO_PUSH_SINCE=1796028847
+set -Eeuo pipefail
+umask 077
+export LC_ALL=C
+
+remote_drive=Anand@plutonium:/cygdrive/c
 
 cache="$HOME/.cache/sanand-scripts/sync-plutonium"
 mkdir -p "$cache"
@@ -122,7 +133,7 @@ finish() {
 trap 'finish $?' EXIT
 trap 'error="line=$LINENO exit=$? command=$BASH_COMMAND"' ERR
 
-log '🟢' "START mode=$mode targets=C:/Documents/,C:/graphene/,C:/code/,C:/r2/ policy=update-no-delete"
+log '🟢' "START mode=$mode targets=C:/$DOCUMENTS_DIR/,C:/$GRAPHENE_ARCHIVE/,C:/code/,C:/r2/,C:/Music/ policy=update-no-delete"
 
 network_metering() {
   local dev kind connection metered state=unknown
@@ -159,7 +170,10 @@ if [[ "${SYNC_DOCUMENTS_ALLOW_METERED:-0}" != 1 ]]; then
 fi
 
 # All listed sources must exist; avoid silently incomplete backups.
-validate_sources=("$HOME/Documents")
+validate_sources=("$HOME/$DOCUMENTS_DIR")
+if [[ ! -d "${validate_sources[0]}" ]]; then
+  fail 2 "missing-directory=~/$DOCUMENTS_DIR"
+fi
 for relative in "${GRAPHENE_DIRS[@]}" "${SYNC_DIRS[@]}" "${WEB_SYNC_DIRS[@]}"; do
   if [[ ! -d "$HOME/$relative" ]]; then
     fail 2 "missing-directory=~/$relative"
@@ -172,8 +186,8 @@ for relative in "${GRAPHENE_FILES[@]}" "${SYNC_FILES[@]}"; do
   fi
   validate_sources+=("$HOME/$relative")
 done
-if [[ ! -f "$HOME/.copilot/session-store.db" ]]; then
-  fail 2 'missing-file=~/.copilot/session-store.db'
+if [[ ! -f "$HOME/$COPILOT_DB" ]]; then
+  fail 2 "missing-file=~/$COPILOT_DB"
 fi
 
 # Preserve Documents filenames containing ':' with Windows-safe '%3A' names.
@@ -201,9 +215,10 @@ def section():
 
 skip_dirs, paths, web_paths, roots = section(), section(), section(), section()
 home = Path.home()
-documents = Path(roots[0]).resolve()
+documents_source = Path(roots[0])
+documents = documents_source.resolve()
 groups = {
-    home / "Documents": "documents",
+    documents_source: "documents",
     **{home / path: "paths" for path in paths},
     **{home / path: "web-paths" for path in web_paths},
 }
@@ -280,7 +295,7 @@ with exclude.open("w") as exclusions, rename_log.open("w") as log:
         # rsync exclude-from patterns are rooted at the Documents transfer root.
         pattern = "/" + str(rel).replace("[", r"\[").replace("]", r"\]")
         exclusions.write(pattern + "\n")
-        target = work / "windows-renamed" / "Documents" / safe_rel
+        target = work / "windows-renamed" / documents_source.relative_to(home) / safe_rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(source)
         log.write(f"{rel}\t{safe_rel}\n")
@@ -311,7 +326,7 @@ then
   fail 2 "NTFS-compatibility $(head -c 500 "$work/check.log")"
 fi
 while IFS=$'\t' read -r src dst; do
-  log '🟠' "NTFS-safe-name from=~/Documents/$src to=C:/Documents/$dst"
+  log '🟠' "NTFS-safe-name from=~/$DOCUMENTS_DIR/$src to=C:/$DOCUMENTS_DIR/$dst"
 done <"$work/documents-renames.tsv"
 
 if ! ssh-keyscan -4 -T 8 -t ed25519 plutonium >"$work/known_hosts" 2>"$work/ssh.err"; then
@@ -376,29 +391,30 @@ run_incremental() {
   run_sync "$group" --no-recursive --dirs --from0 --files-from="$work/$group.list" "$@"
 }
 
+documents_destination="$remote_drive/$DOCUMENTS_DIR/"
+renamed_documents="$work/windows-renamed/$DOCUMENTS_DIR/"
 if [[ "$file_mode" == full ]]; then
   run_sync documents --exclude-from="$work/documents-excludes" \
-    "$HOME/Documents/" "Anand@plutonium:/cygdrive/c/Documents/"
+    "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
   if [[ -s "$work/documents-renames.tsv" ]]; then
     run_sync documents-renamed --relative \
-      "$work/windows-renamed/./Documents/" "Anand@plutonium:/cygdrive/c/"
+      "$work/windows-renamed/./$DOCUMENTS_DIR/" "$remote_drive/"
   fi
 else
-  run_incremental documents "$HOME/Documents/" "Anand@plutonium:/cygdrive/c/Documents/"
-  run_incremental documents-renamed "$work/windows-renamed/Documents/" "Anand@plutonium:/cygdrive/c/Documents/"
+  run_incremental documents "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
+  run_incremental documents-renamed "$renamed_documents" "$documents_destination"
 fi
 
-# Stage only links under a temporary 'graphene/' directory so rsync --relative
-# creates C:\graphene\ on its own. Do not touch Plutonium's live agent directories.
-mkdir -p "$work/graphene"
+# Stage links under the archive name so rsync --relative creates that directory.
+mkdir -p "$work/$GRAPHENE_ARCHIVE"
 for relative in "${GRAPHENE_DIRS[@]}" "${GRAPHENE_FILES[@]}"; do
-  mkdir -p "$work/graphene/$(dirname "$relative")"
-  ln -s "$HOME/$relative" "$work/graphene/$relative"
+  mkdir -p "$work/$GRAPHENE_ARCHIVE/$(dirname "$relative")"
+  ln -s "$HOME/$relative" "$work/$GRAPHENE_ARCHIVE/$relative"
 done
 
 # Copy the Copilot SQLite database through its backup API, not as a live DB/WAL.
-mkdir -p "$work/graphene/.copilot"
-if ! python3 - "$HOME/.copilot/session-store.db" "$work/graphene/.copilot/session-store.db" \
+mkdir -p "$work/$GRAPHENE_ARCHIVE/$(dirname "$COPILOT_DB")"
+if ! python3 - "$HOME/$COPILOT_DB" "$work/$GRAPHENE_ARCHIVE/$COPILOT_DB" \
   >"$work/sqlite.log" 2>&1 <<'PY_SQLITE'
 import sqlite3, sys
 from pathlib import Path
@@ -412,9 +428,7 @@ then
   fail 2 "Copilot SQLite snapshot failed: $(head -c 500 "$work/sqlite.log")"
 fi
 
-# The staged path includes 'graphene/' and all source subpaths.
-run_sync graphene --relative \
-  "$work/./graphene/" "Anand@plutonium:/cygdrive/c/"
+run_sync graphene --relative "$work/./$GRAPHENE_ARCHIVE/" "$remote_drive/"
 
 # Preserve home-relative destination paths for both dirs and individual files.
 sync_paths=()
@@ -431,11 +445,11 @@ for relative in "${WEB_SYNC_DIRS[@]}"; do
   web_paths+=("$HOME/./$relative/")
 done
 if [[ "$file_mode" == full ]]; then
-  run_sync paths --relative "${sync_paths[@]}" "Anand@plutonium:/cygdrive/c/"
-  run_sync web-paths --relative --chmod=g+rX "${web_paths[@]}" "Anand@plutonium:/cygdrive/c/"
+  run_sync paths --relative "${sync_paths[@]}" "$remote_drive/"
+  run_sync web-paths --relative --chmod=g+rX "${web_paths[@]}" "$remote_drive/"
 else
-  run_incremental paths "$HOME/" "Anand@plutonium:/cygdrive/c/"
-  run_incremental web-paths --chmod=g+rX "$HOME/" "Anand@plutonium:/cygdrive/c/"
+  run_incremental paths "$HOME/" "$remote_drive/"
+  run_incremental web-paths --chmod=g+rX "$HOME/" "$remote_drive/"
 fi
 if [[ "$mode" == apply ]]; then
   mv -- "$work/files.json" "$cache/files.json.new"

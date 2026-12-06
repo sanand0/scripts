@@ -1,6 +1,20 @@
 # services
 
-## Faster sync, 04 Sep 2026
+## Sync additional directories, 06 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Update `services/sync-plutonium.sh` to sync `~/Documents/{landmark,iimb,iitm,data/applog}/` to Plutonium. Run and test.
+If it already does that, let me know.
+From the code comments - at least in the first 50 lines, it wasn't clear what's getting mirrored.
+Can we restructure the code so that the top part makes it clear what gets synced, and easy to change - like the change I'm making?
+
+<!-- codex resume 01a24ad8-6a11-7181-8353-8ddfdb0f63f0 -->
+
+## Faster sync, 04 Dec 2026
 
 <!--
 cd ~/code/scripts
