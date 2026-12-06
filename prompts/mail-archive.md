@@ -4,3 +4,8 @@
 
 <!-- ChatGPT: https://chatgpt.com/c/6b13a982-bc2c-83ec-83b3-bb405a050220 (Sat 5 Dec 2026, 2:05 PM SGT) -->
 <!-- Not including the prompts since they contain passwords -->
+
+
+## Flatten configuration and backfill more document types, 06 Dec 2026
+
+Move rules to the root, with optional account filters and shared defaults. Add a simple comment and blank line before every rule, keep regexes on one line, preserve VS Code YAML formatting, and document fields at the end. Keep existing behavior. Extend recurring or especially important document rules; dry-run and backfill both Gmail and historical indexed MBOXes.

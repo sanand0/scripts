@@ -468,6 +468,23 @@ def inspect_pdf(data, password):
     except Exception:
         raise ValueError("PDF encryption inspection failed") from None
 
+def email_signature(msg):
+    """Ignore transport headers, but require identical message identity and MIME content."""
+    if not msg["Message-ID"]:
+        return None
+    headers = tuple(str(msg[k] or "") for k in ("Message-ID", "From", "To", "Cc", "Bcc", "Subject", "Date", "Reply-To"))
+    parts = []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        data = part.get_payload(decode=True) or b""
+        if part.get_content_maintype() == "text":
+            data = data.replace(b"\r\n", b"\n")
+        parts.append((part.get_content_type(), part.get_filename(), str(part["Content-ID"] or ""),
+                      part.get_content_disposition(), sha(data)))
+    return headers, tuple(parts)
+
+
 def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=None):
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     sender = email.utils.parseaddr(str(msg["From"] or ""))[1]
@@ -482,7 +499,10 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
     # Inspect every selected PDF before any early return (including review rules).
     for part in msg.walk():
         name = part.get_filename()
-        if not name or not matches(rule.get("include", r"\.(pdf|zip|xlsx?|docx?|csv)$"), name) or matches(rule.get("exclude", r"(?!)"), name):
+        if name and not Path(name).suffix and rule.get("infer_extension"):
+            ext = {"application/pdf": ".pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx"}.get(part.get_content_type(), "")
+            name += ext
+        if not name or not matches(rule.get("include", r"\.(pdf|zip|xlsx?|docx?|csv)$"), name) or matches(rule.get("exclude") or r"(?!)", name):
             continue
         data = part.get_payload(decode=True)
         if not data or not valid_file(name, data):
@@ -544,6 +564,20 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
             if m:
                 fields[k] = safe_name(m.group(1))
         target = destination(root, format_path(rule["destination"], fields), document_name(rule, subject, name, date, fields, derived if derived is not None else data))
+        if mode == "email" and (signature := email_signature(msg)):
+            for existing in target.parent.glob("*.eml"):
+                if existing.is_symlink() or not existing.is_file():
+                    continue
+                if email_signature(email.message_from_bytes(existing.read_bytes(), policy=email.policy.default)) == signature:
+                    h = file_sha(existing)
+                    record_alias(root, sha(data), h, existing, aliases, apply)
+                    records.append(dict(status="duplicate", path=str(existing.relative_to(root)), sha256=h,
+                                        original=name, source_sha256=sha(data)))
+                    break
+            else:
+                existing = None
+            if existing is not None:
+                continue
         output = derived if derived is not None and (status != "no_password_required" or rule.get("decrypt_pdf")) else data
         if fields["ext"] == ".pdf" and (not status or output is not data) and rule.get("optimize_pdf", True):
             output = optimize_pdf(output)
@@ -565,6 +599,9 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
 def archive_passwords(root, cfg, apply, selected=None):
     """Inspect existing PDFs; match rules by private archive_match regex, not guessed filenames."""
     rules = [(addr, r) for addr, a in cfg["accounts"].items() for r in a["rules"] if r.get("archive_match")]
+    # One flat rule can apply to multiple accounts without making its local match ambiguous.
+    if "rules" in cfg:
+        rules = list({(r["name"], r["archive_match"]): (addr, r) for addr, r in rules}.values())
     rules.extend(("local archive", r) for r in cfg.get("archive_rules", []))
     hashes = index_files(root) if apply else {}
     aliases = load_aliases(root)
@@ -596,6 +633,26 @@ def load_config(path):
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         raise ValueError("Cannot read/parse private YAML configuration") from None
+    if "rules" in cfg:
+        defaults = cfg.get("defaults", {})
+        if not isinstance(defaults, dict) or {"name", "accounts", "senders"} & defaults.keys():
+            raise ValueError("invalid rule defaults")
+        accounts = cfg["accounts"]
+        for account in accounts.values():
+            if "rules" in account:
+                raise ValueError("cannot mix root and account rules")
+            account["rules"] = []
+        names = set()
+        for raw in cfg["rules"]:
+            rule = {**defaults, **raw}
+            selected = rule.pop("accounts", list(accounts))
+            if not isinstance(selected, list) or not selected or set(selected) - accounts.keys():
+                raise ValueError(f"invalid accounts: {rule.get('name')}")
+            if not rule.get("name") or rule["name"] in names:
+                raise ValueError("missing or duplicate rule name")
+            names.add(rule["name"])
+            for address in selected:
+                accounts[address]["rules"].append(rule.copy())
     for address, account in cfg["accounts"].items():
         for r in account["rules"]:
             if not isinstance(r.get("alternate_passwords", []), list):
@@ -617,10 +674,101 @@ def new_run_report() -> Path:
     os.close(fd)
     return report
 
+def backfill_index(root, cfg, args):
+    """Read indexed MBOX byte ranges; never change the index, MBOXes or Gmail."""
+    index = args.mail_index.expanduser().resolve()
+    if not index.is_file():
+        raise ValueError("mail index does not exist")
+    owners = {}
+    for address, account in cfg["accounts"].items():
+        if args.account and address not in args.account:
+            continue
+        for source in account.get("archives", []):
+            if source in owners:
+                raise ValueError("archive source assigned twice")
+            owners[source] = (address, [r for r in account["rules"] if not args.rule or r["name"] in args.rule])
+    if not owners:
+        raise ValueError("no archive sources configured")
+    hashes, aliases = index_files(root), load_aliases(root)
+    report = new_run_report() if args.apply else None
+    counts, files, failures = {}, {}, 0
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)).isoformat()
+    with sqlite3.connect(index.as_uri() + "?immutable=1", uri=True) as db:
+        sources = list(db.execute("SELECT id,path,status FROM sources"))
+        for sid, source, status in sources:
+            if source not in owners:
+                continue
+            address, rules = owners[source]
+            if not rules:
+                continue
+            if status != "complete":
+                raise ValueError(f"archive index incomplete: {source}")
+            by_sender = {}
+            for rule in rules:
+                for sender in rule["senders"]:
+                    by_sender.setdefault(sender.lower(), []).append(rule)
+            path = (index.parent / source).resolve()
+            if not path.is_relative_to(index.parent) or not path.is_file():
+                raise ValueError(f"invalid archive source: {source}")
+            log(f"{source}: scanning indexed headers", quiet=args.quiet)
+            matched = 0
+            with path.open("rb") as mbox:
+                for ident, date, sender, subject, offset, length in db.execute(
+                    "SELECT id,date_utc,sender,subject,byte_offset,byte_length FROM messages WHERE source_id=? ORDER BY id", (sid,)
+                ):
+                    if not args.all and (not date or date < cutoff):
+                        continue
+                    candidates = [r for r in by_sender.get(email.utils.parseaddr(sender)[1].lower(), []) if matches(r.get("subject", ".*"), subject)]
+                    if not candidates:
+                        continue
+                    if args.limit and matched >= args.limit:
+                        break
+                    matched += 1
+                    mbox.seek(offset)
+                    raw = mbox.read(length)
+                    result, name = None, ""
+                    try:
+                        if len(raw) != length:
+                            raise ValueError("short archive read")
+                        for rule in candidates:
+                            name = rule["name"]
+                            result = process(root, raw, 0, rule, hashes, args.apply, args.passwords_only, aliases)
+                            if result is not None:
+                                break
+                        if result is None:
+                            continue
+                    except Exception as e:
+                        failures += 1
+                        result = dict(status="error", reason=str(e)[:200], files=[])
+                    counts[result["status"]] = counts.get(result["status"], 0) + 1
+                    for f in result.get("files", []):
+                        files[f["status"]] = files.get(f["status"], 0) + 1
+                    row = dict(account=address, source=source, id=ident, rule=name, mail_action="unchanged", **result)
+                    line = json.dumps(row, ensure_ascii=False)
+                    if report:
+                        with report.open("a", encoding="utf-8") as f:
+                            f.write(line + "\n")
+                    if not args.quiet:
+                        if args.format == "jsonl":
+                            print(line, flush=True)
+                        else:
+                            for message in text_result(row):
+                                print(message, flush=True)
+            log(f"{source}: {matched} candidate messages", quiet=args.quiet)
+    summary = json.dumps(dict(summary=counts, files=files, errors=failures))
+    print(summary, flush=True)
+    if report:
+        with report.open("a", encoding="utf-8") as f:
+            f.write(summary + "\n")
+        print(f"mail-archive: details: {report}", file=sys.stderr, flush=True)
+    return int(bool(failures))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--account", action="append")
+    parser.add_argument("--mail-index", type=Path, help="backfill local indexed MBOXes instead of Gmail")
     parser.add_argument("--days", type=int, default=14)
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--limit", type=int)
@@ -647,6 +795,10 @@ def main():
     root = Path(cfg["root"]).expanduser().resolve()
     if not root.is_dir():
         parser.error("configured archive root does not exist")
+    if a.mail_index:
+        if a.mail_actions or a.archived_passwords:
+            parser.error("mail-index is incompatible with mail actions or archived-passwords")
+        return backfill_index(root, cfg, a)
     if a.archived_passwords:
         counts = {}
         report = new_run_report() if a.apply else None

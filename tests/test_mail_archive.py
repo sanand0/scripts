@@ -40,6 +40,98 @@ class ArchiveTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_flat_config_defaults_and_account_filter(self):
+        cfg = self.root / "rules.yaml"
+        cfg.write_text("""
+root: /tmp
+accounts:
+  a@example.com: {config_dir: a}
+  b@example.com: {config_dir: b}
+defaults:
+  action: keep
+  exclude: draft
+rules:
+  - name: shared
+    senders: [test@example.com]
+    archive_match: '^manual[.]pdf$'
+  - name: specific
+    accounts: [a@example.com]
+    senders: [test@example.com]
+    action: archive
+    exclude: null
+""")
+        loaded = m.load_config(cfg)
+        a, b = loaded["accounts"].values()
+        self.assertEqual([r["name"] for r in a["rules"]], ["shared", "specific"])
+        self.assertEqual([r["name"] for r in b["rules"]], ["shared"])
+        self.assertEqual(a["rules"][0]["exclude"], "draft")
+        self.assertIsNone(a["rules"][1]["exclude"])
+        self.assertEqual(a["rules"][1]["action"], "archive")
+        (self.root / "manual.pdf").write_bytes(pdf("secret"))
+        self.assertEqual(list(m.archive_passwords(self.root, loaded, False))[0]["rule"], "shared")
+        cfg.write_text(cfg.read_text().replace("accounts: [a@example.com]", "accounts: [unknown@example.com]"))
+        with self.assertRaises(ValueError):
+            m.load_config(cfg)
+
+    def test_legacy_config_unchanged(self):
+        import yaml
+        cfg = self.root / "legacy.yaml"
+        original = dict(root=str(self.root), accounts={"a@example.com": dict(config_dir="a", rules=[self.rule])})
+        cfg.write_text(yaml.safe_dump(original))
+        self.assertEqual(m.load_config(cfg), original)
+
+    def test_infer_extension_only_when_enabled(self):
+        raw = message(pdf(), name="agreement")
+        rule = dict(self.rule, include=r"^agreement[.]pdf$", infer_extension=True)
+        result = m.process(self.root, raw, 0, rule, {}, True)
+        self.assertEqual(result["files"][0]["original"], "agreement.pdf")
+        self.assertEqual(m.process(self.root, raw, 0, dict(rule, infer_extension=False), {}, False)["status"], "review")
+
+    def test_indexed_backfill_dry_apply_and_repeat(self):
+        import sqlite3
+        from argparse import Namespace
+        from contextlib import redirect_stdout, redirect_stderr
+        from unittest.mock import patch
+        archive = self.root / "mail"
+        archive.mkdir()
+        index = archive / "index.sqlite"
+        raw = message(pdf())
+        (archive / "test.mbox").write_bytes(raw)
+        with sqlite3.connect(index) as db:
+            db.execute("CREATE TABLE sources(id,path,status)")
+            db.execute("INSERT INTO sources VALUES(1,'test.mbox','complete')")
+            db.execute("CREATE TABLE messages(id,source_id,date_utc,sender,subject,byte_offset,byte_length)")
+            db.execute("INSERT INTO messages VALUES(1,1,'2026-11-26','test@example.com','Payslip for period 202611',0,?)", (len(raw),))
+        cfg = dict(accounts={"a@example.com": dict(archives=["test.mbox"], rules=[dict(self.rule, name="test")])})
+        args = Namespace(mail_index=index, account=None, rule=None, apply=False, all=True, days=14,
+                         limit=None, quiet=True, passwords_only=False, format="jsonl")
+        with patch.object(m, "STATE", self.root / "cache"), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            self.assertEqual(m.backfill_index(self.root, cfg, args), 0)
+            self.assertIn("would_save", out.getvalue())
+            self.assertFalse((self.root / "Payslips").exists())
+            args.apply = True
+            self.assertEqual(m.backfill_index(self.root, cfg, args), 0)
+            self.assertEqual(m.backfill_index(self.root, cfg, args), 0)
+            self.assertIn('"duplicate": 1', out.getvalue())
+        self.assertEqual((self.root / "Payslips/2026-11.pdf").read_bytes(), pdf())
+        self.assertEqual((archive / "test.mbox").read_bytes(), raw)
+
+    def test_email_dedup_across_transport_headers(self):
+        msg = email.message.EmailMessage()
+        msg["From"] = "test@example.com"
+        msg["Subject"] = "Claim"
+        msg["Message-ID"] = "<claim@example.com>"
+        msg.set_content("Approved")
+        rule = dict(self.rule, subject="Claim", mode="email", filename="{date} {filename}")
+        first = m.process(self.root, msg.as_bytes(), 0, rule, {}, True)
+        self.assertEqual(first["files"][0]["status"], "saved")
+        msg["Received"] = "different transport header"
+        second = m.process(self.root, msg.as_bytes(), 0, rule, m.index_files(self.root), True)
+        self.assertEqual(second["files"][0]["status"], "duplicate")
+        msg.set_content("Rejected")
+        third = m.process(self.root, msg.as_bytes(), 0, rule, m.index_files(self.root), True)
+        self.assertEqual(third["files"][0]["status"], "saved")
+
     def test_run_report_is_local_and_private(self):
         from unittest.mock import patch
         with patch.object(m, "STATE", self.root / "cache"):

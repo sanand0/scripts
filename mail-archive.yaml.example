@@ -1,63 +1,105 @@
-# Copy to ~/Dropbox/scripts/mail-archive.yaml; keep this outside Git.
+# Copy to ~/Dropbox/scripts/mail-archive.yaml; keep private passwords outside Git.
 root: ~/Documents/archive
+
 accounts:
   personal@example.com:
     config_dir: ~/.config/gws-personal@example.com
-    rules:
-      - name: bank statement
-        senders: [statements@example.com]
-        subject: 'Monthly Statement'
-        include: '\.pdf$'
-        exclude: 'Important_Notes|FAQ'
-        destination: Bank-statements/Example
-        naming: month  # explicit statement period, otherwise descriptive filename
-        # name_labels: {'wealth report': Wealth}
-        # Document password format from the issuer delivery email.
-        password: null  # fill with a quoted password if reported
-        # password_env: EXAMPLE_BANK_PDF_PASSWORD
-        alternate_passwords: []
-        # For older formats, replace [] with a list, e.g.:
-        #   # Previous statement format, as specified in the email.
-        #   - "example-only"
-        archive_match: '^Bank-statements/Example/.*\.pdf$'
-        action: archive
-        # optimize_pdf: false  # skip lossless optimization for this rule
-      - name: payment receipt
-        senders: [payments@example.com]
-        subject: '^Payment Notification$'
-        include: '^Payment Advice.*\.pdf$'
-        pdf_text: ['YOUR NAME', 'YOUR PROPERTY']
-        destination: Property/Rental receipts
-        filename: '{date} {filename}'
-        action: archive
-      - name: portal notification
-        senders: [portal@example.com]
-        subject: 'Statement ready'
-        action: review
-      - name: email-only receipt
-        senders: [receipts@example.com]
-        subject: 'Your receipt'
-        mode: email
-        destination: Expenses/{year}/Example
-        action: keep
-      - name: explicitly disposable status alert
-        senders: [alerts@example.com]
-        subject: '^Daily Status$'
-        mode: discard
-        action: trash
+    archives:
+      - personal.mbox
   work@example.com:
     config_dir: ~/.config/gws
-    rules:
-      - name: payslips
-        senders: [payroll@example.com]
-        subject: 'Payslip for period \d{6}'
-        include: '^employee\.pdf$'
-        destination: Payslips
-        filename: '{month}.pdf'
-        action: archive
+    archives:
+      - work.mbox
 
-# Optional: map existing manually filed PDFs (no Gmail sender).
+defaults:
+  action: keep
+  exclude: '(FAQ|Important_Notes|draft|template)'
+
+rules:
+
+  # Save bank statements like Bank-statements/Example/2026-12.pdf.
+  - name: bank statement
+    accounts: [personal@example.com]
+    senders: [statements@example.com]
+    subject: Monthly Statement
+    destination: Bank-statements/Example
+    naming: month
+    action: archive
+    # Document password format and source here; use a quoted value or null.
+    password: null
+    alternate_passwords: []
+    archive_match: '^Bank-statements/Example/.*\.pdf$'
+
+  # Save payment advice from either account when both PDF text checks match.
+  - name: payment receipt
+    senders: [payments@example.com]
+    subject: '^Payment Notification$'
+    include: '^Payment Advice.*\.pdf$'
+    pdf_text:
+      - YOUR NAME
+      - YOUR PROPERTY
+    destination: Property/Rental receipts
+
+  # Flag portal-only statement notifications for manual retrieval.
+  - name: portal notification
+    senders: [portal@example.com]
+    subject: Statement ready
+    action: review
+
+  # Save receipts that are in the email body rather than an attachment.
+  - name: email-only receipt
+    senders: [receipts@example.com]
+    subject: Your receipt
+    mode: email
+    destination: Expenses/{year}/Example
+
+  # Save payslips like Payslips/2026-12.pdf.
+  - name: payslips
+    accounts: [work@example.com]
+    senders: [payroll@example.com]
+    subject: 'Payslip for period \d{6}'
+    include: '^employee\.pdf$'
+    exclude: null
+    destination: Payslips
+    filename: '{month}.pdf'
+    action: archive
+
 archive_rules:
+
+  # Match a manually filed PDF for password inspection/decryption.
   - name: manually filed statement
     archive_match: '^Other/statement\.pdf$'
     password: null
+
+# Rule fields
+# name: Unique rule name; select with --rule.
+# accounts: Optional list of account emails; omit for all configured accounts.
+# senders: Exact From email addresses, case-insensitive.
+# subject: Case-insensitive regex on subject; default matches anything.
+# query: Optional Gmail search query (not used for indexed MBOX backfill).
+# include / exclude: Filename regex. Default include: PDF, ZIP, XLS/XLSX, DOC/DOCX, CSV.
+# exclude: null disables the default exclusion.
+# mode: attachments (default), email (complete EML), discard (no saved file).
+# action: keep (default), archive, trash, review (report only), skip.
+# Mail actions require --apply --mail-actions; trash also requires --allow-trash.
+# destination: Folder relative to root; supports template fields below.
+# filename: Template; default "{date} {filename}". naming overrides if period found.
+# naming: month, report-date, range; otherwise use filename template.
+# Fields: date (email date), year, month, ay (Indian assessment year), filename, stem, ext.
+# captures: Map field name to regex with a capture group on subject + filename.
+# name_labels: Map subject/filename regex to label; default_label is fallback.
+# content_labels: Map PDF text regex to label (only if exactly one label matches).
+# name_period_exclude: Regex disabling period-based names.
+# pdf_text: List of regexes; all must match readable PDF before saving.
+# password: PDF password; null means unknown. password_env: fallback environment variable.
+# alternate_passwords: List of older or alternate passwords.
+# decrypt_pdf: true also removes permission-only encryption (default false).
+# optimize_pdf: Lossless optimization (default true); false preserves signed originals
+# when no decryption is needed.
+# infer_extension: true adds .pdf/.docx from MIME type to extensionless names (default false).
+# archive_match: Regex matching path relative to root for local password scans.
+# archive_rules: Local-only rules; no global defaults applied.
+# defaults: Shallow merge into each root rule; explicit rule values override defaults.
+# accounts.<email>.config_dir: gws credential directory; optional gws executable override.
+# accounts.<email>.archives: Indexed MBOX filenames assigned to account for --mail-index.
+# First matching sender+subject wins; list specific rules before broader rules.
