@@ -78,7 +78,7 @@ test-memory:
 
 # Run mail archiving, password detection and non-destructive filing tests.
 test-mail-archive:
-    {{ pytest }} --with pyyaml --with 'pypdf[crypto]' pytest -q tests/test_mail_archive.py
+    {{ pytest }} --with pyyaml --with 'pypdf[crypto]' --with pyzipper pytest -q tests/test_mail_archive.py
 
 # Run daily backup scheduling and failure reporting tests without live jobs.
 test-daily-activities:

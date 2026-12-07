@@ -54,10 +54,12 @@ rules:
   - name: shared
     senders: [test@example.com]
     archive_match: '^manual[.]pdf$'
+    destination: shared
   - name: specific
     accounts: [a@example.com]
     senders: [test@example.com]
     action: archive
+    destination: specific
     exclude: null
 """)
         loaded = m.load_config(cfg)
@@ -76,13 +78,13 @@ rules:
     def test_legacy_config_unchanged(self):
         import yaml
         cfg = self.root / "legacy.yaml"
-        original = dict(root=str(self.root), accounts={"a@example.com": dict(config_dir="a", rules=[self.rule])})
+        original = dict(root=str(self.root), accounts={"a@example.com": dict(config_dir="a", rules=[dict(self.rule, name="legacy")])})
         cfg.write_text(yaml.safe_dump(original))
         self.assertEqual(m.load_config(cfg), original)
 
-    def test_infer_extension_only_when_enabled(self):
+    def test_infer_extension_automatically(self):
         raw = message(pdf(), name="agreement")
-        rule = dict(self.rule, include=r"^agreement[.]pdf$", infer_extension=True)
+        rule = dict(self.rule, include=r"^agreement[.]pdf$")
         result = m.process(self.root, raw, 0, rule, {}, True)
         self.assertEqual(result["files"][0]["original"], "agreement.pdf")
         self.assertEqual(m.process(self.root, raw, 0, dict(rule, infer_extension=False), {}, False)["status"], "review")
@@ -112,7 +114,9 @@ rules:
             args.apply = True
             self.assertEqual(m.backfill_index(self.root, cfg, args), 0)
             self.assertEqual(m.backfill_index(self.root, cfg, args), 0)
-            self.assertIn('"duplicate": 1', out.getvalue())
+            self.assertIn('"cached": 1', out.getvalue())
+            (self.root / "Payslips/2026-11.pdf").unlink()
+            self.assertEqual(m.backfill_index(self.root, cfg, args), 0)
         self.assertEqual((self.root / "Payslips/2026-11.pdf").read_bytes(), pdf())
         self.assertEqual((archive / "test.mbox").read_bytes(), raw)
 
@@ -131,6 +135,123 @@ rules:
         msg.set_content("Rejected")
         third = m.process(self.root, msg.as_bytes(), 0, rule, m.index_files(self.root), True)
         self.assertEqual(third["files"][0]["status"], "saved")
+
+    def test_default_local_match(self):
+        self.assertTrue(m.matches(m.local_match({"destination": "Expenses/{year}/Example"}), "Expenses/2026/Example/a.pdf"))
+        self.assertIsNone(m.local_match({"destination": "Claims", "mode": "email"}))
+        self.assertEqual(m.local_match({"destination": "Folder", "archive_match": "^other$"}), "^other$")
+
+    def test_validate_invalid_rule(self):
+        for change in ({"subject": "["}, {"naming": "typo"}, {"typo": 1}, {"senders": "test@example.com"}, {"destination": ""}):
+            with self.assertRaises(ValueError):
+                m.validate_rule(dict(self.rule, name="test", **change) if not self.rule.keys() & change.keys()
+                                else {**self.rule, "name": "test", **change})
+
+    def test_label_uses_exact_custom_name_and_verifies(self):
+        from unittest.mock import Mock
+        g = object.__new__(m.Gmail)
+        g.archived_label = None
+        g.call = Mock(side_effect=[
+            {"labels": [{"id": "ARCHIVED", "name": "ARCHIVED"}]},
+            {"id": "Label_1"},
+            {},
+            {"messages": [{"id": "a"}]},
+        ])
+        self.assertEqual(g.label_archived(["a", "b"]), {"a"})
+        self.assertEqual(g.call.call_args_list[1].args[2], {"name": "mail-archived"})
+        self.assertEqual(g.call.call_args_list[2].args[2], {"ids": ["a", "b"], "addLabelIds": ["Label_1"]})
+
+    def test_label_existing_requires_real_files_and_complete_match(self):
+        path = self.root / "saved.pdf"
+        path.write_bytes(pdf())
+        record = dict(status="duplicate", path=path.name, sha256=m.file_sha(path))
+        row = dict(status="planned", files=[record])
+        self.assertTrue(m.existing_documents(self.root, row))
+        self.assertFalse(m.existing_documents(self.root, dict(row, status="review")))
+        self.assertFalse(m.existing_documents(self.root, dict(row, files=[record, dict(record, status="would_save")])))
+        path.write_bytes(b"changed")
+        self.assertFalse(m.existing_documents(self.root, row))
+
+    def test_aes_zip_success_wrong_password_and_original_retention(self):
+        import pyzipper
+        buf = io.BytesIO()
+        with pyzipper.AESZipFile(buf, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as z:
+            z.setpassword(b"secret")
+            z.writestr("certificate.pdf", pdf())
+        raw = buf.getvalue()
+        self.assertEqual(m.zip_document(raw, ("wrong",))[0], "incorrect_password")
+        self.assertEqual(m.zip_document(raw, None)[0], "password_required")
+        self.assertEqual(m.zip_document(raw, ("wrong", "secret"))[1], ("certificate.pdf", pdf()))
+        rule = dict(self.rule, name="TDS", include=r"\.zip$", filename="{date} {filename}", password="wrong")
+        wrong = m.process(self.root, message(raw, name="certificate.zip"), 0, rule, {}, True)
+        self.assertEqual(wrong["status"], "review")
+        self.assertTrue((self.root / wrong["files"][0]["path"]).is_file())
+        result = m.process(self.root, message(raw, name="certificate.zip"), 0,
+                           dict(rule, password="secret"), m.index_files(self.root), True)
+        self.assertEqual(result["status"], "verified")
+        self.assertTrue((self.root / result["files"][0]["path"]).suffix == ".pdf")
+        self.assertFalse(list(self.root.rglob("*.zip")))
+
+    def test_zip_multi_and_traversal_are_not_extracted(self):
+        import zipfile
+        for names in [["a.pdf", "b.pdf"], ["../a.pdf"], ["a.exe"]]:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                for name in names:
+                    z.writestr(name, pdf())
+            self.assertEqual(m.zip_document(buf.getvalue(), None), ("zip_review", None))
+
+    def test_file_cache_detects_change_and_removal(self):
+        from unittest.mock import patch
+        path = self.root / "a.pdf"
+        path.write_bytes(pdf())
+        with patch.object(m, "STATE", self.root / "state"), m.open_state() as db:
+            hashes = m.index_files(self.root, db)
+            with patch.object(m, "file_sha", side_effect=AssertionError("unchanged file rehashed")):
+                self.assertEqual(m.index_files(self.root, db), hashes)
+            path.write_bytes(b"different")
+            self.assertNotEqual(m.index_files(self.root, db), hashes)
+            path.unlink()
+            self.assertEqual(m.index_files(self.root, db), {})
+
+    def test_message_cache_requires_files_and_same_policy(self):
+        from unittest.mock import patch
+        path = self.root / "a.pdf"
+        path.write_bytes(pdf())
+        with patch.object(m, "STATE", self.root / "state"), m.open_state() as db:
+            hashes = m.index_files(self.root, db)
+            result = dict(status="verified", files=[dict(sha256=m.file_sha(path))])
+            m.remember_message(db, self.root, "a", "123", "v1", result)
+            self.assertTrue(m.cached_message(db, self.root, "a", "123", "v1", hashes, {}))
+            self.assertFalse(m.cached_message(db, self.root, "a", "123", "v2", hashes, {}))
+            path.unlink()
+            self.assertFalse(m.cached_message(db, self.root, "a", "123", "v1", m.index_files(self.root, db), {}))
+
+    def test_queue_dedup_and_manual_resolution(self):
+        from unittest.mock import patch
+        with patch.object(m, "STATE", self.root / "state"), m.open_state() as db:
+            key = "mail:a:123"
+            self.assertTrue(m.queue_item(db, self.root, key, "notification", {"subject": "Statement ready"}))
+            self.assertFalse(m.queue_item(db, self.root, key, "notification", {"subject": "Statement ready"}))
+            self.assertEqual(len(list(m.queue_rows(db, self.root))), 1)
+            m.resolve_item(db, self.root, key)
+            self.assertFalse(m.queue_item(db, self.root, key, "notification", {"subject": "Statement ready"}))
+            self.assertEqual(list(m.queue_rows(db, self.root)), [])
+            m.resolve_item(db, self.root, key, "open")
+            self.assertEqual(len(list(m.queue_rows(db, self.root))), 1)
+
+    def test_completeness_grace_and_reconciliation(self):
+        import datetime as dt
+        from unittest.mock import patch
+        (self.root / "2026-01.pdf").write_bytes(pdf())
+        cfg = {"expected": [dict(name="bank", start="2026-01", match=r"(?P<year>20\d{2})-(?P<month>\d{2})[.]pdf", grace_days=7)]}
+        with patch.object(m, "STATE", self.root / "state"), m.open_state() as db:
+            rows = list(m.completeness(self.root, cfg, db, dt.date(2026, 4, 3)))
+            self.assertEqual(rows[0]["missing"], ["2026-02"])
+            (self.root / "2026-02.pdf").write_bytes(pdf())
+            self.assertEqual(list(m.completeness(self.root, cfg, db, dt.date(2026, 4, 3)))[0]["missing"], [])
+            self.assertEqual(list(m.queue_rows(db, self.root)), [])
+            self.assertEqual(list(m.queue_rows(db, self.root, True))[0]["state"], "found")
 
     def test_run_report_is_local_and_private(self):
         from unittest.mock import patch

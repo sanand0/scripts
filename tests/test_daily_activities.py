@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = (ROOT / "daily-activities").read_text()
 FUNCTIONS = WRAPPER[WRAPPER.index("log() {") : WRAPPER.index("refresh_file_index()")]
 BACKUPS = {
-    "mail-archive": "run --script /home/sanand/code/scripts/mail-archive --apply --mail-actions --allow-trash --quiet",
+    "mail-archive": "run --script /home/sanand/code/scripts/mail-archive --apply --mail-actions --quiet",
     "wabackup": "run --script /home/sanand/code/scripts/wabackup",
     "chatcli-backup": "run --script /home/sanand/code/scripts/chatcli backup",
     "claudecli-backup": "run --script /home/sanand/code/scripts/claudecli backup",

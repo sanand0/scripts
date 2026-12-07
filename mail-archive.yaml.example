@@ -1,18 +1,20 @@
 # Copy to ~/Dropbox/scripts/mail-archive.yaml; keep private passwords outside Git.
 root: ~/Documents/archive
+mail_dir: ~/Documents/Mail
 
 accounts:
   personal@example.com:
     config_dir: ~/.config/gws-personal@example.com
     archives:
-      - personal.mbox
+      - ~/Documents/Mail/personal.mbox
   work@example.com:
     config_dir: ~/.config/gws
     archives:
-      - work.mbox
+      - ~/Documents/Mail/work.mbox
 
 defaults:
   action: keep
+  include: '\.pdf$'
   exclude: '(FAQ|Important_Notes|draft|template)'
 
 rules:
@@ -28,7 +30,6 @@ rules:
     # Document password format and source here; use a quoted value or null.
     password: null
     alternate_passwords: []
-    archive_match: '^Bank-statements/Example/.*\.pdf$'
 
   # Save payment advice from either account when both PDF text checks match.
   - name: payment receipt
@@ -64,6 +65,12 @@ rules:
     filename: '{month}.pdf'
     action: archive
 
+expected:
+  - name: Example monthly bank statement
+    start: "2026-01"
+    match: 'Bank-statements/Example/(?P<year>20[0-9]{2})-(?P<month>[0-9]{2})[.]pdf'
+    grace_days: 7
+
 archive_rules:
 
   # Match a manually filed PDF for password inspection/decryption.
@@ -71,35 +78,90 @@ archive_rules:
     archive_match: '^Other/statement\.pdf$'
     password: null
 
-# Rule fields
-# name: Unique rule name; select with --rule.
-# accounts: Optional list of account emails; omit for all configured accounts.
-# senders: Exact From email addresses, case-insensitive.
-# subject: Case-insensitive regex on subject; default matches anything.
-# query: Optional Gmail search query (not used for indexed MBOX backfill).
-# include / exclude: Filename regex. Default include: PDF, ZIP, XLS/XLSX, DOC/DOCX, CSV.
-# exclude: null disables the default exclusion.
-# mode: attachments (default), email (complete EML), discard (no saved file).
-# action: keep (default), archive, trash, review (report only), skip.
-# Mail actions require --apply --mail-actions; trash also requires --allow-trash.
-# destination: Folder relative to root; supports template fields below.
-# filename: Template; default "{date} {filename}". naming overrides if period found.
-# naming: month, report-date, range; otherwise use filename template.
-# Fields: date (email date), year, month, ay (Indian assessment year), filename, stem, ext.
-# captures: Map field name to regex with a capture group on subject + filename.
-# name_labels: Map subject/filename regex to label; default_label is fallback.
-# content_labels: Map PDF text regex to label (only if exactly one label matches).
-# name_period_exclude: Regex disabling period-based names.
-# pdf_text: List of regexes; all must match readable PDF before saving.
-# password: PDF password; null means unknown. password_env: fallback environment variable.
-# alternate_passwords: List of older or alternate passwords.
-# decrypt_pdf: true also removes permission-only encryption (default false).
-# optimize_pdf: Lossless optimization (default true); false preserves signed originals
-# when no decryption is needed.
-# infer_extension: true adds .pdf/.docx from MIME type to extensionless names (default false).
-# archive_match: Regex matching path relative to root for local password scans.
-# archive_rules: Local-only rules; no global defaults applied.
-# defaults: Shallow merge into each root rule; explicit rule values override defaults.
-# accounts.<email>.config_dir: gws credential directory; optional gws executable override.
-# accounts.<email>.archives: Indexed MBOX filenames assigned to account for --mail-index.
-# First matching sender+subject wins; list specific rules before broader rules.
+# Rule reference (commented YAML)
+#
+# root: ~/Documents/archive
+#   # Destination for saved documents.
+# mail_dir: ~/Documents/Mail
+#   # Directory containing mail-index.sqlite; --mail-index uses it by default.
+# accounts:
+#   email@example.com:
+#     config_dir: ~/.config/gws
+#     archives: [~/Documents/Mail/example.mbox]
+#     # Optional gws: override the executable.
+# defaults:
+#   # Shallow merge into each rule; explicit values override defaults.
+#
+# rules:
+#   - name: unique rule name
+#     accounts: [email@example.com]
+#       # Omit to apply to every configured account.
+#     senders: [sender@example.com]
+#       # Exact From addresses, case-insensitive.
+#     subject: "subject regex"
+#       # Case-insensitive; default matches anything.
+#     query: "optional Gmail search query"
+#       # Overrides sender search. Not used for indexed MBOX backfill.
+#     include: "filename regex"
+#       # Defaults to the configured PDF filter.
+#     exclude: "filename regex"
+#       # null disables the default exclusions.
+#     mode: attachments
+#       # attachments (default), email (complete EML), discard (no file).
+#     action: keep
+#       # keep, archive (remove Inbox label), review, skip, trash.
+#       # Mail actions need --apply --mail-actions; trash also needs --allow-trash.
+#       # Verified files receive the mail-archived label independently of action.
+#     destination: Folder/{year}
+#       # Relative to root; supports templates.
+#     filename: "{date} {filename}"
+#       # Default shown. Explicit naming periods take precedence.
+#       # Fields: date, year, month, ay, filename, stem, ext, or named captures.
+#     naming: month
+#       # month, report-date, range; otherwise use filename.
+#       # Use explicit document period; missing period falls back to filename.
+#     captures: {field: "regex with one capture group"}
+#       # Matches subject + filename; exposes field to templates.
+#     name_labels: {"subject/filename regex": "Label"}
+#       # First match wins; use ".*" last for a fallback.
+#     content_labels: {"PDF text regex": "Label"}
+#       # Used when exactly one label matches PDF text.
+#     name_period_exclude: "regex"
+#       # Disable period-based naming for these subjects or filenames.
+#     pdf_text: ["regex 1", "regex 2"]
+#       # All must match the readable PDF before saving.
+#     password: null
+#       # null means unknown; otherwise quoted PDF password.
+#     password_env: VARIABLE_NAME
+#       # Optional environment variable instead of a literal secret.
+#     alternate_passwords: []
+#       # Older or alternative PDF passwords.
+#     optimize_pdf: true
+#       # Lossless optimization by default; false preserves signed originals
+#       # when decryption is not needed.
+#     archive_match: "^Folder/.*[.]pdf$"
+#       # Optional override of the automatic destination-folder match.
+#       # Used for local PDF password scans, not email matching.
+#
+# expected:
+#   - name: issuer / document stream
+#     start: "2025-01"
+#       # First expected period; set explicitly, not inferred from old files.
+#     frequency: monthly
+#       # monthly (default), quarterly or annual.
+#     match: 'Folder/(?P<year>20[0-9]{2})-(?P<month>[0-9]{2})[.]pdf'
+#       # Full path relative to root; year/month named groups identify period.
+#     text_match: "optional period regex on first PDF page"
+#       # If supplied, year/month groups come from PDF text instead of path.
+#     grace_days: 7
+#       # Days after the period closes before marking it missing.
+#     period_type: statement
+#       # Human-readable meaning, e.g. payment month rather than rent period.
+#
+# archive_rules:
+#   - name: manually filed PDF
+#     archive_match: "^Other/file[.]pdf$"
+#     password: null
+#       # Local-only password rules override email-rule folder matches.
+#
+# # Rule order matters: first matching sender + subject wins.

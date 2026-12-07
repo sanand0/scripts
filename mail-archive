@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pyyaml>=6", "pypdf[crypto]>=5"]
+# dependencies = ["pyyaml>=6", "pypdf[crypto]>=5", "pyzipper>=0.3.6"]
 # ///
 """File selected Gmail records as readable canonical documents. Dry run by default."""
 import argparse
@@ -27,13 +27,14 @@ import zipfile
 import uuid
 import io
 import yaml
+import pyzipper
 from pypdf import PdfReader, PdfWriter
 
 CONFIG = Path.home() / "Dropbox/scripts/mail-archive.yaml"
 STATE = Path.home() / ".cache/sanand-scripts/mail-archive"
 EXTS = {".pdf", ".zip", ".xlsx", ".xls", ".docx", ".doc", ".csv", ".eml", ".htm", ".html", ".original"}
 ACTIONS = {"keep", "archive", "trash", "review", "skip"}
-PASSWORD_PENDING = {"password_required", "incorrect_password", "decryption_failed"}
+PASSWORD_PENDING = {"password_required", "incorrect_password", "decryption_failed", "zip_review"}
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 MONTHS = {m.lower(): f"{i:02}" for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
 
@@ -43,6 +44,9 @@ def sha(data):
 def file_sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+PROCESS_VERSION = file_sha(Path(__file__))
+
 
 def matches(pattern, value):
     return re.search(pattern, value, re.I) is not None
@@ -137,6 +141,49 @@ def valid_file(name, data):
         return data.startswith(b"\xd0\xcf\x11\xe0")
     return ext in {".csv", ".eml", ".original"} and bool(data)
 
+def zip_document(data, passwords):
+    """Unwrap a single supported document, validating CRC and bounded size.
+    Multiple-member archives remain intact for review (no lossy one-to-many alias).
+    """
+    try:
+        with pyzipper.AESZipFile(io.BytesIO(data)) as z:
+            members = [item for item in z.infolist() if not item.is_dir()]
+            if len(members) != 1:
+                return "zip_review", None
+            item = members[0]
+            name = item.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in name.split("/") or re.match(r"^[A-Za-z]:", name):
+                return "zip_review", None
+            if item.file_size > 50_000_000 or item.file_size > max(1_000_000, 500 * item.compress_size):
+                return "zip_review", None
+            name = name.rsplit("/", 1)[-1]
+            if Path(name).suffix.lower() not in {".pdf", ".docx", ".xlsx", ".doc", ".xls", ".csv"}:
+                return "zip_review", None
+            encrypted = bool(item.flag_bits & 1)
+            if encrypted and not passwords:
+                return "password_required", None
+            for password in passwords if encrypted else [None]:
+                try:
+                    with z.open(item, pwd=password.encode() if password else None) as member:
+                        raw = member.read(item.file_size + 1)
+                    if len(raw) != item.file_size or not valid_file(name, raw):
+                        return "zip_review", None
+                    if name.lower().endswith(".pdf"):
+                        status, secret = inspect_pdf(raw, passwords)
+                        if status in PASSWORD_PENDING:
+                            return status, None
+                        if status == "password_valid":
+                            raw = decrypt_pdf(raw, secret)
+                        if status != "no_password_required" and not len(PdfReader(io.BytesIO(raw)).pages):
+                            return "zip_review", None
+                    return "password_valid" if encrypted else "zip_readable", (name, raw)
+                except (RuntimeError, ValueError, zipfile.BadZipFile):
+                    continue
+            return "incorrect_password" if encrypted else "zip_review", None
+    except Exception:
+        return "zip_review", None
+
+
 def pdf_text(data):
     try:
         reader = PdfReader(io.BytesIO(data))
@@ -217,13 +264,167 @@ def optimize_pdf(data):
         return data
 
 
-def index_files(root):
-    result = {}
+def open_state():
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = STATE / "mail-archive.sqlite"
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    os.close(fd)
+    db = sqlite3.connect(path, timeout=30)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS events (time TEXT, account TEXT, message TEXT, rule TEXT, result TEXT);
+        CREATE TABLE IF NOT EXISTS file_cache (root TEXT, path TEXT, stamp TEXT, digest TEXT, PRIMARY KEY(root,path));
+        CREATE TABLE IF NOT EXISTS processed (root TEXT, account TEXT, message TEXT, fingerprint TEXT, time TEXT, result TEXT, PRIMARY KEY(root,account,message));
+        CREATE TABLE IF NOT EXISTS retrieval (root TEXT, key TEXT, kind TEXT, state TEXT, first_seen TEXT, updated TEXT, detail TEXT, PRIMARY KEY(root,key));
+    """)
+    return db
+
+
+def index_files(root, db=None):
+    result, current = {}, []
+    cached = {path: (stamp, digest) for path, stamp, digest in db.execute(
+        "SELECT path,stamp,digest FROM file_cache WHERE root=?", (str(root),))} if db else {}
     for p in root.rglob("*"):
         if p.suffix.lower() not in EXTS or not p.is_file() or p.is_symlink():
             continue
-        result.setdefault(file_sha(p), p)
+        stat = p.stat()
+        rel = p.relative_to(root).as_posix()
+        stamp = f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+        old = cached.get(rel)
+        digest = old[1] if old and old[0] == stamp else file_sha(p)
+        result.setdefault(digest, p)
+        current.append((str(root), rel, stamp, digest))
+    if db:
+        with db:
+            db.execute("DELETE FROM file_cache WHERE root=?", (str(root),))
+            db.executemany("INSERT INTO file_cache VALUES (?,?,?,?)", current)
     return result
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def rule_fingerprint(rules, args):
+    # Include effective passwords (including env fallback), rule order and action policy.
+    payload = [[r, password_for(r)] for r in rules]
+    return sha(json.dumps([PROCESS_VERSION, payload, getattr(args, "mail_actions", False), getattr(args, "allow_trash", False)], sort_keys=True, default=str).encode())
+
+
+def cached_message(db, root, account, ident, fingerprint, hashes, aliases):
+    row = db.execute("SELECT fingerprint,time,result FROM processed WHERE root=? AND account=? AND message=?",
+                     (str(root), account, ident)).fetchone()
+    if not row or row[0] != fingerprint:
+        return False
+    result = json.loads(row[2])
+    if result["status"] in {"unmatched", "skip"}:
+        return True
+    if result["status"] == "review":
+        # Explicit notification rules need no polling; other failures retry weekly.
+        return result.get("notification", False) or dt.datetime.fromisoformat(row[1]) > dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)
+    if result["status"] != "verified" or not result.get("files"):
+        return False
+    return all(f["sha256"] in hashes or resolve_alias(f["sha256"], hashes, aliases)[1] is not None for f in result["files"])
+
+
+def remember_message(db, root, account, ident, fingerprint, result):
+    if result["status"] not in {"verified", "review", "skip", "unmatched"}:
+        return
+    with db:
+        db.execute("INSERT OR REPLACE INTO processed VALUES (?,?,?,?,?,?)",
+                   (str(root), account, ident, fingerprint, now(), json.dumps(result)))
+
+
+def queue_item(db, root, key, kind, detail):
+    """One stable item per message/period; preserve manual decisions on repeat."""
+    old = db.execute("SELECT state,detail FROM retrieval WHERE root=? AND key=?", (str(root), key)).fetchone()
+    state = old[0] if old else "open"
+    # A missing-period item can recur after an automatically resolved file disappears.
+    if state == "found":
+        state = "open"
+    serialized = json.dumps(detail, ensure_ascii=False)
+    if old and old == (state, serialized):
+        return False
+    with db:
+        db.execute("""INSERT INTO retrieval VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(root,key) DO UPDATE SET state=excluded.state,updated=excluded.updated,detail=excluded.detail""",
+            (str(root), key, kind, state, now(), now(), serialized))
+    return not old or old[0] == "found"
+
+
+def resolve_item(db, root, key, state="resolved"):
+    with db:
+        changed = db.execute("UPDATE retrieval SET state=?,updated=? WHERE root=? AND key=?" +
+                             (" AND state='open'" if state == "found" else ""),
+                             (state, now(), str(root), key)).rowcount
+        if changed and state == "open" and key.startswith("mail:"):
+            _, account, ident = key.split(":", 2)
+            db.execute("DELETE FROM processed WHERE root=? AND account=? AND message=?", (str(root), account, ident))
+        return changed
+
+
+def queue_rows(db, root, all_items=False):
+    query = "SELECT key,kind,state,first_seen,updated,detail FROM retrieval WHERE root=?"
+    if not all_items:
+        query += " AND state='open'"
+    for key, kind, state, first, updated, detail in db.execute(query + " ORDER BY kind,key", (str(root),)):
+        row = dict(key=key, kind=kind, state=state, first_seen=first, updated=updated, **json.loads(detail))
+        if row.get("account") and row.get("id"):
+            row["url"] = f"https://mail.google.com/mail/u/{row['account']}/#all/{row['id']}"
+        yield row
+
+
+def completeness(root, cfg, db=None, today=None):
+    """Check explicit issuer periods, never count an invoice arrival month as a statement."""
+    today = today or dt.date.today()
+    paths = [p.relative_to(root).as_posix() for p in root.rglob("*.pdf") if p.is_file() and not p.is_symlink()]
+    for item in cfg.get("expected", []):
+        pattern = re.compile(item["match"], re.I)
+        period_pattern = re.compile(item["text_match"], re.I) if item.get("text_match") else None
+        observed = set()
+        for path in paths:
+            if match := pattern.fullmatch(path):
+                try:
+                    # A locked or invalid document is not complete.
+                    pdf = PdfReader(root / path)
+                    if pdf.is_encrypted and not pdf.decrypt(""):
+                        continue
+                    if not len(pdf.pages):
+                        continue
+                    if period_pattern:
+                        match = period_pattern.search(pdf.pages[0].extract_text() or "")
+                        if not match:
+                            continue
+                    month = match["month"]
+                    month = int(month) if month.isdigit() else int(MONTHS[month[:3].lower()])
+                    date = dt.date(int(match["year"]), month, 1)
+                    observed.add(date.strftime("%Y-%m"))
+                except Exception:
+                    continue
+        year, month = map(int, item["start"].split("-"))
+        period = dt.date(year, month, 1)
+        missing, expected = [], []
+        step = {"monthly": 1, "quarterly": 3, "annual": 12}[item.get("frequency", "monthly")]
+        while period <= today:
+            n = period.year * 12 + period.month - 1 + step
+            end = dt.date(n // 12, n % 12 + 1, 1)
+            if end + dt.timedelta(days=item.get("grace_days", 7)) > today:
+                break
+            label = period.strftime("%Y-%m")
+            expected.append(label)
+            key = "missing:" + item["name"] + ":" + label
+            if label not in observed:
+                missing.append(label)
+                if db:
+                    queue_item(db, root, key, "missing", dict(issuer=item["name"], period=label, reason="expected document not found"))
+            elif db:
+                # Do not overwrite explicit manual resolutions.
+                with db:
+                    db.execute("UPDATE retrieval SET state='found',updated=? WHERE root=? AND key=? AND state='open'",
+                               (now(), str(root), key))
+            period = end
+        yield dict(issuer=item["name"], frequency=item.get("frequency", "monthly"), expected=len(expected),
+                   present=len(expected)-len(missing), missing=missing, period_type=item.get("period_type", "statement"))
+
 
 def alias_path(root):
     return root / "_Document-Archive" / "canonical.jsonl"
@@ -315,8 +516,15 @@ def save(target, data, hashes, apply):
     hashes[h] = target
     return ("saved" if apply else "would_save"), target, h
 
+class GmailError(ValueError):
+    def __init__(self, path, returncode, status=None):
+        self.status = status
+        super().__init__(f"gws {' '.join(path)} failed (exit {returncode}, HTTP {status or 'unknown'})")
+
+
 class Gmail:
     def __init__(self, address, account):
+        self.archived_label = None
         self.env = dict(os.environ, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(Path(account["config_dir"]).expanduser()))
         self.exe = account.get("gws") or shutil.which("gws.exe") or shutil.which("gws") or shutil.which("gws.cmd")
         if not self.exe:
@@ -331,7 +539,11 @@ class Gmail:
             args += ["--json", json.dumps(body)]
         r = subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
         if r.returncode:
-            raise ValueError(f"gws {' '.join(path)} failed (exit {r.returncode})")
+            try:
+                status = json.loads(r.stdout).get("error", {}).get("code")
+            except (ValueError, AttributeError):
+                status = None
+            raise GmailError(path, r.returncode, status)
         return json.loads(r.stdout or "{}")
 
     def ids(self, q):
@@ -349,6 +561,33 @@ class Gmail:
         raw = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4))
         return raw, x.get("labelIds", []), int(x.get("internalDate", 0))
 
+    def label_id(self, create=False):
+        """Resolve the exact user label, never confuse it with Gmail's Inbox archive."""
+        if self.archived_label is None:
+            labels = self.call(["users", "labels", "list"], {"userId": "me"}).get("labels", [])
+            self.archived_label = next((r["id"] for r in labels if r["name"] == "mail-archived"), None)
+            if self.archived_label is None and create:
+                self.archived_label = self.call(["users", "labels", "create"], {"userId": "me"}, {"name": "mail-archived"})["id"]
+        return self.archived_label
+
+    def label_archived(self, ids):
+        """Batch add, then independently confirm using Gmail's label filter."""
+        label = self.label_id(create=True)
+        for start in range(0, len(ids), 500):
+            self.call(["users", "messages", "batchModify"], {"userId": "me"},
+                      {"ids": ids[start:start+500], "addLabelIds": [label]})
+        return set(ids) & self.labeled_ids(label)
+
+    def labeled_ids(self, label):
+        params = dict(userId="me", labelIds=[label], includeSpamTrash=True, maxResults=500)
+        result = set()
+        while True:
+            page = self.call(["users", "messages", "list"], params)
+            result.update(r["id"] for r in page.get("messages", []))
+            if not page.get("nextPageToken"):
+                return result
+            params["pageToken"] = page["nextPageToken"]
+
     def action(self, ident, action, labels):
         if action == "archive" and "INBOX" in labels and "TRASH" not in labels:
             result = self.call(["users", "messages", "modify"], dict(userId="me", id=ident), {"removeLabelIds": ["INBOX"]})
@@ -362,13 +601,16 @@ class Gmail:
             return "trashed"
         return "unchanged"
 
-def collect_candidates(g, rules, prefix, jobs):
+def collect_candidates(g, rules, prefix, jobs, attachments_only=False):
     """Combine sender-only queries, retain custom query constraints and YAML precedence."""
     default = [i for i, r in enumerate(rules) if not r.get("query")]
     queries = []
     if default:
         senders = sorted({s for i in default for s in rules[i]["senders"]})
-        queries.append((default, "{" + " ".join("from:" + s for s in senders) + "}"))
+        query = "{" + " ".join("from:" + s for s in senders) + "}"
+        if attachments_only and all(rules[i].get("mode", "attachments") == "attachments" for i in default):
+            query += " has:attachment"
+        queries.append((default, query))
     queries.extend(([i], r["query"]) for i, r in enumerate(rules) if r.get("query"))
     def search(item):
         indexes, query = item
@@ -398,7 +640,7 @@ def status_label(status):
         "password_required": "🟠 PASSWORD REQUIRED", "incorrect_password": "🟠 INCORRECT PASSWORD",
         "decryption_failed": "🟠 DECRYPTION FAILED", "inspection_failed": "🔴 INSPECTION FAILED",
         "password_valid": "🟢 PASSWORD VALID", "no_password_required": "🟢 NO PASSWORD REQUIRED",
-        "decrypted": "🟢 DECRYPTED", "would_decrypt": "🟡 WOULD DECRYPT",
+        "decrypted": "🟢 DECRYPTED", "would_decrypt": "🟡 WOULD DECRYPT", "zip_review": "🟠 ZIP REVIEW", "zip_readable": "🟢 ZIP READABLE",
     }.get(status, status.replace("_", " ").upper())
 
 def text_result(row):
@@ -411,6 +653,8 @@ def text_result(row):
         p = passwords.get(f["path"], {})
         status = p.get("status")
         extra = f" | {status.replace('_', ' ')}" if status else ""
+        if row.get("archived_label"):
+            extra += " | labeled mail-archived"
         if mail in {"archived", "trashed"}:
             extra += f" | email {mail}"
         state = "password" if status in PASSWORD_PENDING else f["status"]
@@ -418,7 +662,7 @@ def text_result(row):
     for p in row.get("passwords", []):
         if not p.get("path"):
             yield f"{status_label(p['status']):<24} {rule:<28} {p['file']}"
-    if row["status"] in {"review", "error"} and row.get("reason") != "PDF password/decryption needs attention":
+    if row["status"] in {"review", "error"} and row.get("reason") not in {"PDF password/decryption needs attention", "Document password/decryption needs attention"}:
         subject = row.get("subject") or row.get("id", "")
         reason = row.get("reason")
         if row["status"] == "review" and row.get("date"):
@@ -434,7 +678,7 @@ def text_result(row):
 def summary_text(counts, files, mail, failures, elapsed):
     return (f"Done in {elapsed:.1f}s: {files.get('saved', 0)} saved, {files.get('would_save', 0)} to save, "
             f"{files.get('duplicate', 0)} existing; {mail.get('archived', 0)} archived, {mail.get('trashed', 0)} trashed; "
-            f"{counts.get('review', 0)} notices, {failures} errors.")
+            f"{mail.get('labeled', 0)} labeled; {counts.get('cached', 0)} cached, {counts.get('review', 0)} new notices, {failures} errors.")
 
 def msg_date(msg, ms):
     if ms > 86400000:
@@ -496,10 +740,11 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
     date = msg_date(msg, ms)
     aliases = load_aliases(root) if aliases is None else aliases
     records, passwords, issues, parts = [], [], [], []
+    content_rejected = 0
     # Inspect every selected PDF before any early return (including review rules).
-    for part in msg.walk():
+    for part in (msg.walk() if mode != "email" or passwords_only else []):
         name = part.get_filename()
-        if name and not Path(name).suffix and rule.get("infer_extension"):
+        if name and not Path(name).suffix and rule.get("infer_extension", True):
             ext = {"application/pdf": ".pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx"}.get(part.get_content_type(), "")
             name += ext
         if not name or not matches(rule.get("include", r"\.(pdf|zip|xlsx?|docx?|csv)$"), name) or matches(rule.get("exclude") or r"(?!)", name):
@@ -509,7 +754,9 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
             issues.append(f"invalid attachment: {safe_name(name)}")
             continue
         status, secret = None, None
-        if Path(name).suffix.lower() == ".pdf":
+        if Path(name).suffix.lower() == ".zip":
+            status, secret = zip_document(data, password_for(rule))
+        elif Path(name).suffix.lower() == ".pdf":
             try:
                 status, secret = inspect_pdf(data, password_for(rule))
             except ValueError:
@@ -542,8 +789,16 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
                 entry["path"] = str(mapped_path.relative_to(root))
             if "pdf_text" not in rule or all(matches(p, pdf_text(mapped_path.read_bytes())) for p in rule["pdf_text"]):
                 records.append(dict(status="duplicate", path=str(mapped_path.relative_to(root)), sha256=mapped_hash, original=name, source_sha256=sha(data)))
+            else:
+                content_rejected += 1
             continue
-        if status and secret is not None and mode != "email":
+        is_zip = Path(name).suffix.lower() == ".zip" and mode != "email"
+        if is_zip:
+            if secret is not None:
+                member, derived = secret
+            else:
+                issues.append("ZIP needs manual review: " + safe_name(name))
+        elif status and secret is not None and mode != "email" and (status != "no_password_required" or rule.get("decrypt_pdf") or "pdf_text" in rule):
             try:
                 derived = decrypt_pdf(data, secret)
             except ValueError:
@@ -554,6 +809,7 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
                 continue
             try:
                 if not all(matches(p, pdf_text(derived if derived is not None else data)) for p in rule["pdf_text"]):
+                    content_rejected += 1
                     continue
             except ValueError:
                 issues.append(f"PDF text extraction failed: {safe_name(name)}")
@@ -564,6 +820,8 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
             if m:
                 fields[k] = safe_name(m.group(1))
         target = destination(root, format_path(rule["destination"], fields), document_name(rule, subject, name, date, fields, derived if derived is not None else data))
+        if is_zip and derived is not None:
+            target = target.with_suffix(Path(member).suffix.lower())
         if mode == "email" and (signature := email_signature(msg)):
             for existing in target.parent.glob("*.eml"):
                 if existing.is_symlink() or not existing.is_file():
@@ -579,7 +837,7 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
             if existing is not None:
                 continue
         output = derived if derived is not None and (status != "no_password_required" or rule.get("decrypt_pdf")) else data
-        if fields["ext"] == ".pdf" and (not status or output is not data) and rule.get("optimize_pdf", True):
+        if target.suffix.lower() == ".pdf" and (not status or output is not data) and rule.get("optimize_pdf", True):
             output = optimize_pdf(output)
         if output != data:
             st, path, h = canonical_save(root, target, output, hashes, aliases, apply, original=data)
@@ -591,14 +849,28 @@ def process(root, raw, ms, rule, hashes, apply, passwords_only=False, aliases=No
         if entry:
             entry["path"] = str(path.relative_to(root))
     if issues or any(p["status"] in PASSWORD_PENDING for p in passwords):
-        return finish("review", "; ".join(issues) or "PDF password/decryption needs attention")
+        return finish("review", "; ".join(issues) or "Document password/decryption needs attention")
     if not records:
-        return finish("review", "no matching document")
+        return finish("skip" if content_rejected and content_rejected == len(parts) else "review", "no matching document")
     return finish("verified" if apply else "planned", action=action)
+
+def local_match(rule):
+    """Default to the document folder. Explicit regexes handle shared or historical layouts."""
+    if rule.get("archive_match"):
+        return rule["archive_match"]
+    if not rule.get("destination") or rule.get("mode", "attachments") != "attachments":
+        return None
+    folder = re.escape(rule["destination"])
+    folder = folder.replace(r"\{year\}", r"\d{4}").replace(r"\{ay\}", r"IN AY[^/]+")
+    if r"\{" in folder:
+        return None
+    return "^" + folder + r"/.*\.pdf$"
+
 
 def archive_passwords(root, cfg, apply, selected=None):
     """Inspect existing PDFs; match rules by private archive_match regex, not guessed filenames."""
-    rules = [(addr, r) for addr, a in cfg["accounts"].items() for r in a["rules"] if r.get("archive_match")]
+    rules = [(addr, {**r, "archive_match": pattern}) for addr, a in cfg["accounts"].items()
+             for r in a["rules"] if (pattern := local_match(r))]
     # One flat rule can apply to multiple accounts without making its local match ambiguous.
     if "rules" in cfg:
         rules = list({(r["name"], r["archive_match"]): (addr, r) for addr, r in rules}.values())
@@ -606,33 +878,99 @@ def archive_passwords(root, cfg, apply, selected=None):
     hashes = index_files(root) if apply else {}
     aliases = load_aliases(root)
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink() or path.suffix.lower() != ".pdf":
+        if not path.is_file() or path.is_symlink() or path.suffix.lower() not in {".pdf", ".zip"}:
             continue
         rel = path.relative_to(root).as_posix()
-        matching = [(addr, r) for addr, r in rules if matches(r["archive_match"], rel)]
+        is_zip = path.suffix.lower() == ".zip"
+        matching = [(addr, r) for addr, r in rules
+                    if (not is_zip or matches(r.get("include", r"(?!)"), path.name))
+                    and matches(r["archive_match"], str(Path(rel).with_suffix(".pdf")) if is_zip else rel)]
+        matching = [x for x in matching if x[0] == "local archive"] or matching
         addr, rule = matching[0] if len(matching) == 1 else ("", {})
         if selected and rule.get("name") not in selected:
             continue
         try:
             data = path.read_bytes()
-            status, secret = inspect_pdf(data, password_for(rule))
+            status, secret = zip_document(data, password_for(rule)) if is_zip else inspect_pdf(data, password_for(rule))
             if not status:
                 continue
             out = dict(file=rel, account=addr, rule=rule.get("name", "UNASSIGNED" if not matching else "AMBIGUOUS"), status=status)
             if apply and rule and secret is not None and (status != "no_password_required" or rule.get("decrypt_pdf")):
-                decoded = decrypt_pdf(data, secret)
+                name, decoded = secret if is_zip else (path.name, decrypt_pdf(data, secret))
                 if decoded is not None:
-                    st, target, h = canonical_save(root, path, optimize_pdf(decoded), hashes, aliases, True, original=data)
+                    target = path.with_suffix(Path(name).suffix.lower()) if is_zip else path
+                    if target.suffix.lower() == ".pdf" and rule.get("optimize_pdf", True):
+                        decoded = optimize_pdf(decoded)
+                    st, target, h = canonical_save(root, target, decoded, hashes, aliases, True, original=data)
                     out.update(status="decrypted", derivative=str(target.relative_to(root)), result=st, source_sha256=sha(data), canonical_sha256=h)
             yield out
         except (ValueError, OSError):
             yield dict(file=rel, account=addr, rule=rule.get("name", "UNASSIGNED"), status="inspection_failed")
+
+RULE_FIELDS = set("""
+name accounts senders subject query include exclude mode action destination filename naming
+captures name_labels default_label content_labels name_period_exclude pdf_text password
+password_env alternate_passwords decrypt_pdf optimize_pdf infer_extension archive_match
+""".split())
+
+
+def validate_rule(rule, local=False):
+    name = rule.get("name", "<unnamed>")
+    if extra := rule.keys() - RULE_FIELDS:
+        raise ValueError(f"unknown fields in {name}: {', '.join(sorted(extra))}")
+    if not rule.get("name"):
+        raise ValueError("rule name is required")
+    if not isinstance(rule.get("alternate_passwords", []), list):
+        raise ValueError(f"{name}: alternate_passwords must be a list")
+    for k in ("subject", "include", "exclude", "archive_match", "name_period_exclude"):
+        if k in rule and (rule[k] is not None or k in {"subject", "include"}):
+            try:
+                re.compile(rule[k], re.I)
+            except (TypeError, re.error):
+                raise ValueError(f"{name}: invalid {k} regex") from None
+    for k in ("captures", "name_labels", "content_labels"):
+        values = rule.get(k, {})
+        if not isinstance(values, dict):
+            raise ValueError(f"{name}: {k} must be a mapping")
+        for pattern in (values.values() if k == "captures" else values):
+            try:
+                compiled = re.compile(pattern, re.I)
+                if k == "captures" and not compiled.groups:
+                    raise ValueError(f"{name}: capture regex must have a group")
+            except (TypeError, re.error):
+                raise ValueError(f"{name}: invalid {k} regex") from None
+    if local:
+        if not rule.get("archive_match"):
+            raise ValueError(f"{name}: local rule needs archive_match")
+        return
+    senders = rule.get("senders")
+    if not isinstance(senders, list) or not senders or not all(isinstance(v, str) and "@" in v for v in senders):
+        raise ValueError(f"{name}: senders must be a nonempty list of email addresses")
+    action, mode = rule.get("action", "keep"), rule.get("mode", "attachments")
+    if action not in ACTIONS or mode not in {"attachments", "email", "discard"}:
+        raise ValueError(f"{name}: invalid action or mode")
+    if mode == "discard" and action not in {"archive", "trash"}:
+        raise ValueError(f"{name}: discard requires explicit archive or trash")
+    if mode != "discard" and action not in {"skip", "review"} and not rule.get("destination"):
+        raise ValueError(f"{name}: destination is required")
+    if rule.get("naming") not in {None, "month", "report-date", "range"}:
+        raise ValueError(f"{name}: invalid naming")
+    if not isinstance(rule.get("pdf_text", []), list):
+        raise ValueError(f"{name}: pdf_text must be a list")
+    for pattern in rule.get("pdf_text", []):
+        try:
+            re.compile(pattern, re.I)
+        except (TypeError, re.error):
+            raise ValueError(f"{name}: invalid pdf_text regex") from None
+
 
 def load_config(path):
     try:
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         raise ValueError("Cannot read/parse private YAML configuration") from None
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("accounts"), dict) or not cfg.get("root"):
+        raise ValueError("config needs root and accounts")
     if "rules" in cfg:
         defaults = cfg.get("defaults", {})
         if not isinstance(defaults, dict) or {"name", "accounts", "senders"} & defaults.keys():
@@ -653,16 +991,20 @@ def load_config(path):
             names.add(rule["name"])
             for address in selected:
                 accounts[address]["rules"].append(rule.copy())
-    for address, account in cfg["accounts"].items():
-        for r in account["rules"]:
-            if not isinstance(r.get("alternate_passwords", []), list):
-                raise ValueError("alternate_passwords must be a YAML list")
-            if not r.get("senders") or r.get("action", "keep") not in ACTIONS:
-                raise ValueError(f"invalid rule: {r.get('name')}")
-            if r.get("mode", "attachments") not in {"attachments", "email", "discard"}:
-                raise ValueError(f"invalid mode: {r.get('name')}")
-            if r.get("mode") == "discard" and r.get("action") not in {"archive", "trash"}:
-                raise ValueError("discard requires explicit archive or trash")
+    for account in cfg["accounts"].values():
+        for rule in account["rules"]:
+            validate_rule(rule)
+    for rule in cfg.get("archive_rules", []):
+        validate_rule(rule, local=True)
+    names = set()
+    for item in cfg.get("expected", []):
+        if item["name"] in names or item.get("frequency", "monthly") not in {"monthly", "quarterly", "annual"}:
+            raise ValueError("invalid or duplicate expected issuer")
+        names.add(item["name"])
+        dt.date.fromisoformat(item["start"] + "-01")
+        re.compile(item["match"])
+        if not {"year", "month"} <= re.compile(item.get("text_match", item["match"])).groupindex.keys() or item.get("grace_days", 7) < 0:
+            raise ValueError("expected match requires named year/month groups and nonnegative grace")
     return cfg
 
 def new_run_report() -> Path:
@@ -684,21 +1026,32 @@ def backfill_index(root, cfg, args):
         if args.account and address not in args.account:
             continue
         for source in account.get("archives", []):
+            source = (index.parent / Path(source).expanduser()).resolve()
             if source in owners:
                 raise ValueError("archive source assigned twice")
             owners[source] = (address, [r for r in account["rules"] if not args.rule or r["name"] in args.rule])
     if not owners:
         raise ValueError("no archive sources configured")
-    hashes, aliases = index_files(root), load_aliases(root)
+    state = open_state() if not args.passwords_only else None
+    if state and getattr(args, "refresh", False):
+        with state:
+            state.execute("DELETE FROM file_cache WHERE root=?", (str(root),))
+    hashes, aliases = index_files(root, state), load_aliases(root)
     report = new_run_report() if args.apply else None
     counts, files, failures = {}, {}, 0
     cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)).isoformat()
     with sqlite3.connect(index.as_uri() + "?immutable=1", uri=True) as db:
-        sources = list(db.execute("SELECT id,path,status FROM sources"))
-        for sid, source, status in sources:
-            if source not in owners:
+        source_fields = {r[1] for r in db.execute("PRAGMA table_info(sources)")}
+        fields = ["id", "path", "status", *[k if k in source_fields else "NULL" for k in ("size", "fingerprint")]]
+        sources = list(db.execute("SELECT " + ",".join(fields) + " FROM sources"))
+        indexed = {(index.parent / source).resolve() for _, source, _, _, _ in sources}
+        if missing := owners.keys() - indexed:
+            raise ValueError("configured archives missing from index: " + ", ".join(map(str, sorted(missing))))
+        for sid, source, status, indexed_size, indexed_fingerprint in sources:
+            path = (index.parent / source).resolve()
+            if path not in owners:
                 continue
-            address, rules = owners[source]
+            address, rules = owners[path]
             if not rules:
                 continue
             if status != "complete":
@@ -707,11 +1060,23 @@ def backfill_index(root, cfg, args):
             for rule in rules:
                 for sender in rule["senders"]:
                     by_sender.setdefault(sender.lower(), []).append(rule)
-            path = (index.parent / source).resolve()
-            if not path.is_relative_to(index.parent) or not path.is_file():
-                raise ValueError(f"invalid archive source: {source}")
+            if not path.is_file() or indexed_size is not None and path.stat().st_size != indexed_size:
+                raise ValueError(f"archive missing or changed since indexing: {source}")
+            if indexed_fingerprint:
+                # mailindex.py fingerprints size and boundary MiBs. Verify against the indexed source.
+                digest = hashlib.sha256(str(indexed_size).encode())
+                with path.open("rb") as f:
+                    digest.update(f.read(min(indexed_size, 1 << 20)))
+                    if indexed_size > 1 << 20:
+                        f.seek(indexed_size - (1 << 20))
+                        digest.update(f.read(1 << 20))
+                if digest.hexdigest() != indexed_fingerprint:
+                    raise ValueError(f"archive changed since indexing: {source}")
             log(f"{source}: scanning indexed headers", quiet=args.quiet)
-            matched = 0
+            matched = skipped = 0
+            source_key = "mbox:" + str(path)
+            # The source ID and byte offsets are stable only for a matching indexed file.
+            source_stamp = indexed_fingerprint or str(path.stat().st_mtime_ns)
             with path.open("rb") as mbox:
                 for ident, date, sender, subject, offset, length in db.execute(
                     "SELECT id,date_utc,sender,subject,byte_offset,byte_length FROM messages WHERE source_id=? ORDER BY id", (sid,)
@@ -723,6 +1088,10 @@ def backfill_index(root, cfg, args):
                         continue
                     if args.limit and matched >= args.limit:
                         break
+                    fingerprint = sha((source_stamp + rule_fingerprint(candidates, args)).encode()) if state else ""
+                    if state and not getattr(args, "refresh", False) and cached_message(state, root, source_key, str(ident), fingerprint, hashes, aliases):
+                        skipped += 1
+                        continue
                     matched += 1
                     mbox.seek(offset)
                     raw = mbox.read(length)
@@ -736,10 +1105,14 @@ def backfill_index(root, cfg, args):
                             if result is not None:
                                 break
                         if result is None:
+                            if state and args.apply:
+                                remember_message(state, root, source_key, str(ident), fingerprint, {"status": "unmatched"})
                             continue
                     except Exception as e:
                         failures += 1
                         result = dict(status="error", reason=str(e)[:200], files=[])
+                    if state and args.apply:
+                        remember_message(state, root, source_key, str(ident), fingerprint, result)
                     counts[result["status"]] = counts.get(result["status"], 0) + 1
                     for f in result.get("files", []):
                         files[f["status"]] = files.get(f["status"], 0) + 1
@@ -754,7 +1127,11 @@ def backfill_index(root, cfg, args):
                         else:
                             for message in text_result(row):
                                 print(message, flush=True)
-            log(f"{source}: {matched} candidate messages", quiet=args.quiet)
+            if skipped:
+                counts["cached"] = counts.get("cached", 0) + skipped
+            log(f"{source}: {matched} candidate messages, {skipped} cached", quiet=args.quiet)
+    if state:
+        state.close()
     summary = json.dumps(dict(summary=counts, files=files, errors=failures))
     print(summary, flush=True)
     if report:
@@ -764,18 +1141,80 @@ def backfill_index(root, cfg, args):
     return int(bool(failures))
 
 
+def existing_documents(root, result):
+    """Every selected document must exist and match its recorded hash."""
+    files = result.get("files", [])
+    return bool(files) and result["status"] == "planned" and all(
+        f["status"] == "duplicate" and (root / f["path"]).is_file()
+        and file_sha(root / f["path"]) == f["sha256"] for f in files
+    )
+
+
+def backfill_labels(root, cfg, args):
+    """Use recorded Gmail IDs only when every archived attachment still resolves to a file."""
+    hashes, aliases = index_files(root), load_aliases(root)
+    evidence, unavailable = {}, {}
+    def check(account, ident, digests):
+        if not account or not re.fullmatch(r"[0-9a-f]+", str(ident)) or not digests:
+            return
+        if all(h in hashes or resolve_alias(h, hashes, aliases)[1] is not None for h in digests):
+            evidence.setdefault(account, set()).add(ident)
+    for path in STATE.joinpath("runs").glob("*.jsonl"):
+        for line in path.open(encoding="utf-8"):
+            row = json.loads(line)
+            if row.get("status") == "verified" and not row.get("source"):
+                check(row.get("account"), row.get("id"), [f.get("sha256") for f in row.get("files", [])])
+            elif row.get("status") == "missing_gmail":
+                unavailable.setdefault(row["account"], set()).add(row["id"])
+    report = new_run_report() if args.apply else None
+    failures = 0
+    for addr, account in cfg["accounts"].items():
+        if args.account and addr not in args.account:
+            continue
+        g = Gmail(addr, account)
+        label = g.label_id()
+        before = g.labeled_ids(label) if label else set()
+        # Gmail may no longer contain some historical IDs; verify batch results.
+        known_missing = unavailable.get(addr, set()) - before
+        ids = sorted(evidence.get(addr, set()) - before - known_missing)
+        print(f"{addr}: {len(evidence.get(addr, set()))} verified historical IDs; {len(ids)} need label; {len(known_missing)} unavailable", file=sys.stderr if args.format == "jsonl" else sys.stdout, flush=True)
+        if args.apply and ids:
+            confirmed = g.label_archived(ids)
+            missing = set(ids) - confirmed
+            gone = set()
+            for ident in missing:
+                try:
+                    g.call(["users", "messages", "get"], {"userId": "me", "id": ident, "format": "minimal"})
+                except GmailError as exc:
+                    if exc.status == 404:
+                        gone.add(ident)
+            failures += len(missing - gone)
+            print(f"{addr}: {len(confirmed)} newly labeled; {len(gone)} unavailable; {len(missing-gone)} not confirmed", file=sys.stderr if args.format == "jsonl" else sys.stdout, flush=True)
+            with report.open("a", encoding="utf-8") as f:
+                for ident in ids:
+                    status = "labeled" if ident in confirmed else "missing_gmail" if ident in gone else "unconfirmed"
+                    f.write(json.dumps(dict(account=addr, id=ident, status=status)) + "\n")
+    return int(bool(failures))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--account", action="append")
-    parser.add_argument("--mail-index", type=Path, help="backfill local indexed MBOXes instead of Gmail")
+    parser.add_argument("--mail-index", type=Path, nargs="?", const=Path("."), help="backfill indexed MBOXes; defaults to configured mail_dir/mail-index.sqlite")
+    parser.add_argument("--label-backfill", action="store_true", help="label previously verified Gmail documents; --all also scans unmatched live mail, --apply adds the label only")
+    parser.add_argument("--completeness", action="store_true", help="check expected issuer periods; --apply updates retrieval queue")
+    parser.add_argument("--queue", action="store_true", help="list open retrieval items; --all includes resolved")
+    parser.add_argument("--resolve", metavar="KEY", help="mark a queue item resolved")
+    parser.add_argument("--reopen", metavar="KEY", help="reopen a queue item")
+    parser.add_argument("--refresh", action="store_true", help="recheck cached messages and file hashes")
     parser.add_argument("--days", type=int, default=14)
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--rule", action="append")
     parser.add_argument("--jobs", type=int, default=8)
-    parser.add_argument("--passwords-only", action="store_true", help="report encrypted PDFs in matching mail without filing or mail actions")
-    parser.add_argument("--archived-passwords", action="store_true", help="inspect existing PDFs; --apply replaces encrypted files with verified readable copies")
+    parser.add_argument("--passwords-only", action="store_true", help="report encrypted documents in matching mail without filing or mail actions")
+    parser.add_argument("--archived-passwords", action="store_true", help="inspect existing PDFs and ZIPs; --apply replaces encrypted files with verified readable copies")
     parser.add_argument("--format", choices=["text", "jsonl"], default="text", help="human-readable text or machine-readable JSONL")
     parser.add_argument("--quiet", action="store_true", help="only print aggregate counts and warnings; details in private run log")
     parser.add_argument("--apply", action="store_true", help="write files and manifest")
@@ -795,14 +1234,45 @@ def main():
     root = Path(cfg["root"]).expanduser().resolve()
     if not root.is_dir():
         parser.error("configured archive root does not exist")
+    if a.rule and set(a.rule) - {r["name"] for v in cfg["accounts"].values() for r in v["rules"]} - {r["name"] for r in cfg.get("archive_rules", [])}:
+        parser.error("unknown rule")
+    if a.queue or a.resolve or a.reopen or a.completeness:
+        if sum(bool(x) for x in (a.queue, a.resolve, a.reopen, a.completeness)) != 1 or a.mail_index or a.label_backfill or a.mail_actions or a.archived_passwords or a.passwords_only:
+            parser.error("select one queue/completeness mode")
+        with open_state() as state:
+            if a.resolve or a.reopen:
+                if not resolve_item(state, root, a.resolve or a.reopen, "resolved" if a.resolve else "open"):
+                    parser.error("unknown queue key")
+                return 0
+            rows = completeness(root, cfg, state if a.apply else None) if a.completeness else queue_rows(state, root, a.all)
+            for row in rows:
+                if a.format == "jsonl":
+                    print(json.dumps(row, ensure_ascii=False))
+                elif a.completeness:
+                    print(f"{row['issuer']}: {row['present']}/{row['expected']} {row['frequency']} ({row['period_type']}); missing: {', '.join(row['missing']) or 'none'}")
+                else:
+                    print(f"{row['state']:<9} {row['key']} | {row.get('date', row.get('period', ''))} | {row.get('subject') or row.get('reason', '')}")
+                    if row.get("url"):
+                        print(f"          {row['url']} | {row.get('reason', '')}")
+        return 0
+    if a.label_backfill:
+        if a.mail_index or a.mail_actions or a.passwords_only or a.archived_passwords or a.rule or a.limit:
+            parser.error("label-backfill is incompatible with other modes, rule or limit")
+        evidence_result = backfill_labels(root, cfg, a)
+        if not a.all:
+            return evidence_result
+    else:
+        evidence_result = 0
     if a.mail_index:
+        if a.mail_index == Path("."):
+            a.mail_index = Path(cfg.get("mail_dir", "~/Documents/Mail")).expanduser() / "mail-index.sqlite"
         if a.mail_actions or a.archived_passwords:
             parser.error("mail-index is incompatible with mail actions or archived-passwords")
         return backfill_index(root, cfg, a)
     if a.archived_passwords:
         counts = {}
         report = new_run_report() if a.apply else None
-        log(f"Scanning archived PDFs in {root}", quiet=a.quiet)
+        log(f"Scanning archived PDFs and ZIPs in {root}", quiet=a.quiet)
         for row in archive_passwords(root, cfg, a.apply, a.rule):
             counts[row["status"]] = counts.get(row["status"], 0) + 1
             if report:
@@ -812,15 +1282,19 @@ def main():
                 print(json.dumps(row, ensure_ascii=False), flush=True)
             elif not a.quiet:
                 print(f"{status_label(row['status']):<24} {row['rule']:<28} {row['file']}", flush=True)
-        print(json.dumps(dict(summary=counts)) if a.format == "jsonl" else "PDFs: " + "; ".join(f"{n} {k.replace('_', ' ')}" for k,n in counts.items()), flush=True)
+        print(json.dumps(dict(summary=counts)) if a.format == "jsonl" else "Documents: " + "; ".join(f"{n} {k.replace('_', ' ')}" for k,n in counts.items()), flush=True)
         if report:
             with report.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(dict(summary=counts)) + "\n")
             print(f"mail-archive: details: {report}", file=sys.stderr, flush=True)
         return int(bool(counts.get("inspection_failed")))
-    log(f"{'Apply' if a.apply else 'Dry run'}: {'all matching mail' if a.all else f'past {a.days} days'}; {'with' if a.mail_actions else 'without'} email actions", quiet=a.quiet)
+    log(f"{'Apply' if a.apply else 'Dry run'}: {'all matching mail' if a.all else f'past {a.days} days'}; {'label only' if a.label_backfill else 'with email actions' if a.mail_actions else 'without email actions'}", quiet=a.quiet)
     log("Indexing existing documents", quiet=a.quiet or a.passwords_only)
-    hashes = {} if a.passwords_only else index_files(root)
+    state = open_state() if not a.passwords_only and not a.label_backfill else None
+    if state and a.refresh:
+        with state:
+            state.execute("DELETE FROM file_cache WHERE root=?", (str(root),))
+    hashes = {} if a.passwords_only else index_files(root, state)
     aliases = load_aliases(root)
     counts = {}
     password_counts = {}
@@ -834,12 +1308,12 @@ def main():
         report = new_run_report()
         # Local pre-action audit survives interruption between verification and Gmail changes.
         STATE.mkdir(parents=True, exist_ok=True)
-        dbpath = STATE / "mail-archive.sqlite"
-        db = sqlite3.connect(dbpath)
-        db.execute("CREATE TABLE IF NOT EXISTS events (time TEXT, account TEXT, message TEXT, rule TEXT, result TEXT)")
-        db.commit()
+        db = state or open_state()
     for addr, account in cfg["accounts"].items():
         if a.account and addr not in a.account:
+            continue
+        rules = [r for r in account["rules"] if not a.rule or r["name"] in a.rule]
+        if not rules:
             continue
         try:
             g = Gmail(addr, account)
@@ -849,16 +1323,24 @@ def main():
             if not a.quiet:
                 print(f"account failed: {addr}", flush=True)
             continue
-        rules = [r for r in account["rules"] if not a.rule or r["name"] in a.rule]
         log(f"{addr}: searching {len(rules)} rules", quiet=a.quiet)
         prefix = "in:anywhere -in:spam " + ("" if a.all else f"newer_than:{a.days}d ")
-        ids, errors = collect_candidates(g, rules, prefix, a.jobs)
+        if a.label_backfill:
+            prefix += "-label:mail-archived "
+        ids, errors = collect_candidates(g, rules, prefix, a.jobs, attachments_only=a.label_backfill)
         for names in errors:
             failures += 1
             print("error[mail-archive]: 🔴 Gmail query failed for a configured rule", file=sys.stderr, flush=True)
             log(f"query failed: {addr} / {', '.join(names)}", quiet=a.quiet)
         log(f"{addr}: {len(ids)} candidates", quiet=a.quiet)
-        selected = list(ids.items())[:a.limit]
+        fingerprints = {i: rule_fingerprint(rs, a) for i, rs in ids.items()} if state else {}
+        selected = [(i, rs) for i, rs in ids.items()
+                    if not state or a.refresh or not cached_message(state, root, addr, i, fingerprints[i], hashes, aliases)]
+        skipped = len(ids) - len(selected)
+        if skipped:
+            counts["cached"] = counts.get("cached", 0) + skipped
+            log(f"{addr}: skipped {skipped} unchanged messages", quiet=a.quiet)
+        selected = selected[:a.limit]
         def fetch(item):
             try:
                 return g.get(item[0])
@@ -882,17 +1364,33 @@ def main():
                 raw, labels, ms = retrieved
                 for r in candidate_rules:
                     rule_name = r["name"]
-                    result = process(root, raw, ms, r, hashes, a.apply, a.passwords_only, aliases)
+                    result = process(root, raw, ms, r, hashes.copy() if a.label_backfill else hashes,
+                                     a.apply and not a.label_backfill, a.passwords_only,
+                                     aliases.copy() if a.label_backfill else aliases)
                     if result is not None:
                         break
                 if result is None:
+                    if state and a.apply:
+                        remember_message(state, root, addr, i, fingerprints[i], {"status": "unmatched"})
                     continue
+                if a.label_backfill:
+                    if not existing_documents(root, result):
+                        continue
+                    result["status"] = "verified" if a.apply else "planned"
                 desired = result["action"]
                 # Record verification before touching Gmail. Failed or partial saves never trigger actions.
                 result["mail_action"] = "unchanged"
                 if db:
                     db.execute("INSERT INTO events VALUES (?,?,?,?,?)", (dt.datetime.now(dt.timezone.utc).isoformat(), addr, i, rule_name, json.dumps(result)))
                     db.commit()
+                if (a.mail_actions or a.label_backfill and a.apply) and result["status"] == "verified" and result["files"]:
+                    label = g.label_id(create=True)
+                    if label not in labels:
+                        changed = g.call(["users", "messages", "modify"], {"userId": "me", "id": i}, {"addLabelIds": [label]})
+                        if label not in changed.get("labelIds", []):
+                            raise ValueError("archived label not confirmed by Gmail")
+                    result["archived_label"] = True
+                    mail_counts["labeled"] = mail_counts.get("labeled", 0) + 1
                 if a.mail_actions and result["status"] in {"verified", "explicit_discard"} and desired in {"archive", "trash"}:
                     if desired != "trash" or a.allow_trash:
                         result["mail_action"] = g.action(i, desired, labels)
@@ -903,20 +1401,34 @@ def main():
                         db.commit()
             except Exception as e:
                 failures += 1
-                result = dict(status="error", reason=str(e)[:200], files=[], mail_action="unchanged")
+                result = dict(result or {}, status="error", reason=str(e)[:200])
+                result.setdefault("files", [])
+                result.setdefault("mail_action", "unchanged")
                 if a.quiet:
                     print("error[mail-archive]: 🔴 document or Gmail action failed; see private run log", flush=True)
+            if state and a.apply:
+                key = "mail:" + addr + ":" + i
+                if result["status"] == "review":
+                    result["notification"] = r.get("action") == "review"
+                    fresh = queue_item(state, root, key, "notification" if result["notification"] else "review",
+                                       dict(account=addr, id=i, rule=rule_name, date=result.get("date"),
+                                            subject=result.get("subject"), reason=result.get("reason", "manual retrieval required")))
+                    if not fresh:
+                        result["status"] = "queued"
+                elif result["status"] == "verified":
+                    resolve_item(state, root, key, "found")
+                remember_message(state, root, addr, i, fingerprints[i], {**result, "status": "review"} if result["status"] == "queued" else result)
             counts[result["status"]] = counts.get(result["status"], 0) + 1
             for p in result.get("passwords", []):
                 password_counts[p["status"]] = password_counts.get(p["status"], 0) + 1
-                pending += p["status"] in PASSWORD_PENDING
+                pending += p["status"] in PASSWORD_PENDING and result["status"] != "queued"
             for f in result.get("files", []):
                 file_counts[f["status"]] = file_counts.get(f["status"], 0) + 1
             if "mail_action" in result:
                 mail_counts[result["mail_action"]] = mail_counts.get(result["mail_action"], 0) + 1
             row = dict(account=addr, id=i, rule=rule_name, **result)
             line = json.dumps(row, ensure_ascii=False)
-            if not a.quiet and (not a.passwords_only or result.get("passwords") or result["status"] in {"error", "review"}):
+            if not a.quiet and result["status"] != "queued" and (not a.passwords_only or result.get("passwords") or result["status"] in {"error", "review"}):
                 if a.format == "jsonl":
                     print(line, flush=True)
                 else:
@@ -930,14 +1442,29 @@ def main():
     if report:
         with report.open("a", encoding="utf-8") as f:
             f.write(summary + "\n")
+    if state and a.apply and not a.rule and not a.account and cfg.get("expected"):
+        gaps = list(completeness(root, cfg, state))
+        open_count = sum(1 for _ in queue_rows(state, root))
+        log(f"Retrieval queue: {open_count} open items ({sum(len(r['missing']) for r in gaps)} expected-period gaps); see --queue", quiet=a.quiet)
     if db:
         db.close()
+    elif state:
+        state.close()
     if pending or counts.get("review"):
-        print(f"warning[mail-archive]: {pending} PDFs need password/decryption; {counts.get('review', 0)} messages need review. See private run log." if report else f"warning[mail-archive]: {pending} PDFs need password/decryption; {counts.get('review', 0)} messages need review. See scan output.", file=sys.stderr, flush=True)
+        print(f"warning[mail-archive]: {pending} documents need password/decryption; {counts.get('review', 0)} messages need review. See private run log." if report else f"warning[mail-archive]: {pending} documents need password/decryption; {counts.get('review', 0)} messages need review. See scan output.", file=sys.stderr, flush=True)
     if report:
         print(f"mail-archive: details: {report}", file=sys.stderr, flush=True)
-    return int(bool(failures))
+    return int(bool(failures or evidence_result))
 
 if __name__ == "__main__":
+    if sys.platform != "win32" and any(arg in sys.argv for arg in ("--apply", "--refresh", "--resolve", "--reopen")):
+        import fcntl
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (STATE / "run.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit("mail-archive: another write run is active")
+            raise SystemExit(main())
     raise SystemExit(main())
 
