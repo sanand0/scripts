@@ -97,7 +97,10 @@ abbr --add temperature-gpu 'nvidia-smi --query-gpu=temperature.gpu --format=csv,
 abbr --add mic-volume 'wpctl set-volume @DEFAULT_AUDIO_SOURCE@'
 
 # 7zz is a faster, better 7z (installed via mise use -g github:ip7z/7zip)
-abbr --add 7z 7zz
+# abbr --add 7z 7zz
+# But prefer .tar.zstd for speed and compression
+abbr --add 7z 'tar -I "zstd -19 -T4" -cvaf'
+abbr --add zstd 'zstd -19 -T4'
 
 # gridcraft is a clean-room implementation of Excel
 abbr --add excel gridcraft
