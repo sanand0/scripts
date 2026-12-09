@@ -432,6 +432,12 @@ claude plugin marketplace add keshavatearth/for-your-eyes
 claude plugin install for-your-eyes@keshav-mods
 ```
 
+## Mic Feed
+
+[Mic Feed](../micfeed) uses the desktop's existing PipeWire and WirePlumber setup. A sharing command starts the transient `micfeed.service` user unit and sets **Mic Feed** as the default microphone. In Meet or Teams, select **System Default** for the microphone. Choose your speaker or headphones in **GNOME Settings → Sound → Output**. Mic Feed follows that choice.
+
+WirePlumber remembers the selected input and output in `~/.local/state/wireplumber/default-nodes`. On graphene, the saved defaults are **Mic Feed** and **AB13X USB Audio**. After rebooting, run the sharing command you need to start the service again.
+
 ## Android debugging (ADB)
 
 ```bash

@@ -3,8 +3,10 @@
 # Inputs: title, meet, audio, caption, timezone, duration. Values are passed in $argv.
 # Locks serialize palette runs with the same lock name. Dependencies are space-separated.
 # Legacy rows: Label | terminal/background | working directory | trusted Bash code.
-Connect phone audio to mic	background	~	micfeed phone on	mic-phone-on	graphene		mic-routing	micfeed
-Disconnect phone audio from mic	background	~	micfeed phone off	mic-phone-off	graphene		mic-routing	micfeed
+Share Bluetooth phone audio both ways	background	~	micfeed phone on	mic-phone-on	graphene		mic-routing	micfeed
+Stop sharing Bluetooth phone audio	background	~	micfeed phone off	mic-phone-off	graphene		mic-routing	micfeed
+Send phone playback to Mic Feed	background	~	micfeed phone in	mic-phone-in	graphene		mic-routing	micfeed
+Send computer playback to phone mic	background	~	micfeed phone out	mic-phone-out	graphene		mic-routing	micfeed
 Share computer audio through mic	background	~	micfeed system on	mic-system-on	graphene		mic-routing	micfeed
 Stop sharing computer audio through mic	background	~	micfeed system off	mic-system-off	graphene		mic-routing	micfeed
 Show microphone sharing status	result	~	micfeed	mic-status	graphene			micfeed

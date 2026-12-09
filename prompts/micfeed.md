@@ -1,9 +1,65 @@
 # phoneaudio
 
+## Extend to audio / speakers, 09 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+`micfeed phone on` should connect system audio to phone mic.
+`micfeed phone in` should just connect the phone output (speaker) to my system mic feed, so people on Google Meet can hear what they phone is saying, but the phone's mic can't hear what the system speakers (Google Meet participants) are saying.
+`micfeed phone out` should do the converse, i.e. phone mic can hear (and record) but what the phone speakers say are not audible on my system.
+`micfeed phone off` should disconnect both. `micfeed phone on` should enable both.
+`in` disables `out` and vice versa. So, `micfeed phone on` followed by `micfeed phone out` is the same as `micfeed phone off` and `micfeed phone out` - it's like each command is the equivalent of a reset followed by the action (but implement effeciently.)
+
+---
+
+I ran `micfeed phone on` and connected my phone via bluetooth and it's playing music. Google Meet seems to hear it but my USB headphones can't hear a thing.
+Also, there are multiple sound outputs: micfeed_phone_* and pw-loopback-* - what are these, can we get rid of what's not needed, and how do I use what's remaining?
+
+---
+
+Keep in mind that:
+
+- I might be using different headphones, or even bluetooth headphones later. `micfeed` should work seamlessly irrespective.
+- `micfeed` should update the mic that acts as the system default - so that Google Meet, Teams, etc. pick it up automatically. I think it's currently set to Mic Feed at the moment.
+- Similarly, it should update the default speaker. I might change the speaker across devices via the Gnome settings and micfeed should adjust. Is that possible and easy? If so, do that.
+
+---
+
+If this required any permanent config change that needs documentation in setup/linux.md, do so.
+
+---
+
+What is being played from my speaker? That is on Google Meet the audio that is coming out is not reaching my phone but the reverse seems to be happening fine. Can you investigate that?
+
+---
+
+Phone calls is enabled for graphene. I'll do one thing. I've turned on my Dot (called Maya) and you can talk to it and give it instructions. Let's see if it's able to hear you.
+
+---
+
+Dot was able to hear it!
+
+---
+
+Try saying something else to Maya. Let me know if there's a small native CLI that I can use to send speech to the phone.
+
+---
+
+Are you sure Google Meet's speaker will be routed to Dot as well?
+
+---
+
+How can I improve the quality of speech of spd-say on my system?
+
+<!-- codex resume 01a258c9-e6d3-75d2-b740-b6b51766bd46 -->
+
 ## Convert to micfeed and handle system audio, 04 Dec 2026
 
 <!--
-cd $PWD
+cd ~/code/scripts
 codex --model gpt-6.2-sol --config model_reasoning_effort=medium
 -->
 
