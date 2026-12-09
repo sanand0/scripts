@@ -7,6 +7,7 @@
 
 Examples:
     meetcall --scan --days 7 --dry-run
+    meetcall --scan --days 14 --list-pending | jaq '.[].label'
     meetcall TDS --keep
     meetcall TDS --dry-run
     meetcall Innovation --date 'last Wednesday' --chat messages.txt
@@ -20,6 +21,7 @@ stop before searching more calendars/accounts. --date is a local calendar day;
 --before excludes that day, --after excludes that day. Future/ongoing calls are excluded.
 --scan checks all calendars for recordings without completed local transcripts;
 --days defaults to 7. Explicit --date/--after override that default window.
+--list-pending emits labels and argv for selecting one exact recording.
 Speaker context comes from --transcript, an attached Google Docs transcript,
 matching local Meet captions, or embedded speech captions, in that order.
 Local captions are searched in ~/Downloads and
@@ -431,7 +433,8 @@ def note_path(event: dict, out_dir: Path) -> Path:
 
 def meeting_label(event: dict) -> str:
     start = datetime.fromisoformat(event['start']['dateTime']).strftime('%Y-%m-%d %H:%M %Z')
-    return f"{start} | {' '.join(event['summary'].split())} [{event['_account']}]"
+    title = ' '.join((event.get('summary') or 'Meeting').split())
+    return f"{start} | {title} [{event['_account']}]"
 
 
 def scaffold_note(note: Path, title: str, prompt: str | None = None) -> None:
@@ -560,6 +563,8 @@ def main(
     describe: bool = typer.Option(False, help='Print the CLI contract as JSON.'),
     chat_file: Annotated[Path | None, typer.Option('--chat', exists=True, dir_okay=False, readable=True, help='Use local chat messages instead of downloading chat.')] = None,
     scan: Annotated[bool, typer.Option('--scan', help='Process recordings without completed local transcripts across all calendars.')] = False,
+    list_pending: Annotated[bool, typer.Option('--list-pending', help='With --scan, emit JSON choices without processing recordings.')] = False,
+    event_id: Annotated[str | None, typer.Option('--event-id', help='Select an exact recording from --list-pending. Requires --date and --account.')] = None,
     days: Annotated[int, typer.Option(min=1, help='Scan lookback in days; --date or --after overrides it.')] = 7,
     limit: Annotated[int | None, typer.Option('--limit', '-n', min=1, help='Maximum pending meetings to process with --scan.')] = None,
     transcript_file: Annotated[Path | None, typer.Option('--transcript', exists=True, dir_okay=False, readable=True, help='Use a local UTF-8 transcript for speaker context, overriding Google Docs and automatic caption lookup.')] = None,
@@ -568,7 +573,11 @@ def main(
     if describe:
         typer.echo(json.dumps({'phrase': 'case-insensitive exact date-prefixed name, then substring; latest completed occurrence in first matching calendar', 'scan': 'all calendars; only recordings without completed local transcripts; skip duplicate Drive recordings', 'days': 'scan lookback, default 7', 'limit': 'maximum pending scan meetings', 'date': 'local day, flexible dates', 'before': 'exclusive local day', 'after': 'exclusive local day', 'account': 'repeatable email', 'chat': 'local UTF-8 file; overrides downloaded chat and replaces the note Chat section', 'transcript': 'local UTF-8 file; overrides Google Docs and automatic caption lookup for speaker context; without a recording, saves the supplied transcript', 'speaker_context_sources': ['--transcript', 'Google Docs transcript', 'matching local Meet captions', 'embedded recording captions'], 'keep': 'keep Drive files downloaded during this run in ~/Downloads', 'dry_run': 'no downloads, model calls, or note writes', 'status': 'human-readable; scan lists all pending meetings before processing', 'outputs': ['YYYY-MM-DD Title.opus', 'YYYY-MM-DD Title.md']}))
         return
-    if not scan and not phrase.strip():
+    if list_pending and not scan:
+        raise ValueError('--list-pending requires --scan.')
+    if event_id and (scan or not date or len(account) != 1):
+        raise ValueError('--event-id requires --date and exactly one --account, without --scan.')
+    if not scan and not event_id and not phrase.strip():
         raise ValueError('Provide a meeting phrase. Example: meetcall TDS --dry-run')
     if scan and (chat_file or transcript_file):
         raise ValueError('--chat and --transcript supply one meeting; use them without --scan.')
@@ -581,12 +590,22 @@ def main(
     if transcript_file and not local_transcript:
         raise ValueError(f'Transcript file is empty: {transcript_file}')
     low, high = bounds(date, before, after, datetime.now().astimezone())
-    event = None if scan else choose(search(phrase.strip(), low, high, account), phrase.strip())
     if scan:
         if not (date or after):
             low = max(low, high - timedelta(days=days))
         pending = pending_meetings(search(phrase.strip(), low, high, account, all_calendars=True), out_dir)
         selected = pending[:limit] if limit else pending
+        if list_pending:
+            choices = [
+                {'label': meeting_label(event), 'args': [
+                    '--event-id=' + event['id'], '--date=' + datetime.fromisoformat(
+                        event['start']['dateTime']).astimezone().date().isoformat(),
+                    '--account=' + event['_account'],
+                ]}
+                for event in selected
+            ]
+            typer.echo(json.dumps(choices, ensure_ascii=False))
+            return
         if not pending:
             typer.echo('No pending meetings.')
             return
@@ -600,6 +619,15 @@ def main(
             sys.stdout.flush()
             process_meeting(event, input_dir, out_dir, dry_run, keep=keep)
         return
+    if event_id:
+        candidates = search('', low, high, account, all_calendars=True)
+        event = next((row for row in candidates if row['id'] == event_id and any(
+            entry.get('mimeType', '').startswith(('video/', 'audio/')) for entry in row.get('attachments', [])
+        )), None)
+        if event is None:
+            raise ValueError('The selected Meet recording is no longer available.')
+    else:
+        event = choose(search(phrase.strip(), low, high, account), phrase.strip())
     process_meeting(event, input_dir, out_dir, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
 
 

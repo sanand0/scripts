@@ -588,6 +588,10 @@ gsettings set org.gnome.shell.extensions.dash-to-dock app-hotkey-10 "[]"
 gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[]"
 dconf reset -f /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/
 dconf load /org/gnome/settings-daemon/plugins/media-keys/ < ~/code/scripts/setup/media-keys.dconf
+# Ctrl+Alt+J opens the command palette directly. To add it to an existing setup,
+# use Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts.
+# Name it Command Palette and set the command to /home/sanand/code/scripts/rofi-picker c.
+# The palette needs GNOME Terminal, Fish, Rofi, xclip, notify-send, and Zenity.
 # Rofi project/file terminal actions need one VS Code *user* keybinding
 # in ~/.config/Code/User/keybindings.json (inside the JSON array).
 # {"key":"ctrl+alt+shift+f12","command":"workbench.action.terminal.focus"}

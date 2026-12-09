@@ -1,7 +1,57 @@
-# Label<TAB>terminal|background<TAB>working directory<TAB>shell command
-# Add a line and it immediately appears under Ctrl+Alt+F, c.
-# terminal: run in the existing VS Code integrated terminal, recorded in fish history.
-# background: run detached; output is appended to ~/.cache/sanand-scripts/rofi-commands.log.
-Backup WhatsApp	terminal	~/code/scripts	./wabackup
-Refresh Rofi file index	background	~/code/scripts	./daily-activities --refresh-file-index
-Open scripts in VS Code	background	~/code/scripts	code --reuse-window .
+# Label | final mode | working directory | trusted Fish code | stable ID | host | inputs | lock | required commands
+# Fields are tab-separated. The last three are optional. Host "*" means any host.
+# Inputs: title, meet, audio, caption, timezone, duration. Values are passed in $argv.
+# Locks serialize palette runs with the same lock name. Dependencies are space-separated.
+# Legacy rows: Label | terminal/background | working directory | trusted Bash code.
+Connect phone audio to mic	background	~	micfeed phone on	mic-phone-on	graphene		mic-routing	micfeed
+Disconnect phone audio from mic	background	~	micfeed phone off	mic-phone-off	graphene		mic-routing	micfeed
+Share computer audio through mic	background	~	micfeed system on	mic-system-on	graphene		mic-routing	micfeed
+Stop sharing computer audio through mic	background	~	micfeed system off	mic-system-off	graphene		mic-routing	micfeed
+Show microphone sharing status	result	~	micfeed	mic-status	graphene			micfeed
+Sync music to phone	terminal	~/Music	phonemusic sync	phone-music	graphene		phone-music	phonemusic
+Play more songs like the last one	background	~/Music	play-music --next	music-more	graphene		music-play	play-music
+Copy previously played song name	background	~/Music	set -l song (ug -v / music-history.tsv | tail -2 | head -1 | cut -f2); test -n "$song"; or begin; echo 'No previous song in music history.' >&2; exit 1; end; printf '%s' "$song" | xclip -selection clipboard; and printf '%s\n' "$song"	last-song	graphene			ug xclip
+Create meeting notes and record audio	terminal	~	meeting "$argv[1]"	meeting-notes	graphene	title	audio-recording	meeting ffmpeg code
+Start audio recording	terminal	~	record	record-audio	graphene		audio-recording	record ffmpeg
+Transcribe a Google Meet recording	terminal	~/code/scripts	meetcall $argv	meet-transcribe	graphene	meet	transcription	meetcall
+Transcribe a local audio recording	terminal	~/code/scripts	call -- "$argv[1]"	audio-transcribe	graphene	audio	transcription	call
+Find untranscribed meetings	result	~/code/scripts	meetcall --scan --days 3 --dry-run	meet-pending	graphene			meetcall
+List pending or incomplete transcripts	result	~/code/scripts	call --list-changes	transcript-changes	graphene			call
+Prepare pending transcription prompts	terminal	~/code/scripts	callprompt	callprompt-run	graphene		callprompt	callprompt
+Preview pending transcription matches	result	~/code/scripts	callprompt --dry-run	callprompt-preview	graphene			callprompt
+Prepare a specific transcription	terminal	~/code/scripts	callprompt --audio "$argv[1]" --caption "$argv[2]"	callprompt-specific	graphene	audio,caption	callprompt	callprompt
+Find free meeting slots this week	result	~/code/scripts	freeslots.py --days 7	free-slots	graphene			freeslots.py
+Find free meeting slots for someone	result	~/code/scripts	freeslots.py --days 7 --timezone "$argv[1]" --duration "$argv[2]"	free-slots-person	graphene	timezone,duration		freeslots.py
+Show recent meeting action items	result	~	actions	meeting-actions	graphene			actions yq
+Show recent ideas from meetings	result	~	for file in (string match -r '.*/202.*\.md$' $HOME/Dropbox/notes/transcripts/* | sort -r | head -n 30); echo (basename "$file"); yq --front-matter=extract '.ideas' "$file"; or exit $status; end	meeting-ideas	graphene			yq
+Show upcoming meetings	result	~	set -l calendar; if test -n "$EMAIL"; set calendar --calendar "$EMAIL"; end; uvx gcalcli $calendar agenda --nodeclined (date -Ihours) (date -I --date '+2 days')	agenda	graphene			uvx
+Show open Google Tasks	result	~	googletasks	google-tasks	graphene			googletasks gws jaq
+Backup Android phone	terminal	~	phonesync	phone-backup	graphene			phonesync adb
+Verify Android phone backup	result	~	phonesync verify	phone-verify	graphene			phonesync
+Backup WhatsApp	terminal	~/code/scripts	./wabackup	whatsapp-backup	graphene
+Sync Graphene to Plutonium	background	~	systemctl --user start sync-plutonium.service	sync-plutonium	graphene		sync-plutonium	systemctl
+Run all daily backup jobs	background	~	systemctl --user start daily-activities.service	daily-backup	graphene		daily-backup	systemctl
+Publish website files	terminal	~/r2/files	palette-bisync "$HOME/r2/files" r2:files	site-files	graphene		rclone-sync	rclone nmcli palette-bisync
+Publish website media	terminal	~/r2/media	palette-bisync "$HOME/r2/media" r2:media	site-media	graphene		rclone-sync	rclone nmcli palette-bisync
+Sync Straive documents	terminal	~/Documents/straive	palette-bisync "$HOME/Documents/straive" gdrive-straive:straive	straive-docs	graphene		rclone-sync	rclone nmcli palette-bisync
+Check failed background jobs	result	~/code/scripts	servicestatus --days 4 --no-ok	jobs-failed	graphene			servicestatus
+Check all background jobs	result	~/code/scripts	servicestatus	jobs-all	graphene			servicestatus
+Inspect scheduled job logs	terminal	~	timers	job-logs	graphene			timers
+Review email archive queue	result	~/code/scripts	mail-archive --queue	mail-queue	graphene			mail-archive
+Check email archive completeness	result	~/code/scripts	mail-archive --completeness	mail-completeness	graphene			mail-archive
+Preview calendar invitation reconciliation	result	~/code/scripts	accept-invites --dry-run	invites-preview	graphene			accept-invites
+Refresh personal context index	terminal	~/code/scripts	context.py rebuild	context-refresh	graphene		context-index	context.py
+Refresh Rofi file index	background	~/code/scripts	./daily-activities --refresh-file-index	file-index	graphene
+Check Tailscale connectivity	result	~	tailscale status	tailscale-status	graphene			tailscale
+Show disk usage	terminal	~	gdu ~	disk-usage	graphene			gdu
+Open scripts in VS Code	background	~/code/scripts	code --reuse-window .	scripts-code	graphene			code
+Open Plutonium in VS Code	background	~	code --folder-uri vscode-remote://ssh-remote+plutonium/C:/code/scripts	plutonium-code	graphene			code
+Open Plutonium terminal	terminal	~	ssh -t plutonium tmux new -As main	plutonium-terminal	graphene			ssh
+Start presentation phone remote	terminal	~/code/scripts	edgeserver	presentation-remote	graphene		presentation-remote	edgeserver
+Check presentation remote readiness	result	~/code/scripts	edgeserver check	presentation-status	graphene			edgeserver
+Connect to meeting room display	terminal	~	clickshare	meeting-display	graphene		meeting-display	clickshare
+Screenshot after 3 seconds	background	~	flameshot gui --delay 3000	delayed-screenshot	graphene			flameshot
+Start screen recording	terminal	~/Downloads	ffmpeg -n -hide_banner -stats -v warning -vaapi_device /dev/dri/renderD128 -f x11grab -video_size 1920x1080 -framerate 5 -i "$DISPLAY+0,0" -vf 'format=nv12,hwupload' -c:v h264_vaapi -qp 20 -pix_fmt yuv420p "screenrecord-$(date '+%Y-%m-%d-%H-%M-%S').mp4"	record-screen	graphene		screen-recording	ffmpeg
+Show Claude subscription usage	result	~	ccusage	claude-usage	graphene			ccusage
+Show Codex subscription usage	result	~	codexusage	codex-usage	graphene			codexusage
+Create a blog post	background	~/code/blog	blog "$argv[1]"	blog-post	graphene	title		blog code

@@ -1,5 +1,237 @@
 # rofi-picker
 
+## Extend palette, 09 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Implement the prompt from `~/Documents/chatgpt/rofi picker command palette.md` in the writing block "Implement a system-wide command palette on Graphene...".
+Ctrl + Alt + J is free. Use it.
+Add tests and also actually test the changes.
+
+Implement a system-wide command palette on Graphene, extending what I already have in `~/code/scripts/`.
+
+I want to press a keyboard shortcut from ANY application, type something like "Connect phone audio to mic", press Enter, and have it run. These are commands that operate on my computer or my life, not on my current coding project.
+
+Read `AGENTS.md` and relevant skills, especially `code`, `agent-friendly-cli`, and `verification-gate`.
+
+### Reuse what exists
+
+Inspect:
+
+- `rofi/rofi-commands.py`
+- `rofi/rofi-commands.tsv`
+- `rofi-picker`
+- `rofi/rofi-files.sh`
+- `setup/media-keys.dconf`
+- `setup.fish`
+- `README.md`
+- `tests/test_rofi_commands.py`
+- My Fish history and existing GNOME keyboard shortcuts.
+
+Extend the existing command palette. Don't build a separate application or introduce unnecessary dependencies.
+
+Add a direct global shortcut to `rofi-picker c`. Try Ctrl+Alt+J if it is free. Check for conflicts. Preserve Ctrl+Alt+K followed by C and all other existing shortcuts.
+
+### Four execution modes
+
+**1. Background**
+
+Run independently of the current application. Show a desktop notification on completion, including useful output if short, or the error if it failed. Log output for later inspection.
+
+For example, `micfeed phone on` should leave me in my Google Meet window and tell me whether it worked.
+
+**2. Terminal**
+
+Open a new, appropriately titled GNOME Terminal window in the configured working directory. Run the command using my normal Fish environment, including mise, PATH, functions, etc.
+
+Show live output, allow interactive prompts and Ctrl+C, display the exit status, and leave the terminal open afterwards so I can inspect the output or run another command.
+
+Do NOT type commands into an arbitrary existing VS Code terminal. It may be running Codex, Claude, SSH, a server, or another command. Don't change the working directory or interrupt any existing shell.
+
+Graphene has GNOME Terminal and Fish installed. Investigate the simplest reliable native launch mechanism.
+
+Preserve the option to explicitly run in a VS Code terminal via the existing contextual action, but ensure it cannot send input to a busy terminal. If that cannot be made safe simply, disable that option for system-wide commands.
+
+Don't change unrelated project-specific Rofi actions.
+
+**3. Result**
+
+Run a command and display its output in an appropriate read-only result view, with options to copy the result, dismiss it, or inspect longer output.
+
+For example:
+
+- Find free meeting slots.
+- Show microphone sharing status.
+- List failed background jobs.
+- Review missing email archive documents.
+
+Handle long, multiline, and empty output. Show useful errors. Don't silently overwrite my clipboard.
+
+Reuse existing Rofi/clipboard/pager functionality where appropriate.
+
+**4. Input**
+
+Ask for the missing arguments, preferably with another searchable Rofi picker populated with real choices.
+
+For example:
+
+- Transcribe a Google Meet recording → pick a recent meeting.
+- Transcribe a local recording → pick an audio file.
+- Find free slots → pick a time zone and meeting duration.
+- Create meeting notes → enter a title.
+
+After collecting inputs, execute using background, terminal, or result mode as appropriate.
+
+Cancel at ANY stage should do nothing.
+
+Pass input as arguments, not interpolated shell code. Test filenames and titles with spaces, quotes, Unicode, `$`, semicolons, etc.
+
+### Initial commands
+
+Start with a broad set so I can discover what is actually useful. About 40–50 actions is fine.
+
+Inspect the actual implementations to confirm syntax and behavior. The commands below are starting points, not a specification of their CLI.
+
+Audio and music:
+
+- Connect phone audio to mic — `micfeed phone on`
+- Disconnect phone audio from mic — `micfeed phone off`
+- Share computer audio through mic — `micfeed system on`
+- Stop sharing computer audio — `micfeed system off`
+- Show microphone sharing status — `micfeed`
+- Sync music to phone — `phonemusic sync`
+- Play more songs like the last one — `play-music --next`
+- Copy previously played song name — `lastsong`
+
+Meetings and transcription:
+
+- Create meeting notes and record audio — `meeting TITLE`
+- Start audio recording — `record`
+- Transcribe a Google Meet recording — `meetcall TITLE`
+- Transcribe a local audio recording — `call TITLE`
+- Find untranscribed meetings — `meetcall --scan --days 3 --dry-run`
+- List pending or incomplete transcripts — `call --list-changes`
+- Prepare pending transcription prompts — `callprompt`
+- Preview pending transcription matches — `callprompt --dry-run`
+- Prepare a specific transcription — pick audio and caption inputs for `callprompt`
+- Find free meeting slots this week — `freeslots.py --days 7`
+- Find free meeting slots for someone — select timezone and duration
+- Show recent meeting action items — `actions`
+- Show recent ideas from meetings — `ideas`
+- Show upcoming meetings — `agenda`
+- Show open Google Tasks — `googletasks`
+
+Sync and backup:
+
+- Backup Android phone — `phonesync`
+- Verify Android phone backup — `phonesync verify`
+- Backup WhatsApp — `wabackup` (already configured)
+- Sync Graphene to Plutonium — start `sync-plutonium.service`
+- Run all daily backup jobs — start `daily-activities.service`
+- Publish website files — `filessync`
+- Publish website media — `mediasync`
+- Sync Straive documents — `straivesync`
+- Sync Straive demos — `demosync`
+
+System and maintenance:
+
+- Check failed background jobs — `servicestatus --days 4 --no-ok`
+- Check all background jobs — `servicestatus`
+- Inspect scheduled job logs — `timers`
+- Review email archive queue — `mail-archive --queue`
+- Check email archive completeness — `mail-archive --completeness`
+- Preview calendar invitation reconciliation — `accept-invites --dry-run`
+- Refresh personal context index — `context.py rebuild`
+- Refresh Rofi file index (already configured)
+- Check Tailscale connectivity — `tailscale status`
+- Show disk usage — `gdu ~`
+- Open scripts in VS Code (already configured)
+- Open Plutonium in VS Code — `codepl`
+- Open Plutonium terminal — `plutonium`
+
+Presentations and AI:
+
+- Start presentation phone remote — `edgeserver`
+- Check presentation remote readiness — `edgeserver check`
+- Connect to meeting room display — `clickshare` (retain its safety confirmation)
+- Screenshot after 3 seconds — `flameshot gui --delay 3000`
+- Start screen recording — `screenrecord`
+- Show Claude subscription usage — `ccusage`
+- Show Codex subscription usage — `codexusage`
+- Create a blog post — `blog TITLE`
+
+Feel free to add other high-value candidates from my history, scripts, and notes. Avoid duplicating convenient existing shortcuts unless palette access adds something useful.
+
+Prioritize commands by impact × frequency × feasibility. Make reasonable choices. Don't ask me to approve every entry.
+
+### Design
+
+Keep it fast and simple.
+
+- Use human-readable action names, not CLI names. Searching for "phone", "audio", "mic", "meeting", "backup", etc. should find relevant actions.
+- Use a declarative registry. Extend the existing TSV if adequate, or migrate to a more suitable format only if it materially simplifies parameterized commands. Preserve existing entries and document the schema.
+- Keep command definitions separate from execution logic.
+- Specify working directories and host requirements explicitly.
+- Remember that Fish abbreviations aren't callable functions in non-interactive execution. Use their actual expansions or refactor them minimally where appropriate.
+- Make the environment consistent whether launched via GNOME, Rofi or the CLI.
+- Preserve Enter to run and Ctrl/Alt+Enter for contextual actions such as copy command, edit registry, view logs, or run in a terminal.
+- For stateful commands, show the current state where cheaply available. E.g. show whether phone or system audio is off, enabled but waiting for audio, or actually being shared. Don't block the entire palette on slow status checks.
+- Disable or explain unavailable actions, e.g. phone not connected. Don't silently fail.
+- Don't auto-confirm destructive operations, bypass safeguards, start duplicate recording jobs, or run concurrent syncs that conflict. Reuse existing locks and network checks.
+- Preserve the existing GNOME panel actions.
+- No arbitrary shell command execution from untrusted input.
+
+### Learn from usage
+
+Record usage locally, preferably as JSONL under `~/.local/state/sanand-scripts/`.
+
+Record action ID, start/end timestamps, exit status, duration, and execution mode. Distinguish launched, completed, failed, cancelled and interrupted operations.
+
+Don't log secrets or unnecessary private argument values.
+
+Use frequency + recency to improve ordering, similar to zoxide. Initially use the priority above. Keep fuzzy search predictable.
+
+Where practical, preserve Fish history, but don't rely on Fish history alone for recording palette invocations. Don't introduce fragile shell keystroke injection just to populate history.
+
+Add a simple usage report that shows:
+
+- Most-used and least-used palette actions.
+- Success/failure counts.
+- Recent failures.
+- Frequent standalone commands from Fish history that aren't in the palette yet.
+
+Reuse `fish_usage.py` or `histfreq` where useful. The last report is for discovering candidates, not automatically turning shell history into executable palette entries.
+
+### Test and finish
+
+Read and extend the existing tests before writing new ones.
+
+Test:
+
+- All four modes, including exit-status and failure handling.
+- Launching while VS Code has a busy terminal.
+- Launching while no VS Code window is open.
+- Two concurrent terminal jobs.
+- Cancellation at each input stage.
+- Correct argument handling and working directories.
+- Missing dependencies and unavailable devices.
+- Notifications, result copying, logging and ordering.
+- Registry validity and backward compatibility.
+- Existing Rofi menus and shortcuts.
+
+Use harmless stand-in commands to test execution. Don't actually launch backups, recording, publishing, email/calendar mutations, audio routing, or other consequential commands just to test the dispatcher.
+
+Test the actual Rofi interaction on Graphene with harmless entries. Install the chosen shortcut without overwriting unrelated GNOME settings.
+
+Update `README.md`, relevant setup files, and the command registry. Save this implementation prompt alongside my other prompts in the repo, following existing conventions.
+
+Keep changes minimal. Commit relevant changes after verifying them.
+
+Report the final shortcut, commands added by mode, any omitted commands and why, tests run, and remaining limitations. I should be able to start using it immediately.
+
 ## VTT to text, 13 Nov 2026
 
 <!--

@@ -46,9 +46,13 @@ if [[ "$mode" == f || "$mode" == d || "$mode" == c ]]; then
 fi
 
 # Script modes share exactly the same Enter and context-menu keys.
+matching=()
+# Preserve usage order among fuzzy matches in the command palette.
+[[ "$mode" == c ]] && matching=(-matching fuzzy -no-sort)
 export ROFI_PICKER_PIDFILE="$(mktemp)"
 trap 'rm -f "$ROFI_PICKER_PIDFILE"' EXIT
 rofi -show "$mode" -modes "$mode:$script" -show-icons \
+    "${matching[@]}" \
     -kb-accept-alt "" -kb-accept-custom "" -kb-accept-custom-alt "" \
     -kb-custom-1 "Control+Return,Alt+Return" &
 pid=$!

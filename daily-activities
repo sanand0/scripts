@@ -78,6 +78,11 @@ refresh_file_index() (
 
   cd "$HOME" || return
   mkdir -p "$cache" || return
+  exec 8>"$cache/.file-index.lock" || return
+  if ! flock -n 8; then
+    log "another file index refresh is already active"
+    return 1
+  fi
   staging=$(mktemp -d "$cache/.file-index.XXXXXX") || return
   trap 'rm -rf -- "$staging"' EXIT
 

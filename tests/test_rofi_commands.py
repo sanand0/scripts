@@ -43,39 +43,37 @@ class CommandTests(unittest.TestCase):
         with patch.object(MODULE, "panel_items", side_effect=AssertionError("slow panel scan")):
             self.assertEqual("Backup", MODULE.find_item("command:Backup").name)
 
-    def test_terminal_uses_canonical_vscode_action(self):
-        (self.home / "code/scripts").mkdir(parents=True)
+    def test_terminal_opens_a_new_gnome_window(self):
         item = MODULE.configured_items()[0]
-        with patch.dict(os.environ, {"HOME": str(self.home)}), patch.object(MODULE.subprocess, "Popen") as popen:
+        with patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
             MODULE.activate(item)
-        arguments = popen.call_args.args[0]
-        self.assertEqual(str(SOURCE.parent / "rofi-files.sh"), arguments[0])
-        self.assertEqual("--terminal", arguments[1])
-        self.assertEqual(str(self.home / "code/scripts"), arguments[2])
-        self.assertEqual("./backupwhatsapp.py", arguments[3])
+        arguments = run.call_args.args[0]
+        self.assertEqual(["gnome-terminal", "--window"], arguments[:2])
+        self.assertIn("--worker", arguments)
+        self.assertIn("command:Backup", arguments)
+        self.assertNotIn("xdotool", arguments)
 
-    def test_background_command_has_workdir_and_log(self):
-        (self.home / "code/scripts").mkdir(parents=True)
-        with patch.dict(os.environ, {"HOME": str(self.home)}), patch.object(MODULE.subprocess, "Popen") as popen:
-            MODULE.activate(MODULE.configured_items()[1])
-        argv = popen.call_args.args[0]
-        self.assertEqual(["bash", "-lc"], argv[:2])
-        self.assertIn("cd -- ", argv[2])
-        self.assertIn("&& ./daily-activities --refresh-file-index", argv[2])
-        self.assertTrue((self.home / ".cache/sanand-scripts/rofi-commands.log").exists())
+    def test_background_executes_legacy_shell_and_logs_output(self):
+        self.registry.write_text("Work\tbackground\t~\tprintf 'one\\ntwo\\n' | tail -1\n")
+        with patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home)}):
+            with patch.object(MODULE, "notify") as notify:
+                self.assertEqual(0, MODULE.worker(MODULE.configured_items()[0], "background", []))
+                self.assertIn("two", notify.call_args.args[1])
+            self.assertEqual("two\n", next(MODULE.state_dir().glob("*.log")).read_text())
+            self.assertEqual(["launched", "completed"], [r["status"] for r in MODULE.events()])
 
     def test_context_actions_for_panel_and_commands(self):
         p = MODULE.Item("System", "panel", 1700, 1170)
         with patch.object(MODULE, "find_item", return_value=p), patch.object(MODULE.subprocess, "run") as run, patch.object(MODULE, "activate") as activate:
-            run.return_value.stdout = "1\n"
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="1\n")
             MODULE.action_menu("panel:System")
             self.assertIn("Right-click", run.call_args.kwargs["input"])
             activate.assert_called_once_with(p, "right")
         cmd = MODULE.configured_items()[0]
         with patch.object(MODULE, "find_item", return_value=cmd), patch.object(MODULE.subprocess, "run") as run, patch.object(MODULE, "activate") as activate:
-            run.return_value.stdout = "1\n"
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="1\n")
             MODULE.action_menu("command:Backup")
-            self.assertIn("Run in VS Code terminal", run.call_args.kwargs["input"])
+            self.assertIn("Run in new terminal", run.call_args.kwargs["input"])
             activate.assert_called_once_with(cmd, "terminal")
 
     def test_panel_click_uses_live_coordinates(self):
@@ -85,12 +83,113 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(["xdotool", "mousemove", "--sync", "1650", "1180", "click", "1"],
                          run.call_args.args[0])
 
+    def test_input_cancellation_at_every_stage(self):
+        self.registry.write_text("Free slots\tresult\t~\tprintf '%s\\n' $argv\tslots\t*\ttimezone,duration\n")
+        item = MODULE.configured_items()[0]
+        for choices in ([None], [0, None]):
+            with patch.object(MODULE, "pick", side_effect=choices), patch.object(MODULE, "detach") as detach:
+                with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home)}):
+                    MODULE.activate(item)
+                detach.assert_not_called()
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home)}):
+            self.assertEqual(["cancelled", "cancelled"], [r["status"] for r in MODULE.events()])
+
+    def test_result_preserves_arguments_and_working_directory(self):
+        self.registry.write_text("Echo\tresult\t~\tpwd; printf '%s\\n' $argv\techo\t*\ttitle\n")
+        value = "A 'quote' \"Unicode Ω\" $HOME; touch injected"
+        with patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home)}):
+            with patch.object(MODULE, "show_result") as show:
+                result = MODULE.worker(MODULE.configured_items()[0], "result", [value])
+            self.assertEqual(0, result)
+            log = show.call_args.args[1]
+            self.assertEqual(f"{self.home}\n{value}\n", log.read_text())
+            self.assertNotIn(value, (MODULE.state_dir() / "usage.jsonl").read_text())
+            self.assertFalse((self.home / "injected").exists())
+
+    def test_input_paths_only_use_selected_rows(self):
+        calls = self.home / "Documents/calls"
+        calls.mkdir(parents=True)
+        filename = calls / "Audio $; Ω 'single' \"double\".opus"
+        filename.touch()
+        captions = self.home / "Downloads"
+        captions.mkdir()
+        caption = captions / "gmeet file.md"
+        caption.touch()
+        item = MODULE.Item("Prepare", "command", inputs=("audio", "caption"))
+        with patch.dict(os.environ, {"HOME": str(self.home)}):
+            with patch.object(MODULE, "pick", side_effect=[0, None]):
+                self.assertIsNone(MODULE.collect_inputs(item))
+            with patch.object(MODULE, "pick", side_effect=[0, 0]):
+                self.assertEqual([str(filename), str(caption)], MODULE.collect_inputs(item))
+
+    def test_missing_command_and_failed_device_are_reported(self):
+        with patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home)}):
+            with patch.object(MODULE, "notify") as notify:
+                for requires, result, message in [
+                    (("rofi-test-command-does-not-exist",), 127, "Missing command"),
+                    ((), 7, "Connect/unlock the phone"),
+                ]:
+                    item = MODULE.Item("Phone", "command", mode="background", cwd="~",
+                                       ident="phone", requires=requires,
+                                       command="echo 'Connect/unlock the phone' >&2; exit 7")
+                    self.assertEqual(result, MODULE.worker(item, "background", []))
+                    self.assertIn(message, notify.call_args.args[1])
+            failures = [row for row in MODULE.events() if row["status"] == "failed"]
+            self.assertEqual([127, 7], [row["exit_status"] for row in failures])
+
+    def test_result_copy_is_explicit_and_preserves_complete_output(self):
+        log = self.home / "out.log"
+        output = "line <tag>\n" * 500
+        log.write_text(output)
+        item = MODULE.Item("Result", "command")
+        with patch.object(MODULE, "copy") as copy, patch.object(MODULE, "pick", side_effect=[None, 1]) as pick:
+            MODULE.show_result(item, log, 0)
+            copy.assert_not_called()
+            MODULE.show_result(item, log, 1)
+            self.assertIn("Open full output", pick.call_args.kwargs["message"])
+            copy.assert_called_once_with(output)
+        log.write_text("")
+        with patch.object(MODULE, "pick", return_value=0) as pick:
+            MODULE.show_result(item, log, 7)
+            self.assertEqual("(No output)", pick.call_args.kwargs["message"])
+            self.assertIn("exit 7", pick.call_args.args[0])
+
+    def test_recency_and_frequency_promote_successful_commands(self):
+        first, second = MODULE.configured_items()
+        now = 2_000_000
+        history = [
+            {"status": "completed", "action": first.key, "start": now - 30 * 86400},
+            {"status": "completed", "action": second.key, "start": now - 60},
+            {"status": "failed", "action": first.key, "start": now},
+        ]
+        self.assertEqual([second, first], MODULE.ordered([first, second], history, now))
+        self.assertEqual([first, second], MODULE.ordered([first, second], [], now))
+
+    def test_checked_in_registry_has_unique_ids_and_valid_fish(self):
+        with patch.object(MODULE, "REGISTRY", SOURCE.with_suffix(".tsv")):
+            with patch("sys.stderr") as stderr:
+                entries = MODULE.configured_items()
+            stderr.write.assert_not_called()
+        self.assertGreaterEqual(len(entries), 45)
+        self.assertEqual(len(entries), len({item.key for item in entries}))
+        self.assertEqual({"terminal", "background", "result"}, {item.mode for item in entries})
+        for item in entries:
+            subprocess.run(["fish", "--no-config", "-n", "-c", item.command], check=True)
+
     def test_script_lists_command_rows_without_gnome(self):
-        env = dict(os.environ, ROFI_RETV="0", ROFI_COMMANDS_NO_PANEL="1")
+        env = dict(os.environ, ROFI_RETV="0", ROFI_COMMANDS_NO_PANEL="1", XDG_STATE_HOME=str(self.home))
         result = subprocess.run([str(SOURCE)], env=env, check=True, capture_output=True)
-        self.assertIn(b"Command: Backup WhatsApp\x00info\x1fcommand:Backup WhatsApp", result.stdout)
+        self.assertIn(b"Command: Backup WhatsApp\x00info\x1fcommand:whatsapp-backup", result.stdout)
         self.assertIn(b"Command: Refresh Rofi file index", result.stdout)
         self.assertNotIn(b"Panel:", result.stdout)
+
+    def test_rofi_selection_uses_info_with_display_label_argument(self):
+        with patch.object(sys, "argv", ["rofi-commands.py", "Command: Backup"]), patch.dict(
+            os.environ, {"ROFI_RETV": "10", "ROFI_INFO": "command:Backup"}
+        ), patch.object(MODULE, "detach") as detach, patch.object(MODULE, "close_picker") as close:
+            MODULE.main()
+        detach.assert_called_once_with("--menu", "command:Backup")
+        close.assert_called_once()
 
 
 if __name__ == "__main__":

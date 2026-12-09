@@ -647,6 +647,34 @@ def test_incomplete_note_resumes_with_stored_context_instead_of_skipping(tmp_pat
 
 
 
+def test_palette_listing_is_read_only_and_round_trips_exact_occurrence(tmp_path, monkeypatch):
+    import json
+
+    from typer.testing import CliRunner
+
+    m = load()
+    attachment = dict(fileId='recording', mimeType='video/mp4')
+    chosen = event('Same title Ω', id='chosen', _account='me@example.test', attachments=[attachment])
+    other = {**chosen, 'id': 'other', 'attachments': [{**attachment, 'fileId': 'other-recording'}]}
+    del other['summary']
+    monkeypatch.setattr(m, 'search', lambda *a, **kw: [other, chosen])
+    processed = []
+    monkeypatch.setattr(m, 'process_meeting', lambda event, *a, **kw: processed.append(event['id']))
+    runner = CliRunner()
+    result = runner.invoke(m.app, ['--scan', '--after', '2026-10-01', '--list-pending', '--out-dir', str(tmp_path)])
+    assert result.exit_code == 0, result.exception
+    assert processed == []
+    rows = json.loads(result.stdout)
+    assert len(rows) == 2
+    assert '| Meeting [' in rows[0]['label']
+    result = runner.invoke(m.app, rows[1]['args'])
+    assert result.exit_code == 0, result.exception
+    assert processed == ['chosen']
+    result = runner.invoke(m.app, ['--event-id=gone', *rows[1]['args'][1:]])
+    assert 'no longer available' in str(result.exception)
+    assert processed == ['chosen']
+
+
 def test_scan_defaults_to_seven_days_and_has_no_downloads_in_dry_run(tmp_path, monkeypatch):
     from datetime import timedelta
 

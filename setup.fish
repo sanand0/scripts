@@ -239,6 +239,23 @@ abbr --add screenshot-delay 'flameshot gui --delay 3000'
 # Add --resync for the first time to MERGE
 export _RCLONE_BISYNC_OPTIONS='--create-empty-src-dirs --slow-hash-sync-only --fast-list --size-only --checkers 16 --transfers 8 --resilient --metadata --fix-case --exclude "**/node_modules/**" --exclude "**/__pycache__/**" --exclude "**/localdata/**" --verbose --progress'
 
+# Apply the same trusted options when invoked outside the interactive abbreviation.
+function palette-bisync --description "Run the existing bisync options in the command palette"
+    if not set -q DAILY_ACTIVITIES_ALLOW_METERED[1]; or test "$DAILY_ACTIVITIES_ALLOW_METERED" != 1
+        set -l network_state (nmcli -t -f DEVICE,TYPE,STATE device status)
+        or return $status
+        set -l device (string match -r '^([^:]+):(?:wifi|ethernet):connected.*' $network_state)[2]
+        if test -z "$device"; or not string match -q 'no*' (nmcli -g GENERAL.METERED device show "$device")
+            echo 'Connect to an unmetered network before syncing.' >&2
+            return 1
+        end
+    end
+    # This is trusted configuration shared with the abbreviations. The paths below are argv.
+    set -l options
+    printf '%s\n' "$_RCLONE_BISYNC_OPTIONS" | read --tokenize --array options
+    rclone bisync $argv $options
+end
+
 # Sync work files to Google drive
 abbr --add straivesync rclone bisync ~/Documents/straive gdrive-straive:straive $_RCLONE_BISYNC_OPTIONS
 abbr --add meetsync    'rclone bisync ~/Documents/Meet\ Recordings gdrive-straive:Meet\ Recordings' $_RCLONE_BISYNC_OPTIONS
