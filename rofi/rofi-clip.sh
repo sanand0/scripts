@@ -5,8 +5,8 @@
 
 set -Eeuo pipefail
 
-DEBUG_LOG="${ROFI_CLIP_DEBUG_LOG:-/tmp/rofi-clip.log}"
-ACTIVATION_LOG="$HOME/.local/share/sanand-scripts/rofi-clip-log.tsv"
+DEBUG_LOG="${ROFI_CLIP_DEBUG_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/sanand-scripts/rofi-clip.log}"
+ACTIVATION_LOG="${XDG_DATA_HOME:-$HOME/.local/share}/sanand-scripts/rofi-clip-log.tsv"
 RUN_ID="$(date '+%Y%m%dT%H%M%S%z')-$$"
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 LOG_ENABLED=0
@@ -58,7 +58,8 @@ log_runtime_deps() {
 
 log_debug() {
     [[ "$LOG_ENABLED" -eq 1 ]] || return 0
-    printf '[%s] [run:%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "$RUN_ID" "$1" >> "$DEBUG_LOG"
+    (umask 077; mkdir -p "$(dirname "$DEBUG_LOG")" &&
+        printf '[%s] [run:%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S%z')" "$RUN_ID" "$1" >> "$DEBUG_LOG") || true
 }
 
 log_data() {
@@ -68,7 +69,6 @@ log_data() {
     local bytes
     bytes=$(printf '%s' "$value" | wc -c | tr -d ' ')
     log_debug "$label bytes=$bytes"
-    printf '%s\n' "$value" | sed 's/^/| /' >> "$DEBUG_LOG"
 }
 
 log_stack_trace() {
@@ -84,7 +84,6 @@ log_stack_trace() {
 on_error() {
     local exit_code=$?
     LOG_ENABLED=1
-    touch "$DEBUG_LOG" 2>/dev/null || true
     log_debug "ERROR exit=$exit_code line=$1 cmd=$2"
     log_stack_trace
     exit "$exit_code"
@@ -100,10 +99,10 @@ clipboard_get() {
     local data
     if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
         log_debug "clipboard_get backend=wayland"
-        data=$(wl-paste --no-newline 2>/dev/null || wl-paste 2>/dev/null)
+        data=$(wl-paste --no-newline 2>/dev/null || wl-paste 2>/dev/null || true)
     elif [[ -n "${DISPLAY:-}" ]]; then
         log_debug "clipboard_get backend=x11"
-        data=$(xclip -selection clipboard -o 2>/dev/null)
+        data=$(xclip -selection clipboard -o 2>/dev/null || true)
     elif [[ "$(uname)" == "Darwin" ]]; then
         log_debug "clipboard_get backend=darwin"
         data=$(pbpaste)
@@ -137,9 +136,11 @@ clipboard_set() {
 
 die() {
     LOG_ENABLED=1
-    touch "$DEBUG_LOG" 2>/dev/null || true
-    log_debug "die message=$1"
-    notify-send -t 4000 -i error "clip-transform error" "$1" 2>/dev/null || true
+    local action="${CHOICE:-Transform clipboard}"
+    action=${action%%"   "*}
+    log_debug "failure action=$action reason=$1"
+    printf '%s: %s\n' "$action" "$1" >&2
+    notify-send -t 7000 -i error "$action" "$1" 2>/dev/null || true
     exit 1
 }
 
@@ -524,13 +525,15 @@ transform_md_clean() {
 }
 
 clipboard_get_html() {
-    local html_content
+    local html_content="" targets
     if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
         html_content=$(wl-paste --type text/html --no-newline 2>/dev/null || wl-paste --type text/html 2>/dev/null || true)
     elif [[ -n "${DISPLAY:-}" ]]; then
-        html_content=$(xclip -selection clipboard -t text/html -o 2>/dev/null || true)
-    else
-        html_content=""
+        # Some X11 owners return text for a target they never advertised.
+        targets=$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)
+        if grep -Fxq 'text/html' <<< "$targets"; then
+            html_content=$(xclip -selection clipboard -t text/html -o 2>/dev/null || true)
+        fi
     fi
     printf '%s' "$html_content"
 }
@@ -632,6 +635,7 @@ transform_ask_google_ai() {
 
 main() {
     local direct_html=0
+    local menu_status=0
     if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
         printf 'Usage: rofi-clip.sh [--html-to-markdown]\nWithout arguments, opens the transform menu.\n--html-to-markdown converts clipboard HTML directly and updates both selections.\n'
         return
@@ -643,12 +647,17 @@ main() {
 
     if [[ $# -eq 1 ]]; then
         direct_html=1
-        INPUT=$(clipboard_get_html)
         CHOICE="HTML → Markdown                (from clipboard HTML)"
+        INPUT=$(clipboard_get_html)
+        if [[ -z "$INPUT" ]]; then
+            INPUT=$(clipboard_get)
+            [[ "$INPUT" =~ \<[[:alpha:]][^\>]*\> ]] ||
+                die "Copy rich text from a browser or editor, or copy raw HTML markup, then retry."
+        fi
     else
         INPUT=$(clipboard_get)
+        [[ -n "$INPUT" ]] || die "Copy text to the clipboard, then retry."
     fi
-    [[ -z "$INPUT" ]] && die "Clipboard is empty."
     log_data "clipboard_input" "$INPUT"
 
     if [[ "$direct_html" -eq 0 ]]; then
@@ -656,9 +665,11 @@ main() {
         CHOICE=$(printf '%s\n' "${MENU_LABELS[@]}" \
             | rofi -dmenu \
                    -p "Transform clipboard" \
-                   -i \
+                   -i -no-custom \
                    -theme-str 'window {width: 60%;} listview {lines: 20;}' \
-            )
+            ) || menu_status=$?
+        [[ "$menu_status" -ne 1 ]] || return 0  # Rofi's cancellation status.
+        [[ "$menu_status" -eq 0 ]] || die "Could not open the clipboard menu (exit $menu_status)."
     fi
     if [[ -z "$CHOICE" ]]; then
         log_debug "menu_dismissed"
@@ -693,12 +704,11 @@ main() {
 
     if [[ "$TRANSFORM_STATUS" -ne 0 ]]; then
         LOG_ENABLED=1
-        touch "$DEBUG_LOG" 2>/dev/null || true
         log_debug "transform_error choice=$CHOICE handler=$FN status=$TRANSFORM_STATUS"
         log_data "transform_stdout" "$RESULT"
         log_data "transform_stderr" "$TRANSFORM_STDERR"
         log_stack_trace
-        die "Transform failed ($FN), see $DEBUG_LOG"
+        die "The transform exited with status $TRANSFORM_STATUS. See $DEBUG_LOG"
     fi
 
     # Write result back to clipboard (unless transform did it directly)

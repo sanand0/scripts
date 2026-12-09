@@ -24,12 +24,13 @@ from zoneinfo import available_timezones
 
 HERE = Path(__file__).resolve().parent
 REGISTRY = Path(os.environ.get("ROFI_COMMANDS_REGISTRY", HERE / "rofi-commands.tsv"))
-INPUTS = {"title": "Title", "meet": "Recent Meet recording", "audio": "Local audio",
-          "caption": "Meeting captions", "timezone": "Time zone", "duration": "Minutes"}
+INPUTS = {"title": "Title", "meet": "Meet recording", "audio": "Audio file",
+          "caption": "Caption file", "timezone": "Time zone", "duration": "Duration"}
 DURATIONS = ["15", "25", "30", "45", "60", "90", "120"]
 RECORDERS = {"audio-recording": r"^([^ ]*/)?ffmpeg .*Documents/calls/",
              "screen-recording": r"^([^ ]*/)?ffmpeg .*screenrecord-"}
 FISH_TITLE = 'function fish_title; printf "%s\\n" "$ROFI_TERMINAL_TITLE"; end'
+PANEL_MENU = "open-gnome-panel"
 
 
 @dataclass
@@ -344,7 +345,8 @@ def show_result(item: Item, path: Path, status: int) -> None:
 def command_argv(item: Item, args: list[str]) -> list[str]:
     if not item.ident:
         # Existing four-column registries contain trusted Bash snippets.
-        return ["bash", "-lc", item.command]
+        return ["bash", "-lc", 'if command -v mise >/dev/null; then eval "$(mise env -s bash)"; fi\n'
+                + item.command]
     checks = "".join(f"type -q -- {name}; or begin; echo 'Missing command: {name}' >&2; exit 127; end\n"
                      for name in item.requires)
     return fish(checks + item.command, *args)
@@ -558,6 +560,35 @@ def usage_report(as_json: bool) -> None:
         print(row["count"], row["name"], sep="\t")
 
 
+def picker_rows() -> Iterator[str]:
+    yield "\0use-hot-keys\x1ftrue\n\0no-custom\x1ftrue\n\0markup-rows\x1ftrue\n"
+    if os.environ.get("ROFI_COMMANDS_PANEL_ONLY"):
+        yield "\0prompt\x1fGNOME panel\n"
+        for item in panel_items():
+            yield f"{html.escape(item.name)}\0info\x1f{item.key}\n"
+        return
+    yield "\0prompt\x1fCommands\n"
+    items = configured_items()
+    feeds = audio_state() if any(item.ident.startswith("mic-") for item in items) else {}
+    host = socket.gethostname()
+    for item in ordered(items, list(events()), time.time()):
+        label = html.escape(item.name)
+        if item.inputs:
+            prompts = " + ".join(INPUTS[kind] for kind in item.inputs)
+            label = f"<b>INPUT</b> {html.escape(prompts)}  ·  {label}"
+        feed = item.ident.split("-")[1] if item.ident.startswith(("mic-phone-", "mic-system-")) else ""
+        if state := feeds.get(feed, {}).get("state"):
+            label += f"  ·  {html.escape(state.upper())}"
+        if item.host not in ("", "*", host):
+            label += f"  ·  {html.escape(item.host)} only"
+        command = "".join(char if char.isprintable() else " " for char in item.command)
+        preview = command[:115] + "…" if len(command) > 115 else command
+        label += f'  <span font_family="monospace" alpha="72%">  {html.escape(preview)}</span>'
+        yield f"{label}\0info\x1f{item.key}\x1fmeta\x1f{command}\n"
+    if not os.environ.get("ROFI_COMMANDS_NO_PANEL"):
+        yield f"GNOME panel controls…\0info\x1f{PANEL_MENU}\n"
+
+
 def main() -> None:
     args = sys.argv[1:]
     if args[:1] in (["--activate"], ["--menu"]) and len(args) == 2:
@@ -567,7 +598,10 @@ def main() -> None:
                 if not Path(file).exists():
                     break
                 time.sleep(0.02)
-        if args[0] == "--menu":
+        if args[1] == PANEL_MENU:
+            launcher = HERE.parent / "rofi-picker"
+            os.execv(launcher, [str(launcher), "panel"])
+        elif args[0] == "--menu":
             action_menu(args[1])
         else:
             activate(find_item(args[1]))
@@ -596,17 +630,7 @@ def main() -> None:
     elif args and "ROFI_RETV" not in os.environ:
         raise ValueError("Unknown arguments. See rofi-commands.py --help.")
     elif os.environ.get("ROFI_RETV", "0") == "0":
-        items = configured_items()
-        feeds = audio_state() if any(item.ident.startswith("mic-") for item in items) else {}
-        sys.stdout.buffer.write(b"\0use-hot-keys\x1ftrue\n\0no-custom\x1ftrue\n")
-        for item in ordered(items, list(events()), time.time()) + panel_items():
-            label = f"{'Panel' if item.kind == 'panel' else 'Command'}: {item.name}"
-            feed = item.ident.split("-")[1] if item.ident.startswith(("mic-phone-", "mic-system-")) else ""
-            if state := feeds.get(feed, {}).get("state"):
-                label += f"  ·  {state.upper()}"
-            if item.host not in ("", "*", socket.gethostname()):
-                label += f"  ·  {item.host} only"
-            sys.stdout.buffer.write(f"{label}\0info\x1f{item.key}\n".encode())
+        sys.stdout.buffer.write("".join(picker_rows()).encode())
     else:
         # Rofi also passes the display label as an argument. Use the opaque row ID.
         key = os.environ.get("ROFI_INFO", "")

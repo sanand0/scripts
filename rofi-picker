@@ -3,9 +3,11 @@
 set -euo pipefail
 dir="$(dirname "$0")"
 rofi_dir="$dir/rofi"
-export ROFI_SOURCE_WINDOW="$(xdotool getactivewindow 2>/dev/null || true)"
-
 mode="${1:-}"
+# Project actions need the original window, captured before the first menu.
+if [[ "$mode" != c && "$mode" != panel ]]; then
+    export ROFI_SOURCE_WINDOW="$(xdotool getactivewindow 2>/dev/null || true)"
+fi
 if [[ -z "$mode" ]]; then
     # Bind letters directly: full descriptions stay visible, with no ambiguous
     # fuzzy matches (e.g. 't' matching both Tabs and Transformations).
@@ -36,23 +38,26 @@ case "$mode" in
     d) script="$rofi_dir/rofi-directories.sh" ;;
     b|t) script="$rofi_dir/rofi-chrome-tabs.sh" ;;
     c) script="$rofi_dir/rofi-commands.py" ;;
+    panel)
+        script="$rofi_dir/rofi-commands.py"
+        export ROFI_COMMANDS_PANEL_ONLY=1
+        ;;
     *) printf 'Unknown picker: %s\n' "$mode" >&2; exit 2 ;;
 esac
 
 # GNOME's shortcut environment lacks mise's zoxide/fd binaries. Initialise
 # after choosing a mode so the first menu and direct P/M shortcuts stay fast.
-if [[ "$mode" == f || "$mode" == d || "$mode" == c ]]; then
+if [[ "$mode" == f || "$mode" == d ]]; then
     eval "$(mise env -s bash)"
 fi
 
 # Script modes share exactly the same Enter and context-menu keys.
-matching=()
-# Preserve usage order among fuzzy matches in the command palette.
-[[ "$mode" == c ]] && matching=(-matching fuzzy -no-sort)
+options=(-show-icons)
+# Rofi keeps the initial registry order and ranks fuzzy matches as you type.
+[[ "$mode" == c ]] && options=(-matching fuzzy -sort -sorting-method fzf -theme-str 'window {width: 80%;}')
 export ROFI_PICKER_PIDFILE="$(mktemp)"
 trap 'rm -f "$ROFI_PICKER_PIDFILE"' EXIT
-rofi -show "$mode" -modes "$mode:$script" -show-icons \
-    "${matching[@]}" \
+rofi -show "$mode" -modes "$mode:$script" "${options[@]}" \
     -kb-accept-alt "" -kb-accept-custom "" -kb-accept-custom-alt "" \
     -kb-custom-1 "Control+Return,Alt+Return" &
 pid=$!

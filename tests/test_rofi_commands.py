@@ -179,9 +179,31 @@ class CommandTests(unittest.TestCase):
     def test_script_lists_command_rows_without_gnome(self):
         env = dict(os.environ, ROFI_RETV="0", ROFI_COMMANDS_NO_PANEL="1", XDG_STATE_HOME=str(self.home))
         result = subprocess.run([str(SOURCE)], env=env, check=True, capture_output=True)
-        self.assertIn(b"Command: Backup WhatsApp\x00info\x1fcommand:whatsapp-backup", result.stdout)
-        self.assertIn(b"Command: Refresh Rofi file index", result.stdout)
-        self.assertNotIn(b"Panel:", result.stdout)
+        self.assertIn(b"Backup WhatsApp", result.stdout)
+        self.assertIn(b"\x00info\x1fcommand:whatsapp-backup", result.stdout)
+        self.assertIn(b"Refresh Rofi file index", result.stdout)
+        self.assertNotIn(b"GNOME panel controls", result.stdout)
+
+    def test_picker_shows_input_and_command_without_enumerating_panel(self):
+        self.registry.write_text(
+            "Find <slots>\tresult\t~\tprintf '%s' $argv | cat & true\tfind\t*\ttimezone,duration\n"
+        )
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            MODULE, "panel_items", side_effect=AssertionError("slow panel scan")
+        ), patch.object(MODULE, "events", return_value=iter(())):
+            output = "".join(MODULE.picker_rows())
+        self.assertIn("\0markup-rows\x1ftrue", output)
+        self.assertIn("<b>INPUT</b> Time zone + Duration  ·  Find &lt;slots&gt;", output)
+        self.assertIn("cat &amp; true</span>", output)
+        self.assertIn("\0info\x1fcommand:find\x1fmeta\x1f", output)
+        self.assertIn(f"\0info\x1f{MODULE.PANEL_MENU}", output)
+
+    def test_panel_submenu_lists_only_live_panel_actions(self):
+        with patch.dict(os.environ, {"ROFI_COMMANDS_PANEL_ONLY": "1"}), patch.object(
+            MODULE, "panel_items", return_value=[MODULE.Item("Sound & Power", "panel")]
+        ), patch.object(MODULE, "configured_items", side_effect=AssertionError("unneeded registry read")):
+            output = "".join(MODULE.picker_rows())
+        self.assertIn("Sound &amp; Power\0info\x1fpanel:Sound & Power", output)
 
     def test_rofi_selection_uses_info_with_display_label_argument(self):
         with patch.object(sys, "argv", ["rofi-commands.py", "Command: Backup"]), patch.dict(

@@ -115,6 +115,61 @@ def test_vtt_to_text_runs_through_clipboard_menu(tmp_path):
     assert "VTT to text" in (tmp_path / "activations.tsv").read_text()
 
 
+def test_cancelled_clipboard_menu_leaves_no_error_or_clipboard_write(tmp_path):
+    result = run_shell(f'''
+        source "$1"
+        DEBUG_LOG='{tmp_path}/debug.log'
+        clipboard_get() {{ printf 'already copied'; }}
+        clipboard_set() {{ exit 98; }}
+        rofi() {{ cat >/dev/null; return 1; }}
+        notify-send() {{ exit 99; }}
+        main
+    ''')
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert not (tmp_path / "debug.log").exists()
+
+
+@pytest.mark.parametrize("plain,expected_status", [("already copied", 1), ("<p>Raw HTML</p>", 0)])
+def test_direct_conversion_explains_missing_html_and_accepts_raw_markup(tmp_path, plain, expected_status):
+    result = run_shell(f'''
+        source "$1"
+        DEBUG_LOG='{tmp_path}/debug.log'
+        ACTIVATION_LOG='{tmp_path}/activations.tsv'
+        clipboard_get_html() {{ :; }}
+        clipboard_get() {{ printf '%s' '{plain}'; }}
+        clipboard_set() {{ cat; }}
+        html_to_markdown() {{ cat; }}
+        notify-send() {{ printf '%s\\n' "$*" >&2; }}
+        main --html-to-markdown
+    ''')
+    assert result.returncode == expected_status, result.stderr
+    if expected_status:
+        assert "HTML → Markdown" in result.stderr
+        assert "Copy rich text" in result.stderr
+        assert plain not in (tmp_path / "debug.log").read_text()
+        assert result.stdout == ""
+    else:
+        assert result.stdout == plain * 2
+
+
+def test_x11_html_reader_only_requests_an_advertised_target():
+    result = run_shell('''
+        source "$1"
+        unset WAYLAND_DISPLAY
+        DISPLAY=:fixture
+        xclip() {
+            if [[ " $* " == *" -t TARGETS "* ]]; then
+                printf 'TARGETS\\nUTF8_STRING\\n'
+            else
+                printf 'plain text returned for an unknown target'
+            fi
+        }
+        clipboard_get_html
+    ''')
+    assert result.returncode == 0
+    assert result.stdout == ""
+
 @pytest.mark.skipif(not shutil.which("fish") or not shutil.which("jaq"), reason="needs fish and jaq")
 @pytest.mark.parametrize("manual,automatic,expected", [
     ({"en-US": [{"ext": "vtt", "url": "manual"}]},
@@ -149,6 +204,8 @@ def test_direct_html_conversion_preserves_clipboard_on_failure(tmp_path, monkeyp
         content = "#!/bin/bash\n"
         if tool == "xclip":
             content += f'if [[ " $* " != *" -o "* ]]; then echo write >> "{writes}"; exit; fi\n'
+            if tool != failed_tool:
+                content += 'if [[ " $* " == *" -t TARGETS "* ]]; then printf "text/html\\n"; exit; fi\n'
         content += "exit 1\n" if tool == failed_tool else "printf '<p>Keep</p>'\n"
         target = tmp_path / tool
         target.write_text(content)
@@ -177,11 +234,14 @@ def test_html_conversion_updates_expected_selections(tmp_path, monkeypatch, back
         elif tool == "mise":
             body = "cat >/dev/null; printf '**Converted**'"
         else:
-            body = f'if [[ "$0" == *wl-paste || " $* " == *" -o "* ]]; then printf "<p>HTML only</p>"; else printf "%s\\t%s\\n" "$*" "$(cat)" >> "{writes}"; fi'
+            body = f'''if [[ " $* " == *" -t TARGETS "* ]]; then printf "text/html\\n";
+            elif [[ "$0" == *wl-paste || " $* " == *" -o "* ]]; then printf "<p>HTML only</p>";
+            else printf "%s\\t%s\\n" "$*" "$(cat)" >> "{writes}"; fi'''
         target = tmp_path / tool
         target.write_text("#!/bin/bash\n" + body + "\n")
         target.chmod(0o755)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("PATH", str(tmp_path) + ":/usr/bin:/bin")
     monkeypatch.setenv("DISPLAY", ":test")
     monkeypatch.setenv("ROFI_CLIP_DEBUG_LOG", str(tmp_path / "debug.log"))
