@@ -159,10 +159,10 @@ Set up Plutonium as an SSH server via Tailscale. After logging into Tailscale as
 ```powershell
 winget install--id Tailscale.Tailscale
 
-# Private HTTPS: keep file browsing separate from the Tailrun command API
+# Private HTTPS: direct files on 443 and the Tailrun command API on 10000
 tailscale set --unattended=true
 tailscale serve --bg --https=443 --set-path=/~/ "$env:USERPROFILE"
-tailscale serve --bg --https=443 --set-path=/tailrun http://127.0.0.1:8767
+tailscale serve --bg --https=10000 --set-path=/tailrun http://127.0.0.1:8767
 tailscale drive share anand "C:\Users\Anand"
 
 # This can be slow. Download from https://github.com/PowerShell/Win32-OpenSSH/releases into C:\Program Files\OpenSSH. Run install-sshd.ps1 as Admin PowerShell.
@@ -350,8 +350,17 @@ if (Get-ScheduledTask -TaskName Tailrun -ErrorAction SilentlyContinue) {
 
 No restart is required when updating tasks - they are run as sub-processes. Only restart if runner.py changes.
 Stop any manually launched runner, then run `Start-ScheduledTask -TaskName Tailrun`.
-Check `Get-ScheduledTaskInfo -TaskName Tailrun`, `tailscale serve status`, and <https://plutonium.tail87dc61.ts.net/tailrun/> from another tailnet device.
-S4U runs without a password or admin privileges. The home-directory share (`/~/`) is on the same HTTPS port **443** origin as Tailrun (checked 30 Nov 2026). Port **8443** is used by AI Chat Viewer (`~/code/ai-chat-viewer`).
+Check `Get-ScheduledTaskInfo -TaskName Tailrun`, `tailscale serve status`, and <https://plutonium.tail87dc61.ts.net:10000/tailrun/> from another tailnet device.
+S4U runs without a password or admin privileges. Point direct Tailrun clients at `https://plutonium.tail87dc61.ts.net:10000/tailrun/run`. Keep port 443 for the launcher and the direct `/~/` file mount.
+
+## Personal Apps
+
+The working checkout is `C:\code\personal-apps`. From Graphene, run `just test` and `just plutonium` in `~/code/personal-apps`. This stages and probes a temporary loopback service, backs up the current configuration, SQLite state and task definitions, then swaps the separate `C:\code\personal-apps.live` copy. Scheduled task `AIChatViewer` retains its existing S4U account and runs the new release at `127.0.0.1:8768`.
+
+Tailscale Serve uses port 8443 for Chats and Swipe and port 443 for the launcher and direct files. The one-time `just routes` migration adds the launcher root, moves Tailrun to 10000, and removes its old 443 proxy. It verifies the isolated Tailrun route before removing the old proxy. Run it after verifying the new app at 8443. Never enable Funnel. See the [Personal Apps repository](https://github.com/sanand0/personal-apps) for smoke checks and rollback.
+
+The launcher shortcuts are in `%USERPROFILE%\.config\personal-apps\home\index.html`. Edit its JSON in place. Swipe data lives in `%USERPROFILE%\Dropbox\Apps\swipe`; Chats continues to use its existing state database.
+
 
 ## Google Workspace
 
