@@ -9,8 +9,9 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def forbid_real_subprocesses(monkeypatch):
+def forbid_real_subprocesses(monkeypatch, tmp_path):
     import subprocess
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path/'xdg-cache'))
     def forbidden(*args, **kwargs):
         pytest.fail(f'Unit test attempted a real subprocess: {args[0][0]}')
     monkeypatch.setattr(subprocess, 'run', forbidden)
@@ -576,6 +577,34 @@ def test_search_stops_after_first_matching_calendar_and_account(tmp_path, monkey
     assert len(identities) == 1
 
 
+def test_recording_can_use_a_different_authenticated_profile(monkeypatch):
+    import json
+
+    m = load()
+    row = event(_account='default@example.test', _profile='default',
+                attachments=[{'fileId': 'same-recording', 'mimeType': 'video/mp4'}])
+    monkeypatch.setattr(m, 'profiles', lambda: [Path('default'), Path('course')])
+    checked = []
+
+    def metadata(args, *, config_dir):
+        params = json.loads(args[-1])
+        if args[:3] == ['drive', 'about', 'get']:
+            assert config_dir == 'course'
+            return {'user': {'emailAddress': 'course@example.test'}}
+        assert params['fileId'] == 'same-recording'
+        checked.append(config_dir)
+        if config_dir == 'default':
+            raise m.subprocess.CalledProcessError(1, args, output='{"error":{"code":404,"reason":"notFound"}}')
+        return {'capabilities': {'canDownload': True}}
+
+    monkeypatch.setattr(m, 'gws_json', metadata)
+    result = m.source_account(row)
+    assert result['_account'] == 'course@example.test'
+    assert result['_profile'] == 'course'
+    assert result['attachments'] == row['attachments']
+    assert checked == ['default', 'course']
+
+
 @pytest.mark.parametrize('stage', ['metadata', 'download'])
 @pytest.mark.parametrize('code', [403, 404])
 def test_optional_chat_failure_is_one_warning_without_raw_api_error(tmp_path, monkeypatch, capsys, stage, code):
@@ -758,6 +787,51 @@ def test_scan_rejects_invalid_or_ambiguous_options(tmp_path, monkeypatch, flags)
     assert result.exit_code != 0
 
 
+def test_parallel_meet_jobs_lock_the_note_not_the_command(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    m = load()
+    first, second = event('First'), event('Second')
+    started = {title: Event() for title in ['First', 'Second']}
+    finish = Event()
+
+    def transcribe(row, *args, **kwargs):
+        started[row['summary']].set()
+        assert finish.wait(3)
+
+    monkeypatch.setattr(m, 'transcribe_meeting', transcribe)
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(m.process_meeting, row, tmp_path, tmp_path, False) for row in (first, second)]
+        try:
+            assert all(signal.wait(2) for signal in started.values())
+            with pytest.raises(ValueError, match=r'Already transcribing .*First\.md'):
+                m.process_meeting(first, tmp_path, tmp_path, False)
+        finally:
+            finish.set()
+        for job in jobs:
+            job.result()
+    m.process_meeting(first, tmp_path, tmp_path, False)
+
+
+def test_all_calendar_reads_overlap_without_reordering(monkeypatch):
+    from threading import Barrier
+
+    m = load()
+    concurrent = Barrier(2, timeout=2)
+
+    def responses(_profile, resource, params, _key):
+        if resource.endswith('calendarList list'):
+            return [{'id': 'first'}, {'id': 'second'}]
+        concurrent.wait()
+        return [{'id': params['calendarId']}]
+
+    monkeypatch.setattr(m, 'items', responses)
+    now = datetime.now().astimezone()
+    rows = list(m.calendar_events('profile', now, now, True))
+    assert [page[0]['id'] for _, page in rows] == ['first', 'second']
+
+
 def test_scan_explicit_after_overrides_default_lookback(tmp_path, monkeypatch):
     from typer.testing import CliRunner
     m = load()
@@ -776,6 +850,22 @@ def test_scan_skips_complete_document_alias_and_includes_empty_transcript(tmp_pa
     complete = event('Calendar title', attachments=[{'fileId': 'recording', 'mimeType': 'video/mp4'}, {'fileId': 'notes-id', 'mimeType': 'application/vnd.google-apps.document'}])
     empty = event('Empty', attachments=[{'fileId': 'empty-recording', 'mimeType': 'video/mp4'}])
     assert m.pending_meetings([complete, empty], tmp_path) == [empty]
+
+
+def test_pending_hides_renamed_complete_recording_with_matching_time(tmp_path):
+    m = load()
+    row = event('Agentic AI Services PeMa Quadrant Briefing - Straive', '2026-12-08T19:30:00+08:00',
+                attachments=[{'fileId': 'recording', 'mimeType': 'video/mp4'}])
+    row['end'] = {'dateTime': '2026-12-08T20:30:00+08:00'}
+    note = tmp_path/'2026-12-08 AIM Agentic AI Services PeMa Quadrant.md'
+    stamp = int(datetime.fromisoformat('2026-12-08T20:33:00+08:00').timestamp() * 1e9)
+    content = f'---\ntranscription_status: complete\naudio_source: {{mtime_ns: {stamp}}}\n---\n\n## Transcript\n\nSpoken text.\n'
+    note.write_text(content)
+    assert m.pending_meetings([row], tmp_path) == []
+    note.write_text(content.replace('complete', 'incomplete'))
+    assert m.pending_meetings([row], tmp_path) == [row]
+    note.write_text(content.replace(str(stamp), '1'))
+    assert m.pending_meetings([row], tmp_path) == [row]
 
 
 def test_scan_batch_failure_stops_before_next_recording(tmp_path, monkeypatch):

@@ -22,6 +22,9 @@ stop before searching more calendars/accounts. --date is a local calendar day;
 --scan checks all calendars for recordings without completed local transcripts;
 --days defaults to 7. Explicit --date/--after override that default window.
 --list-pending emits labels and argv for selecting one exact recording.
+For automatic picks, another configured account can supply the same attached
+recording if the calendar account lacks access. A title lookup with --account
+uses the specified account.
 Speaker context comes from --transcript, an attached Google Docs transcript,
 matching local Meet captions, or embedded speech captions, in that order.
 Local captions are searched in ~/Downloads and
@@ -38,7 +41,9 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from difflib import SequenceMatcher
 from importlib.machinery import SourceFileLoader
 from itertools import count
 from pathlib import Path
@@ -95,12 +100,17 @@ def gws_json(args: list[str], *, config_dir: str) -> dict:
     return json.loads(result.stdout)
 
 
-def unavailable_file(exc: subprocess.CalledProcessError, label: str, *, attachment: str = '') -> None:
+def file_is_inaccessible(exc: subprocess.CalledProcessError) -> bool:
     error = json.loads(exc.stdout or '{}').get('error', {})
     code = error.get('code')
     reason = error.get('reason', '').lower()
-    if code not in (403, 404) or 'quota' in reason or 'limit' in reason:
+    return code in (403, 404) and 'quota' not in reason and 'limit' not in reason
+
+
+def unavailable_file(exc: subprocess.CalledProcessError, label: str, *, attachment: str = '') -> None:
+    if not file_is_inaccessible(exc):
         raise exc
+    code = json.loads(exc.stdout or '{}')['error']['code']
     details = f' {attachment} (HTTP {code})' if attachment else ''
     log(f'WARNING skipping inaccessible {label}{details}.' + (' Use --chat FILE to supply its messages.' if label == 'chat' else ''))
 
@@ -152,6 +162,63 @@ def choose(events: list[dict], query: str) -> dict:
     return max(exact or rows, key=lambda e: (datetime.fromisoformat(e['start']['dateTime']), len(e.get('attachments', [])), e.get('organizer', {}).get('email') == e.get('_account')))
 
 
+def calendar_events(profile: str, low: datetime, high: datetime, all_calendars: bool):
+    calendars = items(profile, 'calendar calendarList list', {'maxResults': 250, 'showHidden': all_calendars, 'fields': 'items(id),nextPageToken'}, 'items')
+
+    def read(calendar: dict) -> tuple[dict, list[dict]]:
+        params = {'calendarId': calendar['id'], 'timeMin': low.isoformat(), 'timeMax': high.isoformat(), 'maxResults': 2500, 'singleEvents': all_calendars, 'fields': 'items(id,summary,start,end,recurrence,status,attachments,organizer,hangoutLink),nextPageToken'}
+        return params, list(items(profile, 'calendar events list', params, 'items'))
+
+    if all_calendars:
+        # This path visits every calendar. Overlap independent requests while
+        # yielding in calendar order so duplicate recording selection stays stable.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            yield from pool.map(read, calendars)
+    else:
+        yield from map(read, calendars)
+
+
+def profiles() -> list[Path]:
+    default = Path(os.environ.get('GOOGLE_WORKSPACE_CLI_CONFIG_DIR', Path.home()/'.config/gws'))
+    others = (p for p in (Path.home()/'.config').glob('gws-*@*') if '-before-' not in p.name
+              and any((p/name).exists() for name in ('credentials.enc', 'credentials.json')))
+    return list(dict.fromkeys([default, *others]))
+
+
+def profile_email(profile: str) -> str:
+    return gws_json(['drive', 'about', 'get', '--params', '{"fields":"user(emailAddress)"}'],
+                    config_dir=profile)['user']['emailAddress']
+
+
+def source_account(event: dict) -> dict:
+    """Allow another authenticated profile to read the selected Drive recording."""
+    original = event.get('_profile')
+    configured = [str(profile) for profile in profiles()]
+    recordings = [a['fileId'] for a in event.get('attachments', [])
+                  if a.get('mimeType', '').startswith(('video/', 'audio/'))]
+    if not recordings or original not in configured or len(configured) < 2:
+        return event
+
+    def accessible(profile: str, file_id: str) -> bool:
+        params = json.dumps({'fileId': file_id, 'fields': 'capabilities(canDownload)'})
+        try:
+            result = gws_json(['drive', 'files', 'get', '--params', params], config_dir=profile)
+        except subprocess.CalledProcessError as exc:
+            if file_is_inaccessible(exc):
+                return False
+            raise
+        return result.get('capabilities', {}).get('canDownload') is True
+
+    for profile in dict.fromkeys([original, *configured]):
+        if all(accessible(profile, file_id) for file_id in recordings):
+            if profile == original:
+                return event
+            account = profile_email(profile)
+            log(f'Using {account} for the recording attached to the selected event.')
+            return {**event, '_profile': profile, '_account': account}
+    return event  # Existing local audio or an explicit source override can still be usable.
+
+
 def search(query: str, low: datetime, high: datetime, accounts: list[str], *, all_calendars: bool = False) -> list[dict]:
     # A bare phrase cannot exactly match call's dated stem: a recent hit wins outright.
     if not all_calendars and high - low > timedelta(days=90) and not re.match(r'^\d{4}-\d{2}-\d{2} ', query):
@@ -159,18 +226,14 @@ def search(query: str, low: datetime, high: datetime, accounts: list[str], *, al
         if recent := search(query, cutoff, high, accounts):
             return recent
         high = cutoff  # No recent hit: search all older history, without a hidden cutoff.
-    profiles = [Path(os.environ.get('GOOGLE_WORKSPACE_CLI_CONFIG_DIR', Path.home()/'.config/gws'))]
-    profiles += [p for p in (Path.home()/'.config').glob('gws-*@*') if '-before-' not in p.name and any((p/name).exists() for name in ('credentials.enc', 'credentials.json'))]
     found, seen = [], set()
-    for profile in dict.fromkeys(profiles):
-        email = gws_json(['drive', 'about', 'get', '--params', '{"fields":"user(emailAddress)"}'], config_dir=str(profile))['user']['emailAddress']
+    for profile in profiles():
+        email = profile_email(str(profile))
         if email in seen or accounts and email not in accounts:
             continue
         seen.add(email)
         log(f'Searching {email}…')
-        for calendar in items(str(profile), 'calendar calendarList list', {'maxResults': 250, 'showHidden': all_calendars, 'fields': 'items(id),nextPageToken'}, 'items'):
-            params = {'calendarId': calendar['id'], 'timeMin': low.isoformat(), 'timeMax': high.isoformat(), 'maxResults': 2500, 'singleEvents': all_calendars, 'fields': 'items(id,summary,start,end,recurrence,status,attachments,organizer,hangoutLink),nextPageToken'}
-            events = list(items(str(profile), 'calendar events list', params, 'items'))
+        for params, events in calendar_events(str(profile), low, high, all_calendars):
             for event in sorted(events, key=lambda e: e.get('start', {}).get('dateTime', ''), reverse=True):
                 if event.get('status') == 'cancelled' or 'dateTime' not in event.get('start', {}):
                     continue
@@ -450,12 +513,30 @@ def scaffold_note(note: Path, title: str, prompt: str | None = None) -> None:
 
 
 def process_meeting(event: dict, input_dir: Path, out_dir: Path, dry_run: bool, chat_file: Path | None = None, local_chat: str = '', transcript_file: Path | None = None, local_transcript: str = '', *, keep: bool = False) -> None:
+    note = note_path(event, out_dir)
+    if dry_run or os.name != 'posix':
+        return transcribe_meeting(event, input_dir, out_dir, note, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
+
+    import fcntl
+
+    # Lock the destination, so manual and palette jobs can coexist on different notes.
+    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'sanand-scripts/meetcall/locks'
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = hashlib.sha256(os.fsencode(note.resolve())).hexdigest()
+    with (cache/key).open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f'Already transcribing {note.name} in another terminal.') from None
+        return transcribe_meeting(event, input_dir, out_dir, note, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
+
+
+def transcribe_meeting(event: dict, input_dir: Path, out_dir: Path, note: Path, dry_run: bool, chat_file: Path | None, local_chat: str, transcript_file: Path | None, local_transcript: str, *, keep: bool) -> None:
     recordings = [a for a in event.get('attachments', []) if a.get('mimeType', '').startswith(('video/', 'audio/'))]
     documents = [a for a in event.get('attachments', []) if a.get('mimeType') == 'application/vnd.google-apps.document']
     chats = [a for a in event.get('attachments', []) if a.get('mimeType') == 'text/plain' and 'chat' in a.get('title', '').lower()]
     title = stem(event)
     archive = Path.home()/'Downloads'/title if keep else None
-    note = note_path(event, out_dir)
     audio = input_dir/f'{note.stem}.opus'
     _, existing, _ = call.read_existing_note(note)
     complete = call.has_transcript_content(existing) and call.note_metadata(existing).get('transcription_status') != 'incomplete'
@@ -541,13 +622,41 @@ def pending_meetings(events: list[dict], out_dir: Path) -> list[dict]:
         recordings = {a['fileId'] for a in event.get('attachments', []) if a.get('mimeType', '').startswith(('video/', 'audio/'))}
         if not recordings or recordings <= seen:
             continue
-        _, markdown, _ = call.read_existing_note(note_path(event, out_dir))
-        if call.has_transcript_content(markdown) and call.note_metadata(markdown).get('transcription_status') != 'incomplete':
+        note = note_path(event, out_dir)
+        _, markdown, _ = call.read_existing_note(note)
+        if (call.has_transcript_content(markdown) and call.note_metadata(markdown).get('transcription_status') != 'incomplete'
+                or not note.exists() and completed_local_recording(event, out_dir)):
             seen.update(recordings)
             continue
         seen.update(recordings)
         pending.append(event)
     return pending
+
+
+def completed_local_recording(event: dict, out_dir: Path) -> bool:
+    """Recognize a uniquely matching local recording saved under an edited title."""
+    title = stem(event)
+    words = re.findall(r'\w+', title[11:].casefold())
+    if len(words) < 5:
+        return False
+    start = datetime.fromisoformat(event['start']['dateTime']).timestamp()
+    end = datetime.fromisoformat(event.get('end', event['start'])['dateTime']).timestamp()
+    candidates = 0
+    for path in out_dir.glob(f'{title[:10]} *.md'):
+        other = re.findall(r'\w+', path.stem[11:].casefold())
+        shared = SequenceMatcher(None, words, other, autojunk=False).find_longest_match().size
+        if shared < 5 or shared * 5 < min(len(words), len(other)) * 4 or shared * 10 < max(len(words), len(other)) * 7:
+            continue
+        _, markdown, _ = call.read_existing_note(path)
+        metadata = call.note_metadata(markdown)
+        source = metadata.get('audio_source')
+        if not isinstance(source, dict) or not isinstance(mtime_ns := source.get('mtime_ns'), int):
+            continue
+        if start <= mtime_ns / 1e9 <= end + 3600:
+            if metadata.get('transcription_status') == 'incomplete' or not call.has_transcript_content(markdown):
+                return False
+            candidates += 1
+    return candidates == 1
 
 
 @app.command(help=__doc__)
@@ -597,7 +706,7 @@ def main(
         selected = pending[:limit] if limit else pending
         if list_pending:
             choices = [
-                {'label': meeting_label(event), 'args': [
+                {'label': meeting_label(event), 'note': str(note_path(event, out_dir)), 'args': [
                     '--event-id=' + event['id'], '--date=' + datetime.fromisoformat(
                         event['start']['dateTime']).astimezone().date().isoformat(),
                     '--account=' + event['_account'],
@@ -617,6 +726,8 @@ def main(
         for index, event in enumerate(selected, 1):
             typer.echo(f'\n{"Previewing" if dry_run else "Processing"} [{index}/{len(selected)}]')
             sys.stdout.flush()
+            if not account:
+                event = source_account(event)
             process_meeting(event, input_dir, out_dir, dry_run, keep=keep)
         return
     if event_id:
@@ -628,6 +739,8 @@ def main(
             raise ValueError('The selected Meet recording is no longer available.')
     else:
         event = choose(search(phrase.strip(), low, high, account), phrase.strip())
+    if not account or event_id:
+        event = source_account(event)
     process_meeting(event, input_dir, out_dir, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
 
 
