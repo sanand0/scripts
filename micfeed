@@ -11,12 +11,12 @@ follows that output. Choosing a hardware mic there changes its voice input.
 In phone on mode, you also hear the phone through the selected output.
 Each phone mode replaces the previous mode. Pair your phone and select
 the laptop for Bluetooth audio. The phone app must use Bluetooth Hands-Free
-audio to receive Linux playback as microphone input.
+audio. Phone on sends the selected microphone and Linux playback to the phone.
 
 Examples:
   micfeed phone in               # Phone playback → Mic Feed
   micfeed phone out              # Linux playback → phone mic
-  micfeed phone on               # Both directions and local listening
+  micfeed phone on               # Two-way audio, including the headset mic
   micfeed --format json | jaq .  # Show both feeds and their modes
 
 Use micfeed system on|off to independently share the default sound output
@@ -195,14 +195,15 @@ class Graph:
                 run("pw-metadata", "-n", "default", "0", VOICE_SOURCE, json.dumps({"name": mic}), "Spa:String:JSON")
             run("wpctl", "set-default", str(self.node_ids[MIX_OUT]))
 
-    def pairs(self, source: str, *, monitor: bool = False) -> Pairs:
+    def pairs(self, source: str, *, target: str = MIX_IN, monitor: bool = False) -> Pairs:
         src = self.channels(source, "out", monitor=monitor)
-        dst = self.channels(MIX_IN, "in")
+        dst = self.channels(target, "in")
         if dst and "MONO" in src:
             return {(src["MONO"], d) for d in dst.values()}
         return {(src[c], d) for c, d in dst.items()} if dst.keys() <= src.keys() else set()
 
     def routes_for(self, preferred: str = "") -> dict[str, Pairs]:
+        mic = self.microphone(preferred)
         system = self.pairs(self.default_sink, monitor=True) if self.settings[Feed.system].get("value") else set()
         # In duplex mode the phone plays locally. The system monitor already contains it.
         local_phone = self.phone_mode == Action.on and self.default_sink in self.node_ids
@@ -212,13 +213,13 @@ class Graph:
                 if name.startswith("bluez_input."):
                     to_mix.update(self.pairs(name))
         return {
-            "microphone": self.pairs(self.microphone(preferred)),
+            "microphone": self.pairs(mic),
             "system": system,
             "phone": to_mix,
-            "phone_return": self.return_pairs(),
+            "phone_return": self.return_pairs(mic),
         }
 
-    def return_pairs(self) -> Pairs:
+    def return_pairs(self, mic: str) -> Pairs:
         if self.phone_mode not in PHONE_OUT or not any(
             name.startswith("bluez_output.") for name in self.phone_nodes.values()
         ):
@@ -227,9 +228,13 @@ class Graph:
         # with the phone, so the phone never gets a copy of its own playback.
         playback = {port: channel for channel, port in self.channels(self.default_sink, "in").items()}
         returns = self.channels(RETURN, "in")
-        return {(src, port) for src, dst in self.connected
-                if dst in playback and self.ports.get(src, {}).get("node.id") not in self.phone_nodes
-                for channel, port in returns.items() if playback[dst] in {channel, "MONO"}}
+        pairs = {(src, port) for src, dst in self.connected
+                 if dst in playback and self.ports.get(src, {}).get("node.id") not in self.phone_nodes
+                 for channel, port in returns.items() if playback[dst] in {channel, "MONO"}}
+        # Take the mic directly so phone playback in Mic Feed cannot echo back.
+        if self.phone_mode == Action.on:
+            pairs |= self.pairs(mic, target=RETURN)
+        return pairs
 
     def phone_targets(self) -> dict[int, int]:
         # The return sink is silent unless return_pairs feeds it.
@@ -436,7 +441,8 @@ def phone_status(graph: Graph) -> dict:
         if listening:
             parts.append("Playing on the selected Linux output.")
         if mode in PHONE_OUT:
-            parts.append("Linux playback → phone mic." if outgoing else
+            source = "Microphone and Linux playback" if mode == Action.on else "Linux playback"
+            parts.append(f"{source} → phone mic." if outgoing else
                          "Waiting for a Bluetooth Hands-Free session and Linux sound output.")
         message = " ".join(parts)
     return {"mode": mode, "state": "on" if sharing else "ready" if enabled else "off",

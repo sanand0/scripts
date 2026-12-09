@@ -1,5 +1,26 @@
 # phoneaudio
 
+## Fix micfeed issue on phone, 09 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+When I run `micfeed phone on` and call someone on WhatsApp, I can hear them on my laptop USB headset, but they can't hear what I say via my laptop USB headset.
+But the rest is fine, i.e. laptop speaker output was audible to ChatGPT, phone audio output was audible to the laptop mic and to people at the other end of the laptop GMeet
+
+- Phone audio output -> [x] Laptop headset + [x] Laptop mic
+- Laptop audio output -> [x] Laptop headset + [x] Phone mic (at least for ChatGPT)
+- Phone audio input -> Disgregarded, correctly.
+- Laptop audio input -> [x] Laptop mic + [ ] Phone mic (can't be heard in WhatsApp and ChatGPT)
+
+Help me fix the last bit.
+
+--- <!-- steering -->
+
+Look at the guidance I recently gave under `## Extend to audio / speakers, 09 Dec 2026` and make sure they're still followed, too.
+
 ## Extend to audio / speakers, 09 Dec 2026
 
 <!--
