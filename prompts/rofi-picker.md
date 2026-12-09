@@ -22,8 +22,33 @@ I ran a command (can't remember which) and saw a clip-transform error notificati
 
 Just typing `micfeed phone on` after Ctrl + Alt + J could match the command and run it.
 
-<!-- codex resume 01a25891-37b6-7d53-aef5-8fdd29e06972 -->
+---
 
+When I run 'meetcall $argv', there are a few issues:
+
+- The list takes a long time to populate. I'd like it to be really quick, if possible. The list IS helpful, just very slow.
+- Sometimes, I know exactly what call to transcribe. I'd like to just type the $argv and have it match - I don't even need the list.
+- It doesn't let me run two meetcall commands in parallel. I definitely want to be able to do that - and am able to do this currently with two terminals.
+
+This may be an issue with some of the other commands as well. Factor in my preferences.
+
+---
+
+meetcall 'TDS Weekly Catchup' will fail because it only works with `--account anand@study.iitm.ac.in`. Factor in such.
+
+--- <!-- steering -->
+
+Reorder based on usage. For example, I use "meetcall $argv" a lot more than other meetcalls, so it should be higher up in the list.
+
+--- <!-- steering -->
+
+If the transcript is already present, e.g. for the "PeMa quadrant" call, then don't show it in the "meetcall $argv" list. Factor in such preferences for other commands as well.
+
+---
+
+For `meetcall $argv` and other commands that run on the terminal, print the command that was run on the terminal. That'll help me understand errors better.
+
+<!-- codex resume 01a25891-37b6-7d53-aef5-8fdd29e06972 -->
 
 ## VTT to text, 13 Nov 2026
 

@@ -53,8 +53,8 @@ fi
 
 # Script modes share exactly the same Enter and context-menu keys.
 options=(-show-icons)
-# Rofi keeps the initial registry order and ranks fuzzy matches as you type.
-[[ "$mode" == c ]] && options=(-matching fuzzy -sort -sorting-method fzf -theme-str 'window {width: 80%;}')
+# Match a phrase in the action or command, preserving usage order among matches.
+[[ "$mode" == c ]] && options=(-matching normal -no-tokenize -no-sort -theme-str 'window {width: 80%;}')
 export ROFI_PICKER_PIDFILE="$(mktemp)"
 trap 'rm -f "$ROFI_PICKER_PIDFILE"' EXIT
 rofi -show "$mode" -modes "$mode:$script" "${options[@]}" \

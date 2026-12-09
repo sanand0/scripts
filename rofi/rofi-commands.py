@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import html
 import json
 import os
@@ -12,6 +13,8 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -31,6 +34,8 @@ RECORDERS = {"audio-recording": r"^([^ ]*/)?ffmpeg .*Documents/calls/",
              "screen-recording": r"^([^ ]*/)?ffmpeg .*screenrecord-"}
 FISH_TITLE = 'function fish_title; printf "%s\\n" "$ROFI_TERMINAL_TITLE"; end'
 PANEL_MENU = "open-gnome-panel"
+MEET_CACHE_TTL = 15 * 60
+MEET_CACHE_MAX_AGE = 24 * 60 * 60
 
 
 @dataclass
@@ -228,7 +233,7 @@ def events() -> Iterator[dict]:
 def ordered(items: list[Item], history: list[dict], now: float) -> list[Item]:
     scores: defaultdict[str, float] = defaultdict(float)
     for row in history:
-        if row["status"] == "completed":
+        if row["status"] == "launched":
             scores[row["action"]] += 0.5 ** (max(0, now - row["start"]) / (14 * 86400))
     return sorted(items, key=lambda item: -scores[item.key])
 
@@ -274,9 +279,139 @@ def caption_files() -> list[Path]:
             for p in (Path.home() / folder).glob(pattern) if p.is_file()]
 
 
+def transcript_complete(path: Path) -> bool:
+    """Hide finished notes in pickers even when their source list is cached."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    if text.startswith("---\n"):
+        metadata = text.partition("\n---\n")[0]
+        if re.search(r'(?m)^transcription_status:\s*[\'"]?incomplete\b', metadata):
+            return False
+    match = re.search(r'(?ms)^##[ \t]+Transcript[ \t]*\n(.*?)(?=^##\s+|\Z)', text)
+    body = match[1].strip() if match else ""
+    return bool(body and body != "[Transcription pending: rerun call to resume.]")
+
+
+def completed_audio_notes(folder: Path) -> set[str]:
+    """Scan transcript headers in bulk before listing local audio files."""
+    if not folder.is_dir():
+        return set()
+
+    def matching(pattern: str) -> set[str]:
+        result = subprocess.run(["rg", "-l", "-U", "-P", "--null", "--glob", "*.md", "--", pattern,
+                                 str(folder)], text=True, capture_output=True)
+        if result.returncode not in (0, 1):
+            raise ValueError(result.stderr.strip() or "Could not check local transcripts.")
+        return {Path(path).stem for path in result.stdout.split("\0") if path}
+
+    present = matching(r"^##[ \t]+Transcript[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*(?!##\s+|\[Transcription pending:)\S")
+    incomplete = matching(
+        r'(?s)\A---\r?\n(?:(?!^---[ \t]*\r?$).)*?^transcription_status:[ \t]*[\'"]?incomplete\b'
+    )
+    return present - incomplete
+
+
 def fish(code: str, *args: str) -> list[str]:
     title = ["-C", FISH_TITLE] if "ROFI_TERMINAL_TITLE" in os.environ else []
     return ["fish", *title, "-c", code, "--", *args]
+
+
+def meet_cache() -> Path:
+    return (Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+            / "sanand-scripts/rofi-commands/meet-recordings-v2.json")
+
+
+def cached_meetings() -> tuple[list[dict], float]:
+    path = meet_cache()
+    try:
+        with path.open() as handle:
+            age = time.time() - os.fstat(handle.fileno()).st_mtime
+            return json.load(handle), age
+    except (OSError, ValueError):
+        return [], float("inf")
+
+
+def refresh_meetings() -> None:
+    path = meet_cache()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if cached_meetings()[1] < MEET_CACHE_TTL:
+            return
+        result = subprocess.run(fish("meetcall --scan --days 14 --list-pending"),
+                                text=True, capture_output=True, timeout=90, check=True)
+        choices = json.loads(result.stdout)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as handle:
+                temporary = Path(handle.name)
+                json.dump(choices, handle)
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
+def pick_meeting() -> list[str] | None:
+    cached, age = cached_meetings()
+    refreshing = age >= MEET_CACHE_TTL
+    if refreshing:
+        detach("--refresh-meet")
+    rows = []
+    stop = threading.Event()
+    options = ["rofi", "-dmenu", "-p", "Meet recording", "-format", "i:s", "-matching", "fuzzy",
+               "-kb-accept-alt", "", "-kb-accept-custom-alt", "", "-kb-accept-custom", "Shift+Return",
+               "-mesg", "Choose a recording, or type a title. Shift+Enter uses exactly what you typed."
+               + (" Recent recordings load in the background." if refreshing else "")]
+    with subprocess.Popen(options, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as menu:
+        def feed_rows() -> None:
+            def append_options(choices: list[dict]) -> None:
+                seen = {tuple(row["args"]) for row in rows}
+                for row in choices:
+                    key = tuple(row["args"])
+                    if row.get("note") and transcript_complete(Path(row["note"])):
+                        continue
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(row)
+                        label = " ".join(row["label"].replace("\0", "").split())
+                        menu.stdin.write(label + "\n")
+                menu.stdin.flush()
+
+            try:
+                with menu.stdin:
+                    if age < MEET_CACHE_MAX_AGE:
+                        append_options(cached)
+                    deadline = time.monotonic() + 95
+                    while refreshing and time.monotonic() < deadline and not stop.wait(0.15):
+                        updated, updated_age = cached_meetings()
+                        if updated_age < MEET_CACHE_TTL:
+                            append_options(updated)
+                            break
+            except BrokenPipeError:
+                pass  # The user submitted a title or cancelled while the list was loading.
+
+        feeder = threading.Thread(target=feed_rows)
+        feeder.start()
+        try:
+            value = menu.stdout.read().removesuffix("\n")
+            status = menu.wait()
+        finally:
+            stop.set()
+            feeder.join()
+    if status == 1:
+        return None
+    if status:
+        raise ValueError(f"Meet picker exited with status {status}.")
+    index, _, text = value.partition(":")
+    if index.isdecimal() and int(index) < len(rows):
+        return rows[int(index)]["args"]
+    return ["--", text.strip()] if text.strip() else None
 
 
 def collect_inputs(item: Item) -> list[str] | None:
@@ -292,18 +427,15 @@ def collect_inputs(item: Item) -> list[str] | None:
             args.append(value.strip())
             continue
         if kind == "meet":
-            result = subprocess.run(fish("meetcall --scan --days 14 --list-pending"),
-                                    text=True, capture_output=True, timeout=90)
-            if result.returncode:
-                raise ValueError(result.stderr.strip()[-1200:] or "Could not list recent Meet recordings.")
-            meetings = json.loads(result.stdout)
-            index = pick(prompt, [row["label"] for row in meetings])
-            if index is None:
+            if (selection := pick_meeting()) is None:
                 return None
-            args.extend(meetings[index]["args"])
+            args.extend(selection)
             continue
         if kind in ("audio", "caption"):
             paths = audio_files() if kind == "audio" else caption_files()
+            if kind == "audio":
+                completed = completed_audio_notes(Path.home() / "Dropbox/notes/transcripts")
+                paths = [path for path in paths if path.stem not in completed]
             paths.sort(key=lambda path: path.stat().st_mtime, reverse=True)
             labels = [f"{' '.join(p.name.splitlines())}  ·  {p.parent.relative_to(Path.home())}" for p in paths]
             index = pick(prompt, labels)
@@ -352,6 +484,29 @@ def command_argv(item: Item, args: list[str]) -> list[str]:
     return fish(checks + item.command, *args)
 
 
+def terminal_command(item: Item, args: list[str]) -> str:
+    """Show a Fish-pasteable command without changing how the job is executed."""
+    if item.ident and not args:
+        return item.command
+    simple = item.ident and re.fullmatch(r'[-\w./]+(?: +(?:[-\w./]+|\$argv|"\$argv\[[1-9]\d*\]"))*',
+                                         item.command)
+    values = args if simple else [item.command, *args]
+    quoted = subprocess.run(["fish", "--no-config", "-c", "string escape -- $argv", "--", *values],
+                            check=True, capture_output=True, text=True).stdout.rstrip("\n").split("\n")
+    if not item.ident:
+        return f"bash -lc {quoted[0]}"
+    if not simple:
+        return f"fish -c {quoted[0]} -- {' '.join(quoted[1:])}"
+
+    def expand(match: re.Match[str]) -> str:
+        if match[1] is None:
+            return " ".join(quoted)
+        index = int(match[1]) - 1
+        return quoted[index] if index < len(quoted) else "''"
+
+    return re.sub(r'"\$argv\[([1-9]\d*)\]"|\$argv', expand, item.command)
+
+
 def worker(item: Item, mode: str, args: list[str]) -> int:
     start, run = time.time(), uuid.uuid4().hex
     journal(item, mode, "launched", run, start)
@@ -377,7 +532,11 @@ def worker(item: Item, mode: str, args: list[str]) -> int:
         with output_file as output:
             try:
                 if item.lock:
-                    lock = (state_dir() / f"lock-{item.lock}").open("a")
+                    name = item.lock
+                    if name == "audio-transcription" and args:
+                        # WAV and Opus copies with the same basename target the same note.
+                        name += "-" + hashlib.sha256(Path(args[0]).stem.encode()).hexdigest()
+                    lock = (state_dir() / f"lock-{name}").open("a")
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
@@ -394,6 +553,8 @@ def worker(item: Item, mode: str, args: list[str]) -> int:
                     raise ValueError(f"Directory not found: {cwd}")
                 if item.host not in ("", "*", socket.gethostname()):
                     raise ValueError(f"Available on {item.host}.")
+                if mode == "terminal":
+                    print(f"Running in {cwd}\n{terminal_command(item, args)}\n", flush=True)
                 with subprocess.Popen(command_argv(item, args), cwd=cwd,
                                       stdin=subprocess.DEVNULL if output else None, stdout=output,
                                       stderr=subprocess.STDOUT if output else None) as process:
@@ -618,6 +779,8 @@ def main() -> None:
         usage_report("--json" in args)
     elif args == ["--refresh-audio"]:
         audio_state(refresh=True)
+    elif args == ["--refresh-meet"]:
+        refresh_meetings()
     elif args == ["--dump"]:
         for item in panel_items() + configured_items():
             print(f"{item.kind}\t{item.name}\t{item.x},{item.y}\t{item.mode}\t{item.command}")

@@ -1,5 +1,8 @@
 """Commands picker: dynamic panel entries, registry parsing and action routing."""
 import importlib.util
+import fcntl
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -53,6 +56,29 @@ class CommandTests(unittest.TestCase):
         self.assertIn("command:Backup", arguments)
         self.assertNotIn("xdotool", arguments)
 
+    def test_terminal_meet_command_displays_exact_copyable_arguments(self):
+        item = MODULE.Item("Meet recording", "command", ident="meet", command="meetcall $argv")
+        title = "TDS Ω 'quoted' $HOME; C:\\Audio\\meeting"
+        args = ["--", title]
+        display = MODULE.terminal_command(item, args)
+        self.assertTrue(display.startswith("meetcall -- "))
+        result = subprocess.run(["fish", "--no-config", "-c",
+                                 "function meetcall; printf '%s\\n' $argv; end; " + display],
+                                text=True, capture_output=True, check=True)
+        self.assertEqual(args, result.stdout.splitlines())
+
+    def test_terminal_command_displays_indexed_arguments_and_legacy_bash(self):
+        item = MODULE.Item("Prepare", "command", ident="prepare",
+                           command='callprompt --audio "$argv[1]" --caption "$argv[2]"')
+        self.assertEqual("callprompt --audio 'audio clip.opus' --caption 'meet captions.md'",
+                         MODULE.terminal_command(item, ["audio clip.opus", "meet captions.md"]))
+        legacy = MODULE.Item("Legacy", "command", command="printf '%s' hello | cat")
+        display = MODULE.terminal_command(legacy, [])
+        self.assertTrue(display.startswith("bash -lc "))
+        result = subprocess.run(["fish", "--no-config", "-c", display],
+                                text=True, capture_output=True, check=True)
+        self.assertEqual("hello", result.stdout)
+
     def test_background_executes_legacy_shell_and_logs_output(self):
         self.registry.write_text("Work\tbackground\t~\tprintf 'one\\ntwo\\n' | tail -1\n")
         with patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home)}):
@@ -93,6 +119,42 @@ class CommandTests(unittest.TestCase):
                 detach.assert_not_called()
         with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.home)}):
             self.assertEqual(["cancelled", "cancelled"], [r["status"] for r in MODULE.events()])
+
+    def test_meet_cache_reuses_success_and_keeps_it_if_refresh_fails(self):
+        choices = [{"label": "Meeting Ω", "args": ["--event-id=one", "--date=2026-12-01", "--account=test"]}]
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.home)}), patch.object(
+            MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(choices))
+        ) as scan:
+            MODULE.refresh_meetings()
+            self.assertEqual(choices, MODULE.cached_meetings()[0])
+            self.assertEqual(0o600, MODULE.meet_cache().stat().st_mode & 0o777)
+            MODULE.refresh_meetings()
+            scan.assert_called_once()
+            os.utime(MODULE.meet_cache(), (1, 1))
+            scan.side_effect = subprocess.CalledProcessError(1, ["meetcall"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                MODULE.refresh_meetings()
+            self.assertEqual(choices, MODULE.cached_meetings()[0])
+
+    def test_meet_input_forwards_typed_title_as_a_single_literal_argument(self):
+        item = MODULE.Item("Transcribe", "command", inputs=("meet",))
+        value = ["--", "--literal Ω; $HOME 'quoted'"]
+        with patch.object(MODULE, "pick_meeting", return_value=value):
+            self.assertEqual(value, MODULE.collect_inputs(item))
+        with patch.object(MODULE, "pick_meeting", return_value=None):
+            self.assertIsNone(MODULE.collect_inputs(item))
+
+    def test_local_transcription_lock_allows_a_different_output(self):
+        item = MODULE.Item("Local audio", "command", mode="background", cwd="~",
+                           command="true", ident="local", lock="audio-transcription")
+        key = hashlib.sha256(b"Same meeting").hexdigest()
+        with patch.dict(os.environ, {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home)}):
+            MODULE.state_dir().mkdir(parents=True)
+            with (MODULE.state_dir() / f"lock-audio-transcription-{key}").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(MODULE, "notify"):
+                    self.assertEqual(1, MODULE.worker(item, "background", ["Same meeting.wav"]))
+                    self.assertEqual(0, MODULE.worker(item, "background", ["Another meeting.opus"]))
 
     def test_result_preserves_arguments_and_working_directory(self):
         self.registry.write_text("Echo\tresult\t~\tpwd; printf '%s\\n' $argv\techo\t*\ttitle\n")
@@ -154,16 +216,32 @@ class CommandTests(unittest.TestCase):
             self.assertEqual("(No output)", pick.call_args.kwargs["message"])
             self.assertIn("exit 7", pick.call_args.args[0])
 
-    def test_recency_and_frequency_promote_successful_commands(self):
+    def test_recency_and_frequency_rank_launches_without_counting_lifecycle_twice(self):
         first, second = MODULE.configured_items()
         now = 2_000_000
         history = [
-            {"status": "completed", "action": first.key, "start": now - 30 * 86400},
-            {"status": "completed", "action": second.key, "start": now - 60},
-            {"status": "failed", "action": first.key, "start": now},
+            {"status": "launched", "action": first.key, "start": now - 30 * 86400},
+            {"status": "launched", "action": second.key, "start": now - 60},
+            {"status": "failed", "action": second.key, "start": now - 60},
+            {"status": "completed", "action": first.key, "start": now},
         ]
         self.assertEqual([second, first], MODULE.ordered([first, second], history, now))
         self.assertEqual([first, second], MODULE.ordered([first, second], [], now))
+
+    def test_audio_picker_hides_complete_notes_and_keeps_incomplete_ones(self):
+        notes = self.home / "Dropbox/notes/transcripts"
+        notes.mkdir(parents=True)
+        (notes / "Completed.md").write_text("## Transcript\n\nSome speech.\n")
+        (notes / "Partial.md").write_text("---\ntranscription_status: incomplete\n---\n\n## Transcript\n\nSome speech.\n")
+        records = [self.home / f"{name}.opus" for name in ("Completed", "Partial", "Missing")]
+        for path in records:
+            path.touch()
+        with patch.dict(os.environ, {"HOME": str(self.home)}), patch.object(
+            MODULE, "audio_files", return_value=records
+        ), patch.object(MODULE, "pick", return_value=None) as pick:
+            MODULE.collect_inputs(MODULE.Item("Audio", "command", inputs=("audio",)))
+        labels = pick.call_args.args[1]
+        self.assertEqual({"Partial.opus", "Missing.opus"}, {label.split()[0] for label in labels})
 
     def test_checked_in_registry_has_unique_ids_and_valid_fish(self):
         with patch.object(MODULE, "REGISTRY", SOURCE.with_suffix(".tsv")):

@@ -15,8 +15,8 @@ Play more songs like the last one	background	~/Music	play-music --next	music-mor
 Copy previously played song name	background	~/Music	set -l song (ug -v / music-history.tsv | tail -2 | head -1 | cut -f2); test -n "$song"; or begin; echo 'No previous song in music history.' >&2; exit 1; end; printf '%s' "$song" | xclip -selection clipboard; and printf '%s\n' "$song"	last-song	graphene			ug xclip
 Create meeting notes and record audio	terminal	~	meeting "$argv[1]"	meeting-notes	graphene	title	audio-recording	meeting ffmpeg code
 Start audio recording	terminal	~	record	record-audio	graphene		audio-recording	record ffmpeg
-Transcribe a Google Meet recording	terminal	~/code/scripts	meetcall $argv	meet-transcribe	graphene	meet	transcription	meetcall
-Transcribe a local audio recording	terminal	~/code/scripts	call -- "$argv[1]"	audio-transcribe	graphene	audio	transcription	call
+Transcribe a Google Meet recording	terminal	~/code/scripts	meetcall $argv	meet-transcribe	graphene	meet		meetcall
+Transcribe a local audio recording	terminal	~/code/scripts	call -- "$argv[1]"	audio-transcribe	graphene	audio	audio-transcription	call
 Find untranscribed meetings	result	~/code/scripts	meetcall --scan --days 3 --dry-run	meet-pending	graphene			meetcall
 List pending or incomplete transcripts	result	~/code/scripts	call --list-changes	transcript-changes	graphene			call
 Prepare pending transcription prompts	terminal	~/code/scripts	callprompt	callprompt-run	graphene		callprompt	callprompt
@@ -33,9 +33,9 @@ Verify Android phone backup	result	~	phonesync verify	phone-verify	graphene			ph
 Backup WhatsApp	terminal	~/code/scripts	./wabackup	whatsapp-backup	graphene
 Sync Graphene to Plutonium	background	~	systemctl --user start sync-plutonium.service	sync-plutonium	graphene		sync-plutonium	systemctl
 Run all daily backup jobs	background	~	systemctl --user start daily-activities.service	daily-backup	graphene		daily-backup	systemctl
-Publish website files	terminal	~/r2/files	palette-bisync "$HOME/r2/files" r2:files	site-files	graphene		rclone-sync	rclone nmcli palette-bisync
-Publish website media	terminal	~/r2/media	palette-bisync "$HOME/r2/media" r2:media	site-media	graphene		rclone-sync	rclone nmcli palette-bisync
-Sync Straive documents	terminal	~/Documents/straive	palette-bisync "$HOME/Documents/straive" gdrive-straive:straive	straive-docs	graphene		rclone-sync	rclone nmcli palette-bisync
+Publish website files	terminal	~/r2/files	palette-bisync "$HOME/r2/files" r2:files	site-files	graphene		site-files	rclone nmcli palette-bisync
+Publish website media	terminal	~/r2/media	palette-bisync "$HOME/r2/media" r2:media	site-media	graphene		site-media	rclone nmcli palette-bisync
+Sync Straive documents	terminal	~/Documents/straive	palette-bisync "$HOME/Documents/straive" gdrive-straive:straive	straive-docs	graphene		straive-docs	rclone nmcli palette-bisync
 Check failed background jobs	result	~/code/scripts	servicestatus --days 4 --no-ok	jobs-failed	graphene			servicestatus
 Check all background jobs	result	~/code/scripts	servicestatus	jobs-all	graphene			servicestatus
 Inspect scheduled job logs	terminal	~	timers	job-logs	graphene			timers
