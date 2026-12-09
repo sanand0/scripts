@@ -144,14 +144,6 @@ abbr --add mail cmdg
 abbr --add gcalcli 'uvx gcalcli'
 abbr --add agenda 'uvx gcalcli agenda --calendar $EMAIL --nodeclined $(date -Ihours) (date -I --date "+2 days")'
 
-# Google Tasks command line. https://chatgpt.com/c/6a6c3ec7-9928-83ec-8108-9e0e8d32d770
-function googletasks --description "Show open Google Tasks, newest first"
-    set -lx GOOGLE_WORKSPACE_CLI_CONFIG_DIR $HOME/.config/gws-root.node@gmail.com
-    gws tasks tasklists list --page-all --params '{"maxResults":100}' | jaq -r '.items[]? | [.id,.title] | @tsv' | while read id list
-        gws tasks tasks list --page-all --params (jaq -cn --arg id $id '{tasklist:$id,maxResults:100}') | jaq -c --arg list $list '.items[]? | {updated,title,notes:(.notes//""),list:$list}'
-    end | jaq -sr 'sort_by(.updated)|reverse|.[]|"- \(.updated|fromdateiso8601|.+28800|strftime("%d %b %Y")). \(.title) #\(.list)"+if .notes=="" then "" else "\n  "+(.notes|gsub("\\r\\n?";"\n")|gsub("\n";"\n  ")) end'
-end
-
 # Size of all `git add` files
 abbr --add gitaddsize 'git ls-files -s | awk "{print \$4}" | xargs ls -la | sort -k 5n'
 

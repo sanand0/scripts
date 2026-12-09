@@ -1,0 +1,278 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["typer"]
+# ///
+"""Export Google Tasks for @todo.md or delete completed tasks.
+
+\b
+Examples:
+  googletasks | xclip -selection clipboard
+  googletasks --list Notes,habits,trav
+  googletasks --all-lists --status all
+  googletasks --account root.node@gmail.com --format jsonl | jaq -r .title
+  googletasks --delete --dry-run
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from collections.abc import Iterator
+from datetime import datetime
+from enum import StrEnum
+from graphlib import TopologicalSorter
+from itertools import islice
+from pathlib import Path
+from typing import NoReturn
+from zoneinfo import ZoneInfo
+
+import typer
+
+DEFAULT_ACCOUNT = "root.node@gmail.com"
+WORK_ACCOUNT = "s.anand@straive.com"
+TODO_ZONE = ZoneInfo("Asia/Singapore")
+
+app = typer.Typer(add_completion=False, rich_markup_mode=None)
+
+
+class Format(StrEnum):
+    markdown = "markdown"
+    jsonl = "jsonl"
+
+
+class Status(StrEnum):
+    all = "all"
+    open = "open"
+    completed = "completed"
+
+
+def fail(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(1)
+
+
+class Gws:
+    def __init__(self, account: str) -> None:
+        config = "gws" if account == WORK_ACCOUNT else f"gws-{account}"
+        path = Path.home() / ".config" / config
+        self.env = {**os.environ, "GOOGLE_WORKSPACE_CLI_CONFIG_DIR": str(path)}
+
+    def call(self, *method: str, **params) -> dict:
+        try:
+            result = subprocess.run(
+                ["gws", *method, "--params", json.dumps(params), "--format", "json"],
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        except FileNotFoundError:
+            fail("Install gws and put it on PATH.")
+        if result.returncode:
+            fail(f"gws {' '.join(method)} failed. See the gws error above.")
+        return json.loads(result.stdout) if result.stdout.strip() else {}
+
+    def pages(self, *method: str, **params) -> Iterator[dict]:
+        while True:
+            page = self.call(*method, maxResults=100, **params)
+            yield from page.get("items", [])
+            token = page.get("nextPageToken")
+            if not token:
+                return
+            params["pageToken"] = token
+
+
+def completed(task: dict) -> bool:
+    return task["status"] == "completed"
+
+
+def updated(task: dict) -> datetime:
+    return datetime.fromisoformat(task["updated"])
+
+
+def one_line(value: str) -> str:
+    return " ".join(value.splitlines()).strip()
+
+
+def markdown(tasks: list[dict]) -> Iterator[str]:
+    """Keep notes and matching subtasks under their parent within the same list."""
+    keys = {(task["listId"], task["id"]) for task in tasks}
+    children = defaultdict(list)
+    roots = []
+    for task in sorted(tasks, key=updated, reverse=True):
+        parent = (task["listId"], task.get("parent"))
+        if parent in keys:
+            children[parent].append(task)
+        else:
+            roots.append(task)
+
+    def bullet(task: dict, indent: str = "") -> Iterator[str]:
+        mark = "x" if completed(task) else " "
+        date = updated(task).astimezone(TODO_ZONE).strftime("%d %b %Y")
+        tag = f" #{one_line(task['list'])}" if not indent else ""
+        yield f"{indent}- [{mark}] {date}. {one_line(task['title'])}{tag}"
+        for line in task.get("notes", "").splitlines():
+            yield f"{indent}  {line}" if line.strip() else ""
+        for link in task.get("links", []):
+            if link.get("link"):
+                yield f"{indent}  - {link['link']}"
+        for child in children[task["listId"], task["id"]]:
+            yield from bullet(child, indent + "  ")
+
+    for task in roots:
+        yield from bullet(task)
+
+
+def deletion_plan(tasks: list[dict]) -> tuple[list[dict], int]:
+    """Visit children first so a parent with a retained subtask stays in place."""
+    by_id = {(task["listId"], task["id"]): task for task in tasks}
+    order = TopologicalSorter()
+    for key, task in by_id.items():
+        order.add(key)
+        parent = (task["listId"], task.get("parent"))
+        if parent in by_id:
+            order.add(parent, key)
+
+    keep_parents = set()
+    plan = []
+    skipped = 0
+    for key in order.static_order():
+        task = by_id[key]
+        # Assigned tasks can also delete the source in Docs or Chat.
+        if completed(task) and key not in keep_parents and not task.get("assignmentInfo"):
+            plan.append(task)
+        else:
+            keep_parents.add((task["listId"], task.get("parent")))
+            skipped += completed(task)
+    return plan, skipped
+
+
+def write_jsonl(task: dict) -> None:
+    typer.echo(json.dumps(task, ensure_ascii=False))
+
+
+@app.command(help=__doc__)
+def main(
+    account: str = typer.Option(DEFAULT_ACCOUNT, envvar="GOOGLETASKS_ACCOUNT", help="Email for an existing gws login."),
+    list_names: str | None = typer.Option(
+        None, "--list", help="Comma-separated list names or prefixes, ignoring case. Export defaults to the first list.",
+    ),
+    all_lists: bool = typer.Option(False, "--all-lists", help="Use all task lists. This is the default for --delete."),
+    status: Status | None = typer.Option(None, help="Export open tasks (default), all tasks, or completed tasks."),
+    format: Format = typer.Option(Format.markdown, "--format", help="Paste-ready Markdown or one JSON object per line."),
+    delete: bool = typer.Option(False, "--delete", help="Permanently delete completed tasks, including hidden ones."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview the completed tasks selected by --delete."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm --delete for non-interactive use."),
+    describe: bool = typer.Option(False, "--describe", help="Print the CLI schema as JSON."),
+) -> None:
+    if describe:
+        typer.echo(json.dumps({
+            "options": {
+                "--account": {"type": "email", "default": DEFAULT_ACCOUNT, "env": "GOOGLETASKS_ACCOUNT"},
+                "--list": {
+                    "type": "string",
+                    "match": "comma-separated names or prefixes, case-insensitive, exact names take precedence",
+                    "default": "first task list in API order for export, all lists for deletion",
+                },
+                "--all-lists": {"type": "boolean", "excludes": "--list"},
+                "--status": {"enum": list(Status), "default": Status.open, "export_only": True},
+                "--format": {"enum": list(Format), "default": Format.markdown},
+                "--delete": {"type": "boolean", "default": False},
+                "--dry-run": {"type": "boolean", "requires": "--delete"},
+                "--yes": {"type": "boolean", "requires": "--delete", "confirms": "permanent deletion"},
+                "--describe": {"type": "boolean"},
+            },
+            "jsonl": {"record": "Google Tasks Task", "extra_fields": {"list": "string", "listId": "string"}},
+            "stdout": "Exported tasks, deletion preview, or schema. Live deletion reports progress on stderr.",
+        }, indent=2))
+        return
+
+    account = account.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_+.-]+@[a-z0-9.-]+\.[a-z]{2,}", account):
+        raise typer.BadParameter("Use the email address of a configured gws account.", param_hint="--account")
+    if (dry_run or yes) and not delete:
+        raise typer.BadParameter("Use --dry-run and --yes with --delete.")
+    if delete and status is not None:
+        raise typer.BadParameter("--status applies to exports. --delete always selects completed tasks.")
+    selectors = []
+    if list_names is not None:
+        if all_lists:
+            raise typer.BadParameter("Use either --list or --all-lists.")
+        selectors = [name.strip() for name in list_names.split(",")]
+        if not all(selectors):
+            raise typer.BadParameter("Use comma-separated list names or prefixes without empty entries.", param_hint="--list")
+    if delete and not (dry_run or yes or sys.stdin.isatty()):
+        fail("Use googletasks --delete --dry-run to preview or add --yes to confirm permanent deletion.")
+    status = Status.all if delete else status or Status.open
+
+    gws = Gws(account)
+    profile = gws.call("gmail", "users", "getProfile", userId="me", fields="emailAddress")
+    actual = profile.get("emailAddress", "").lower()
+    if actual != account:
+        fail(f"Expected gws account {account}, got {actual or 'no email'}. Check the gws login and token overrides.")
+
+    tasklists = gws.pages("tasks", "tasklists", "list")
+    lists = list(tasklists if selectors or all_lists or delete else islice(tasklists, 1))
+    if selectors:
+        titles = {item["id"]: item["title"].casefold() for item in lists}
+        selected = set()
+        for name in selectors:
+            selector = name.casefold()
+            matches = [id_ for id_, title in titles.items() if title == selector]
+            matches = matches or [id_ for id_, title in titles.items() if title.startswith(selector)]
+            if not matches:
+                available = ", ".join(item["title"] for item in lists) or "(none)"
+                fail(f"No Google Tasks list matches {name!r} in {account}. Available lists: {available}")
+            selected.update(matches)
+        lists = [item for item in lists if item["id"] in selected]
+
+    tasks = []
+    for item in lists:
+        for task in gws.pages(
+            "tasks", "tasks", "list",
+            tasklist=item["id"], showCompleted=status != Status.open,
+            showHidden=status != Status.open, showDeleted=False, showAssigned=True,
+        ):
+            if task.get("deleted"):
+                continue
+            if status != Status.all and completed(task) != (status == Status.completed):
+                continue
+            task.update(list=item["title"], listId=item["id"])
+            if not delete and format == Format.jsonl:
+                write_jsonl(task)
+            else:
+                tasks.append(task)
+
+    if delete:
+        tasks, skipped = deletion_plan(tasks)
+        typer.echo(f"{len(tasks)} completed tasks selected for deletion from {account}.", err=True)
+        if skipped:
+            typer.echo(f"Skipping {skipped} completed tasks assigned from Docs/Chat or with retained subtasks.", err=True)
+        if not dry_run:
+            if tasks and not yes:
+                typer.confirm("Permanently delete these completed tasks?", abort=True, err=True)
+            for index, task in enumerate(tasks, 1):
+                params = {"tasklist": task["listId"], "task": task["id"]}
+                typer.echo(f"Checking and deleting completed task {index}/{len(tasks)}.", err=True)
+                current = gws.call("tasks", "tasks", "get", **params)
+                if not completed(current) or current.get("assignmentInfo") or current.get("deleted"):
+                    fail("A selected task changed since it was listed. Run --delete --dry-run to refresh the plan.")
+                gws.call("tasks", "tasks", "delete", **params)
+            typer.echo(f"Deleted {len(tasks)} completed tasks from {account}.", err=True)
+            if skipped:
+                raise typer.Exit(1)
+            return
+
+    if format == Format.jsonl:
+        for task in tasks:
+            write_jsonl(task)
+    else:
+        for line in markdown(tasks):
+            typer.echo(line)
+
+
+if __name__ == "__main__":
+    app()
