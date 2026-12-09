@@ -569,6 +569,65 @@ def collapse_archive_copies(connection: sqlite3.Connection, config: SourceConfig
             connection.execute("DELETE FROM items WHERE id=?", (item_id,))
 
 
+def index_swipe(connection: sqlite3.Connection, config: SourceConfig, paths: list[Path]) -> str:
+    """Index current judgments, not unanswered prompts or superseded votes."""
+    root = config.home / "Dropbox/Apps/swipe"
+    paths.extend(sorted(p for p in root.glob("decisions-*.jsonl")
+                        if re.fullmatch(r"decisions-\d{4}-\d{2}\.jsonl", p.name)))
+    try:
+        if any("conflicted copy" in p.name.casefold() for p in root.glob("decisions-*.jsonl")):
+            raise ValueError("conflicted decision journal")
+        events = []
+        ids = set()
+        for path in paths:
+            for line, event in json_lines(path):
+                if event["id"] in ids:
+                    raise ValueError("duplicate decision event ID")
+                ids.add(event["id"])
+                events.append((event, f"{display_path(path, config.home)}#L{line}"))
+        undone = {e["target"] for e, _ in events if e["op"] == "undo" and not e.get("orphaned")}
+        groups = defaultdict(dict)
+        # Match Swipe: latest user time wins, server order breaks ties; undo removes its target.
+        for event, locator in sorted(events, key=lambda pair: (
+                normalize_timestamp(pair[0]["time"]), pair[0]["seq"])):
+            field = {"vote": "choice", "skip": "choice", "undecide": "choice",
+                     "comment": "comment"}.get(event["op"])
+            if not field or event["id"] in undone:
+                continue
+            card = event["snapshot"]
+            key = tuple(card[k] for k in ("id", "question", "a", "b"))
+            groups[key][field] = (event, locator)
+        records = []
+        for key, fields in groups.items():
+            choice, comment = fields.get("choice"), fields.get("comment")
+            vote = choice if choice and choice[0]["op"] == "vote" else None
+            comment = comment if comment and comment[0].get("comment") else None
+            if not (vote or comment):
+                continue
+            evidence = [pair for pair in (vote, comment, choice if not vote else None) if pair]
+            event, locator = max(evidence, key=lambda pair: (
+                normalize_timestamp(pair[0]["time"]), pair[0]["seq"]))
+            card = event["snapshot"]
+            answer = vote[0]["answer"] if vote else (choice[0]["op"] if choice else "No vote")
+            body = f"Question: {key[1]}\nA: {key[2]}\nB: {key[3]}\nCurrent answer: {answer}"
+            if comment:
+                body += f"\nMy comment: {comment[0]['comment']}"
+            summary = body + "\nCard context (agent-written): " + card.get("context", "")
+            records.append(dict(
+                source="swipe", native_id=hashlib.sha256(compact_json(key).encode()).hexdigest(),
+                timestamp=normalize_timestamp(event["time"]), title=key[1], body=body, summary=summary,
+                locator=locator, author="Anand", role="user",
+                extra=compact_json({"card": key[0], "category": card.get("category", ""),
+                    "sources": card.get("sources", []),
+                    "evidence": [{"id": e["id"], "locator": loc} for e, loc in evidence]}),
+            ))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return f"Swipe journal unavailable or invalid: {error}"
+    for record in records:
+        add_item(connection, **record)
+    return ""
+
+
 def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at: str) -> None:
     source_paths: dict[str, list[Path]] = defaultdict(list)
     transcript_ids: dict[str, int] = {}
@@ -809,15 +868,16 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
                 )
         source_paths["asset_registry"].append(path)
 
+    swipe_warning = index_swipe(connection, config, source_paths["swipe"])
     collapse_archive_copies(connection, config)
-    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "drive", "asset_registry")
+    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "drive", "asset_registry", "swipe")
     for source in all_sources:
         paths = source_paths[source]
         row = connection.execute(
             "SELECT count(*),coalesce(max(timestamp),'') FROM items WHERE source=?", (source,)
         ).fetchone()
-        warning = ""
-        if not paths:
+        warning = swipe_warning if source == "swipe" else ""
+        if not paths and not warning:
             warning = "source missing or no production input found"
         elif not row[0] and source in {"chatgpt", "claude"}:
             warning = f"no chat turns found in {len(paths)} Markdown files"

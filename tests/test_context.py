@@ -791,3 +791,39 @@ def test_wacli_empty_current_text_does_not_resurrect_old_text(corpus):
     extra = json.loads(r["extra"])
     assert extra["legacyText"] == "old retained payload"
     assert extra["isRecalled"] is True and extra["deletedForMe"] is True
+
+def test_swipe_current_decisions(tmp_path):
+    config = context.SourceConfig.for_home(tmp_path / "home")
+    root = config.home / "Dropbox/Apps/swipe"
+    card = {"id": "q1", "question": "Which cobalt demo?", "a": "Old demo", "b": "New demo",
+            "context": "Agent-written background"}
+    def event(seq, op, snapshot=card, **extra):
+        return {"id": f"e{seq}", "seq": seq, "time": f"2026-12-08T01:{seq:02}:00Z",
+                "op": op, "snapshot": snapshot, **extra}
+    path = jsonl(root / "decisions-2026-12.jsonl", [
+        event(1, "vote", option="a", answer="Old demo"),
+        event(2, "vote", option="b", answer="New demo"),
+        event(3, "comment", comment="Cobalt is relatable"),
+        event(4, "undo", target="e2"),
+        event(5, "vote", snapshot=card | {"question": "Which copper demo?"}, option="b", answer="New demo"),
+        event(6, "skip", snapshot=card | {"question": "Which copper demo?"}),
+        event(7, "comment", comment=""),
+        event(8, "undo", target="e7"),
+        event(9, "vote", option="equal", answer="Equal"),
+        event(10, "undo", target="e9", orphaned=True),
+    ])
+    jsonl(root / "pending.jsonl", [card | {"id": "pending", "question": "Unanswered zinc"}])
+    db = tmp_path / "index.sqlite"
+    context.rebuild_database(db, config)
+    got = rows(db, "SELECT * FROM items WHERE source='swipe'")
+    assert len(got) == 1
+    assert "Equal" in got[0]["body"] and "Cobalt is relatable" in got[0]["body"]
+    assert got[0]["locator"].endswith("#L9")
+    assert "Agent-written background" in got[0]["summary"]
+    assert "Agent-written background" not in got[0]["body"]
+    assert context.search_database(db, "cobalt", sources=["swipe"], config=config)[0]["source"] == "swipe"
+    with path.open("a") as handle:
+        handle.write("{broken\n")
+    context.rebuild_database(db, config)
+    assert not rows(db, "SELECT * FROM items WHERE source='swipe'")
+    assert context.status_database(db, config)["sources"]["swipe"]["warning"]

@@ -30,9 +30,9 @@ HOME = Path.home()
 INDEX = HOME / "Documents/data/context/context.sqlite"
 STATE = HOME / "Documents/data/memory/state.sqlite"
 SGT = dt.timezone(dt.timedelta(hours=8))
-SOURCES = ("chatgpt", "claude", "mail", "whatsapp", "transcript")
+SOURCES = ("chatgpt", "claude", "mail", "whatsapp", "transcript", "swipe")
 SELECT = """SELECT source,native_id,account,timestamp,title,body,summary,locator,author
-  FROM items WHERE source IN ('chatgpt','claude','mail','whatsapp','transcript')
+  FROM items WHERE source IN ('chatgpt','claude','mail','whatsapp','transcript','swipe')
   AND (role='user' OR source='transcript')"""
 KINDS = {"decision", "outcome", "experience", "preference", "position", "objective",
          "commitment", "project", "rejection", "lesson"}
