@@ -361,6 +361,25 @@ def test_shared_unknown_occupant_is_never_overwritten(tmp_path):
     assert (shared / 'Notes.md').read_text() == 'my handwritten notes'
 
 
+def test_shared_uuid_fallback_renames_legacy_file_with_revision(tmp_path):
+    cid = str(uuid4())
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    legacy = shared / f'{cid}.md'
+    original = exported(cid, '日本語')
+    legacy.write_text(original)
+    canonical = tmp_path / 'new.md'
+    replacement = exported(cid, '日本語', 'New transcript')
+    canonical.write_text(replacement)
+
+    state = b.publish_markdown(canonical, cid, '日本語', shared, b.markdown_index(shared), {})
+    assert state['file'] == f"{cid.replace('-', ' ')}.md"
+    assert state['removed'] == [legacy.name] and not legacy.exists()
+    assert (shared / state['file']).read_text() == replacement
+    revision, = (tmp_path / '.revisions' / cid).glob('shared-*.md')
+    assert revision.read_text() == original
+
+
 def test_real_converter_filenames_and_reexport(tmp_path):
     import shutil
     import subprocess
@@ -370,7 +389,7 @@ def test_real_converter_filenames_and_reexport(tmp_path):
     shared, data = tmp_path / 'shared', tmp_path / 'data'
     shared.mkdir()
     data.mkdir()
-    titles = ['A: title/with—punct', 'Dup', 'Dup', '日本語', 'Café ñ']
+    titles = ['A: title/with—punct', 'Dup', 'Dup', '日本語', '', 'Café ñ', 'CON', 'a' * 229 + ' b' * 20]
     conversations = [dict(title=title, conversation_id=str(uuid4()), create_time=i+1, update_time=10, mapping={}) for i,title in enumerate(titles)]
     source = 'import fs from "node:fs"; const {default:convert}=await import(process.argv[1]); await convert(JSON.parse(fs.readFileSync(0,"utf8")),process.argv[2]);'
     def convert():

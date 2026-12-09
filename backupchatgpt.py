@@ -247,7 +247,10 @@ def markdown_blocks(version: tuple[float | None, bool], source_time: float, *, n
 
 
 def markdown_stem(title: str, cid: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_]+", " ", title).strip() or cid
+    """Match conversationFilename() in chatgpt-to-markdown's scraper-format.js."""
+    base = re.sub(r"[^A-Za-z0-9_]+", " ", title).strip() or cid.replace("-", " ")
+    base = base[:230].rstrip()
+    return f"_{base}" if re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", base, re.I) else base
 
 
 def publish_markdown(canonical: Path, cid: str, title: str, directory: Path, index: dict, previous: dict,

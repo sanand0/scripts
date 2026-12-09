@@ -124,6 +124,38 @@ def test_backup_repairs_markdown_mtime_from_conversation_updated_date(cli, tmp_p
     assert target.stat().st_mtime_ns == expected_ns
 
 
+@pytest.mark.parametrize("prompt", ["A long question " * 12, ""])
+def test_prompt_heading_does_not_rename_untitled_capture(cli, tmp_path, monkeypatch, prompt):
+    monkeypatch.setitem(cli["backup"].__globals__, "load_cache", lambda *_: {})
+    raw, output = tmp_path / "raw", tmp_path / "out"
+    capture(raw, messages=[message(HUMAN, ROOT, "human", prompt),
+                           message(ANSWER, HUMAN, "assistant", "Answer")])
+    assert backup(cli, raw, output).exit_code == 0
+    target = output / f"{CID} [{ORG}].md"
+    original = target.read_bytes()
+    result = backup(cli, raw, output, "--verbose")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["status"] == "up-to-date"
+    assert target.read_bytes() == original
+    assert list(output.glob("*.md")) == [target]
+
+
+def test_stale_backup_keeps_latest_capture_mtime_on_rerun(cli, tmp_path):
+    raw, output = tmp_path / "raw", tmp_path / "out"
+    when = 1795000000000
+    capture(raw, when=when)
+    capture(raw, current=False, when=when + 1000, coverage="partial")
+    assert backup(cli, raw, output).exit_code == 0
+    target, = output.glob("*.md")
+    original = target.read_bytes()
+    for _ in range(2):
+        result = backup(cli, raw, output, "--verbose")
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["status"] == "stale"
+        assert target.read_bytes() == original
+        assert target.stat().st_mtime_ns == (when + 1000) * 1_000_000
+
+
 def test_backup_normalizes_existing_exports_without_current_captures(cli, tmp_path):
     raw, output = tmp_path / "raw", tmp_path / "out"
     capture(raw)
