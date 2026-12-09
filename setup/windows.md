@@ -68,6 +68,12 @@ Copy these from graphene, then rerun the folder links so `~/r2` appears:
 
 Check with `uv run $HOME\code\scripts\context.py status`.
 
+For [Graphene's hourly sync](../services/sync-plutonium.sh), add this entry to `C:/cygwin/etc/fstab` on Plutonium so synced Documents inherit Windows permissions and Tailscale can read them. Run `C:/cygwin/bin/mount.exe -a` to load it now.
+
+```text
+C:/Documents /sync-documents ntfs binary,posix=0,noacl 0 0
+```
+
 ## PATH
 
 Install mise first, then keep User PATH small. mise provides `node`, `npm`, `npx` and every npm-installed CLI through its shims. Don't install a separate Node.js; an old portable one in `C:\Apps\nodejs` was removed on 25 Nov 2026.
@@ -138,7 +144,12 @@ foreach ($path in @("$env:USERPROFILE\.ssh", 'C:\cygwin\home\Anand\.ssh')) {
   if (Test-Path $path) { Rename-Item $path "$path.backup-$(Get-Date -Format yyyyMMddHHmmss)" }
   cmd /c "mklink /J `"$path`" `"$ssh`""
 }
-C:\cygwin\bin\bash.exe -lc "find /c/Dropbox/scripts/.ssh -type d -exec chmod 700 '{}' +; find /c/Dropbox/scripts/.ssh -type f -exec chmod 600 '{}' +"
+C:\cygwin\bin\bash.exe -lc "find /c/Dropbox/scripts/.ssh -type d -exec chmod 700 '{}' +; find /c/Dropbox/scripts/.ssh -type f ! -path /c/Dropbox/scripts/.ssh/config -exec chmod 600 '{}' +"
+$config = Join-Path $ssh 'config'
+$acl = Get-Acl -LiteralPath $config
+$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+$acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$owner)", 'Access')
+Set-Acl -LiteralPath $config -AclObject $acl
 C:\cygwin\bin\ssh.exe -T git@github.com
 gh auth login
 ```
@@ -275,8 +286,9 @@ $env:UV_NO_MODIFY_PATH = '1'; powershell -ExecutionPolicy ByPass -NoProfile -c '
 
 uv tool install llm ($llmPlugins | ForEach-Object { '--with'; $_ })
 
-# Set up tmux.conf
-'source-file C:/code/scripts/.tmux.conf' | Set-Content ~/.psmux.conf
+# Apply the Windows shell after the shared tmux config
+@('source-file C:/code/scripts/.tmux.conf', 'set -g default-shell C:/cygwin/bin/fish.exe') |
+  Set-Content ~/.psmux.conf -Encoding ascii
 ```
 
 In Cygwin fish, install the uv path shim (native Windows uv cannot interpret Cygwin shebang paths): `ln -s ~/code/scripts/uv-cygwin /usr/local/bin/uv; and fish_add_path /usr/local/bin`.

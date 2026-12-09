@@ -391,14 +391,14 @@ run_incremental() {
   run_sync "$group" --no-recursive --dirs --from0 --files-from="$work/$group.list" "$@"
 }
 
-documents_destination="$remote_drive/$DOCUMENTS_DIR/"
+documents_destination="Anand@plutonium:/sync-documents/"
 renamed_documents="$work/windows-renamed/$DOCUMENTS_DIR/"
 if [[ "$file_mode" == full ]]; then
   run_sync documents --exclude-from="$work/documents-excludes" \
     "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
   if [[ -s "$work/documents-renames.tsv" ]]; then
-    run_sync documents-renamed --relative \
-      "$work/windows-renamed/./$DOCUMENTS_DIR/" "$remote_drive/"
+    run_sync documents-renamed \
+      "$renamed_documents" "$documents_destination"
   fi
 else
   run_incremental documents "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
