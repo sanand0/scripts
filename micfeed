@@ -17,14 +17,17 @@ Examples:
   micfeed phone in               # Phone playback → Mic Feed
   micfeed phone out              # Linux playback → phone mic
   micfeed phone on               # Two-way audio, including the headset mic
-  micfeed --format json | jaq .  # Show both feeds and their modes
+  micfeed --format json | jaq .  # One JSON line per feed
 
 Use micfeed system on|off to independently share the default sound output
 through Mic Feed. This includes call audio. Use a different speaker for the
 call to avoid sending callers their own voices.
 """
 
+import array
 import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -49,6 +52,7 @@ MIX_SOURCES = {MIX_OUT, "phone_mix_out", "system_mix_out"}
 MIX_SINKS = {MIX_IN, DISCARD, RETURN, "micfeed_phone_silence", "phone_mix_in", "system_mix_in"}
 # Reach the desktop user manager even from shells without its private socket.
 USER_MANAGER = ("--user", "--machine=@.host")
+SILENT = 16  # Peak sample level below which a stream counts as silent.
 Pairs = set[tuple[int, int]]
 
 
@@ -77,6 +81,10 @@ class Output(StrEnum):
 
 def run(*args: str) -> str:
     return subprocess.check_output(args, text=True).strip()
+
+
+def base_name(name: str) -> str:
+    return re.sub(r"\.\d+$", "", name)
 
 
 def fail(message: str) -> NoReturn:
@@ -143,6 +151,8 @@ class Graph:
                        if o["type"].endswith(":Device")
                        and (p := o["info"]["props"]).get("device.form-factor") == "phone"
                        and p.get("device.api") == "bluez5" and p.get("api.bluez5.address")}
+        self.phone_names = {address: objects[i]["info"]["props"].get("device.description", address)
+                            for i, address in self.phones.items()}
         self.phone_profiles = {i: objects[i]["info"].get("params", {}) for i in self.phones}
         settings = next((o["settings"] for o in objects.values() if "settings" in o), {})
         self.default_source = settings.get((0, DEFAULT_SOURCE), {}).get("name", "")
@@ -158,6 +168,10 @@ class Graph:
         self.phone_mode = phone.get("mode", "in" if self.phone_address else "off")
         self.phone_nodes = self.phone_streams(self.phone_address)
         self.default_sink = sink if sink not in MIX_SINKS and self.node_ids.get(sink) not in self.phone_nodes else ""
+
+    def nick(self, name: str) -> str:
+        props = self.nodes.get(self.node_ids.get(name), {})
+        return props.get("node.nick") or props.get("node.description") or name or "no device"
 
     def name(self, port: int) -> str:
         return self.nodes.get(self.ports.get(port, {}).get("node.id"), {}).get("node.name", "")
@@ -175,8 +189,10 @@ class Graph:
     def microphone(self, preferred: str = "") -> str:
         phones = {name for address in self.phones.values() for name in self.phone_streams(address).values()}
         candidates = self.sources.keys() - MIX_SOURCES - phones
+        # PipeWire renames a replugged device's node to name.2, name.3, ...: match the base name.
+        by_base = {base_name(name): name for name in sorted(candidates)}
         for name in (self.configured_source, self.voice_source, preferred, self.default_source):
-            if name in candidates:
+            if name in candidates or (name := by_base.get(base_name(name), "")):
                 return name
         for i, route in self.routes.items():
             if route == "microphone" and (name := self.name(self.links[i][0])) in candidates:
@@ -356,6 +372,9 @@ def watch(preferred: str) -> None:
                 if mix.poll() is not None or nulls.poll() is not None:
                     break
                 graph = Graph(objects)
+                # A reconnected phone may come back without its audio profile.
+                if graph.phone_mode != Action.off and graph.phone_address:
+                    prepare_audio(graph, graph.phone_address)
                 if graph.needs_default_mic() or graph.dirty(preferred):
                     # Link notifications can lag behind our writes. Verify only dirty graphs
                     # before acting so queued updates cannot make us recreate existing links.
@@ -423,31 +442,72 @@ def set_feed(feed: Feed, action: Action, graph: Graph) -> Graph:
                     f"Mic Feed did not update the {feed} route. Check journalctl --user -u micfeed.")
 
 
+def peak(graph: Graph, name: str, seconds: float = 0.3) -> int:
+    """Peak level of a node's output, read by a short-lived recorder linked straight to it."""
+    probe = f"micfeed_probe_{os.getpid()}"
+    with subprocess.Popen(["pw-record", "-P", f"{{ node.name = {probe} node.autoconnect = false }}",
+                           "--target", "0", "--rate", "8000", "--channels", "1", "-"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as rec:
+        try:
+            for _ in range(50):
+                if f"{probe}:input_MONO" in run("pw-link", "-i").split():
+                    break
+                time.sleep(0.02)
+            for port in graph.channels(name, "out").values():
+                run("pw-link", str(port), f"{probe}:input_MONO")
+            assert rec.stdout is not None
+            data = rec.stdout.read(int(8000 * 2 * seconds))
+        finally:
+            rec.terminate()
+    return max(map(abs, array.array("h", data[: len(data) // 2 * 2])), default=0)
+
+
 def phone_status(graph: Graph) -> dict:
+    mode, address = graph.phone_mode, graph.phone_address
     active = {graph.nodes[target]["node.name"] for stream, target in graph.phone_targets().items()
               if graph.linked_to(stream, target)}
     listening = graph.default_sink in active
     incoming = MIX_IN in active or listening
-    outgoing = bool(graph.phone_mode in PHONE_OUT and RETURN in active and graph.default_sink)
-    mode = graph.phone_mode
-    enabled = mode != Action.off
-    sharing = enabled and (mode not in PHONE_IN or incoming) and (mode not in PHONE_OUT or outgoing)
-    if not enabled:
-        message = "Both directions disabled."
+    outgoing = bool(mode in PHONE_OUT and RETURN in active and graph.default_sink)
+    phone = graph.phone_names.get(address, "your phone")
+    playing = False
+    if mode == Action.off:
+        parts = ["Phone audio stays out of Mic Feed and the phone mic. Run micfeed phone on, in or out."]
+    elif address not in graph.phones.values():
+        parts = [f"Connect {phone} via Bluetooth."]
     else:
         parts = []
         if mode in PHONE_IN:
-            parts.append("Phone playback → Mic Feed." if incoming else "Waiting for Bluetooth phone playback.")
-        if listening:
-            parts.append("Playing on the selected Linux output.")
+            dest = f"{graph.nick(graph.default_sink)} + Mic Feed" if mode == Action.on else "Mic Feed"
+            stream = next((n for n in graph.phone_nodes.values() if n.startswith("bluez_input.")), "")
+            if not incoming:
+                parts.append(f"{phone} → {dest} when it plays.")
+            elif playing := peak(graph, stream) > SILENT:
+                parts.append(f"{phone} ♪ → {dest}.")
+            else:
+                parts.append(f"{phone} → {dest}, but silent. If it is playing, pick this laptop as its media output.")
         if mode in PHONE_OUT:
-            source = "Microphone and Linux playback" if mode == Action.on else "Linux playback"
-            parts.append(f"{source} → phone mic." if outgoing else
-                         "Waiting for a Bluetooth Hands-Free session and Linux sound output.")
-        message = " ".join(parts)
-    return {"mode": mode, "state": "on" if sharing else "ready" if enabled else "off",
-            "enabled": enabled, "sharing": sharing, "incoming": incoming, "outgoing": outgoing,
-            "message": message}
+            source = f"{graph.nick(graph.microphone())} mic + Linux audio" if mode == Action.on else "Linux audio"
+            parts.append(f"{source} → phone mic" + ("." if outgoing else " when a call starts."))
+    state = "off" if mode == Action.off else "on" if playing or outgoing else "ready"
+    return {"state": state, "mode": mode, "phone": phone, "incoming": incoming, "playing": playing,
+            "outgoing": outgoing, "message": " ".join(parts)}
+
+
+def system_status(graph: Graph, routes: dict[str, Pairs]) -> dict:
+    enabled = bool(graph.settings[Feed.system].get("value"))
+    sharing = enabled and bool(routes["system"]) and routes["system"] <= graph.connected
+    mic = routes["microphone"]
+    voice = f"{graph.nick(graph.microphone())} mic" if mic and mic <= graph.connected else \
+        "No mic (select one in Settings → Sound)"
+    speaker = graph.nick(graph.default_sink)
+    state = "on" if sharing else "ready" if enabled else "off"
+    message = {
+        "on": f"{voice} + {speaker} playback → Mic Feed.",
+        "ready": f"{voice} → Mic Feed. Waiting for a sound output.",
+        "off": f"{voice} → Mic Feed, without {speaker} playback. Run micfeed system on.",
+    }[state]
+    return {"state": state, "mode": "on" if enabled else "off", "message": message}
 
 
 @app.command(help=__doc__)
@@ -475,37 +535,14 @@ def cli(
     if feed is not None and action != Action.status:
         graph = set_feed(feed, action, graph)
     routes = graph.routes_for()
-    mic = routes["microphone"]
-    mic_routed = bool(mic) and mic <= graph.connected
-    status = {}
-    for item in [feed] if feed else Feed:
-        if item == Feed.phone:
-            status[item] = phone_status(graph)
-            continue
-        enabled = bool(graph.settings[item].get("value"))
-        pairs = routes[item]
-        sharing = enabled and bool(pairs) and pairs <= graph.connected
-        state = "on" if sharing else "ready" if enabled else "off"
-        message = {
-            "on": "Routed to Mic Feed.",
-            "ready": "Waiting for the default sound output.",
-            "off": f"Run micfeed {item} on.",
-        }[state]
-        status[item] = {"state": state, "enabled": enabled, "sharing": sharing, "message": message}
-    if format == Output.json:
-        typer.echo(json.dumps({"feeds": status, "microphone_routed": mic_routed,
-                               "virtual_microphone": MIX_OUT in graph.sources,
-                               "system_input": graph.default_source,
-                               "system_output": graph.default_sink}))
-    else:
-        for item, info in status.items():
+    status = {item: phone_status(graph) if item == Feed.phone else system_status(graph, routes)
+              for item in ([feed] if feed else Feed)}
+    for item, info in status.items():
+        if format == Output.json:
+            typer.echo(json.dumps({"feed": item} | info))
+        else:
             icon = {"on": "🟢", "ready": "🟡", "off": "🔴"}[info["state"]]
-            label = info.get("mode", info["state"]).upper()
-            if info["state"] == "ready" and item == Feed.phone:
-                label += " (READY)"
-            typer.echo(f"{icon} {item.title()} {label}. {info['message']}")
-        if MIX_OUT in graph.sources and not mic_routed:
-            typer.echo("🟡 Voice input missing. Select your microphone in Settings → Sound.")
+            typer.echo(f"{icon} {item.title()} {info['mode'].upper()}: {info['message']}")
 
 
 if __name__ == "__main__":

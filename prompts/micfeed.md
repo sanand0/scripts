@@ -1,5 +1,21 @@
 # phoneaudio
 
+## Fix micfeed issue with laptop, 10 Dec 2026
+
+<!--
+cd ~/code/scripts
+claude --model opus --effort medium
+-->
+
+This morning, Mic Feed - which is currently the default mic - didn't accept my audio from the USB headset. I might have turned `micfeed phone off` and `micfeed system off` yesterday, but none of these should ever disable the USB headset mic or laptop mic from being a sound input! It should only disable the phone mic/speaker or laptop speaker -> mic connections. I turned `micfeed phone on` but the USB headset mic still does't work.
+
+How can we fix this? See prompts/micfeed.md for the behavior I'm aiming for.
+I'll keep speaking on the USB headset mic to help you.
+
+---
+
+I ran `micfeed phone on` and connected my phone via bluetooth and it's playing music. I can't hear any sound on my laptop. Why?
+
 ## Fix micfeed issue on phone, 09 Dec 2026
 
 <!--
