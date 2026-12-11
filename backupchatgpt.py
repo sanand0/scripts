@@ -703,6 +703,13 @@ def snapshot_attempts(events_dir: Path) -> dict:
             gap = dict(kind="snapshot-incomplete")
             if type(status) is int and status != 200:
                 gap = dict(kind="http", httpStatus=status)
+                if status == 404:
+                    body = "".join(json.loads(p.read_bytes()).get("text", "") for p in sorted(path.parent.glob("[0-9]*.json")))
+                    try:
+                        if json.loads(body)["detail"]["code"] == "conversation_deleted":
+                            gap["kind"] = "deleted"  # ChatGPT's own verdict; inaccessible chats stay pending.
+                    except (ValueError, TypeError, KeyError):
+                        pass
             elif diagnostic.get("contiguous") is False or diagnostic.get("hasEnd") is False:
                 missing = chatgpt_streams.fragment_gap(sorted(p for p in path.parent.glob("*.json") if p.stem.isdecimal()))
                 gap.update(missing)
@@ -884,7 +891,12 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                    [[p.name, current["markdown"][p.name][0]] for p in matches],
                    [list(turn.signature) for turn in known_turns], attempt]
             saved_key, saved_pages, saved_result = previous.get("chats", {}).get(cid, (None, None, None))
-            if key == saved_key and (saved_pages is None or (
+            if attempt and attempt[1]["kind"] == "deleted" and (
+                path is None or attempt[0] > json.loads(path.with_suffix(".backup.json").read_bytes()).get("startedAt", 0)
+            ):
+                replay, status = False, "deleted"
+                message["status"] = status
+            elif key == saved_key and (saved_pages is None or (
                 saved_pages[0] == observation_stamps.get(cid, []) and
                 all(file_stamp(versions_dir / name) == stamp for name, stamp in saved_pages[1].items())
             )):
@@ -1068,6 +1080,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                 for p in owned[cid]:
                     current["markdown"][p.name] = [file_stamp(p), cid]
             result = message, latest_update, title
+            if status == "deleted" and not matches:
+                return result  # Nothing archived and nothing to do.
             if refreshed and sync_candidate(message):
                 return result  # Report a pending outcome once when this visit ends.
             severity = "error" if "error" in message else "warning" if "warning" in message else None
@@ -1079,6 +1093,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
             if verbose:
                 if severity:
                     icon, label = "🔴", "check"
+                elif status == "deleted":
+                    icon, label = "⚪", status
                 elif status in {"deferred", "missing", "stale-capture", "replay-held"}:
                     icon, label = "🟡", {"deferred": pending_label, "missing": "missing",
                                          "stale-capture": "stale", "replay-held": "held"}[status]

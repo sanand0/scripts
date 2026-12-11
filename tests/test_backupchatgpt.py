@@ -1629,6 +1629,28 @@ def test_raw_backup_reports_latest_failed_snapshot_http_status(tmp_path, capsys,
     assert f"Would visit {cid}" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("code,status", [("conversation_deleted", "deleted"), ("conversation_inaccessible", "missing")])
+def test_raw_backup_settles_only_server_confirmed_deletions(tmp_path, capsys, code, status):
+    raw, output = tmp_path / "raw", tmp_path / "md"
+    cid = str(uuid4())
+    events = raw / "events" / f"1-{uuid4()}"
+    events.mkdir(parents=True)
+    (raw / "catalog.json").write_text(b.encoded({cid: 30}))
+    start = dict(path=f"/backend-api/conversations/{cid}", method="GET", startedAt=31000)
+    (events / "00000.json").write_text(b.encoded(dict(start, index=0, kind="start")))
+    (events / "00001.json").write_text(b.encoded(dict(index=1, kind="headers", status=404)))
+    (events / "00002.json").write_text(b.encoded(dict(index=2, kind="chunk", text=json.dumps({"detail": {"code": code}}))))
+    (events / "diagnostic.json").write_text(b.encoded(dict(httpStatus=404, hasEnd=True, contiguous=True)))
+    assert b.raw_backup(raw, output, True, "text", verbose=True) == 0
+    line = capsys.readouterr().out
+    assert line == "" if status == "deleted" else line.startswith("🟡 missing"), line
+    output.mkdir()
+    (output / "Kept.md").write_text(f"# Kept\n\n- Link: https://chatgpt.com/c/{cid}\n")
+    assert b.raw_backup(raw, output, True, "text", verbose=True) == 0
+    line = capsys.readouterr().out
+    assert line.startswith("⚪ deleted" if status == "deleted" else "🟡 missing"), line
+
+
 def test_raw_sync_selects_newest_pending_after_scanning_every_chat(tmp_path, monkeypatch, capsys):
     raw = tmp_path / "raw"
     raw.mkdir()

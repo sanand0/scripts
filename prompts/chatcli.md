@@ -1,5 +1,33 @@
 # chatcli
 
+## Handle deleted conversations, 11 Dec 2026
+
+<!--
+cd ~/code/scripts
+claude --model opus --effort medium
+-->
+
+I deleted some ChatGPT conversations, like:
+6b1ac104-0c70-83ec-ae65-28dfcb4da734
+6b18e41e-a574-83ec-a07b-1244f2eca75f
+6b113f9e-8b84-83ec-8b1d-ffec384a4472
+6b120269-9990-83ec-b3d0-fcd31ff3b610
+
+Does chatcli backup have enough information to authoritatively say that these have been deleted and should be removed?
+Does ~/code/anand-chrome-tools/ need modification for this?
+
+My aim is to avoid marking something 🟡 if it doesn't need attention.
+
+---
+
+Proceed, without the `--prune-deleted` option, like you recommended.
+
+---
+
+Something that's [UNSAVED] and
+
+<!-- claude --resume 94576a50-f2fb-476e-8fdf-22f7166a9ff2 -->
+
 ## Reconcile with export too, 05 Dec 2026
 
 <!--
