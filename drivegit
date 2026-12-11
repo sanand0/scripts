@@ -1,0 +1,760 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Publish reviewed local files to Google Drive, without mirroring the workspace.
+
+Examples:
+  drivegit init gdrive-work:reports --folder-id FOLDER_ID
+  drivegit add results/ && drivegit commit -m "Results"
+  drivegit push --dry-run
+  drivegit sync                 # fresh pull + push of committed files
+  drivegit status --refresh     # bypass both caches
+  drivegit clean --dry-run      # ignored remote files with verified local copies
+  drivegit repair --dry-run     # broken shortcuts; duplicates require opt-in
+"""
+import argparse
+import datetime
+import collections
+import concurrent.futures
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import urllib.error
+import urllib.parse
+
+META = ".drivegit"
+REMOTE_TTL = 300
+ICONS = {"ok": "🟢", "warn": "🟡", "fail": "🔴"}
+
+
+def report(level, label, message, *, stream=None):
+    print(f"{ICONS[level]} {label:<12} {message}", file=stream, flush=True)
+HARD_DIRS = {".git", META, ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+             ".ruff_cache", ".mypy_cache", ".cache", "localdata", "scratch", "tmp"}
+HARD_NAMES = {".DS_Store", "Thumbs.db", "credentials.json", "token.json", "id_rsa", "id_ed25519"}
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE, **kwargs).stdout
+
+
+def save(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def md5(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "md5").hexdigest()
+
+
+def valid(path):
+    p = PurePosixPath(path)
+    return bool(path) and not p.is_absolute() and str(p) == path and not any(
+        x in ("", ".", "..") for x in p.parts) and not any(x in path for x in ("\n", "\r", "\0", "\\"))
+
+
+def hard_ignore(path):
+    parts = PurePosixPath(path).parts
+    name = parts[-1]
+    return bool(set(parts) & HARD_DIRS or name in HARD_NAMES or
+                (name.startswith(".env") and name != ".env.example") or
+                name.startswith("~$") or name.endswith((".swp", ".pem", ".key", ".p12", ".pfx", ".kdbx")) or
+                (name.startswith(("credentials", "service-account")) and name.endswith(".json")))
+
+
+class Repo:
+    def __init__(self, root):
+        self.root = root
+        self.meta = root / META
+        self.config = load(self.meta / "config.json")
+        self.state = load(self.meta / "state.json") if (self.meta / "state.json").exists() else {
+            "base": {}, "head": {}, "index": {}, "published": []}
+        self.target = self.config["target"]
+        self.drive = ":" in self.target
+        self.flags = ["--drive-root-folder-id", self.config["folder_id"]] if self.config.get("folder_id") else []
+        if self.drive:
+            self.flags += ["--drive-use-trash=true"]
+        self.objects = self.meta / "objects"
+        self.remote_cache = self.meta / "remote-cache.json"
+        self.hash_cache = self.meta / "hash-cache.json"
+        self.refresh = False
+
+    def write(self):
+        save(self.meta / "state.json", self.state)
+
+    def ignored(self, paths):
+        paths = sorted(set(paths))
+        result = {p for p in paths if not valid(p) or hard_ignore(p)}
+        candidates = set(paths) - result
+        # Check each ancestor once, not once per descendant.
+        checked = {}
+        for p in list(candidates):
+            f = self.root / p
+            unsafe = False
+            for parent in (f, *f.parents):
+                if parent == self.root:
+                    break
+                if parent not in checked:
+                    checked[parent] = parent.is_symlink()
+                if checked[parent]:
+                    unsafe = True
+                    break
+            if unsafe: result.add(p); candidates.remove(p)
+        if candidates:
+            # An empty independent Git index applies nested .gitignore files without
+            # treating existing nested Git repositories as submodules.
+            proc = subprocess.run(["git", "--git-dir", str(self.meta / "ignore.git"),
+                "--work-tree", str(self.root), "check-ignore", "--no-index", "-z", "--stdin"],
+                cwd=self.root, input=b"".join(os.fsencode(p)+b"\0" for p in sorted(candidates)),
+                stdout=subprocess.PIPE)
+            if proc.returncode not in (0, 1):
+                raise RuntimeError("git check-ignore failed")
+            result.update(os.fsdecode(p) for p in proc.stdout.split(b"\0") if p)
+        return result
+
+    def path(self, p):
+        if not valid(p):
+            raise RuntimeError(f"Unsafe path: {p!r}")
+        f = self.root / p
+        for parent in (f, *f.parents):
+            if parent == self.root:
+                break
+            if parent.is_symlink():
+                raise RuntimeError(f"Symlink path: {p}")
+        return f
+
+    def local(self, prefixes=None):
+        old = load(self.hash_cache) if self.hash_cache.exists() and not self.refresh else {}
+        cache = dict(old) if prefixes is not None else {}
+        files = {}
+        for parent, dirs, names in os.walk(self.root):
+            base = Path(parent)
+            dirs[:] = [d for d in dirs if d not in HARD_DIRS and not (base/d).is_symlink()]
+            if prefixes is not None:
+                dirs[:] = [d for d in dirs if any(x == "." or
+                    (q := (base/d).relative_to(self.root).as_posix()) == x or
+                    q.startswith(x+"/") or x.startswith(q+"/") for x in prefixes)]
+            for name in names:
+                f = base/name
+                rel = f.relative_to(self.root).as_posix()
+                if prefixes is not None and not any(x=="." or rel==x or rel.startswith(x+"/") for x in prefixes):
+                    continue
+                if not hard_ignore(rel) and f.is_file() and not f.is_symlink():
+                    files[rel] = f
+        ignored = self.ignored(files)
+        result = {}
+        for p, f in files.items():
+            if p in ignored: continue
+            st = f.stat()
+            signature = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+            prior = old.get(p)
+            if prior and prior[0] == signature:
+                h = prior[1]
+            else:
+                h = md5(f)
+                after = f.stat()
+                if (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns) != tuple(signature):
+                    raise RuntimeError(f"File changed while hashing: {p}")
+            result[p] = h
+            cache[p] = [signature,h]
+        save(self.hash_cache,cache)
+        return result
+
+    def invalidate_remote(self):
+        self.remote_cache.unlink(missing_ok=True)
+
+    def remote(self, cached=False):
+        if cached and self.drive and not self.refresh and self.remote_cache.exists():
+            data = load(self.remote_cache)
+            age = time.time()-data["time"]
+            if 0 <= age < REMOTE_TTL and data["config"] == self.config:
+                self.remote_age = int(age)
+                self.remote_details = data["details"]
+                self.remote_rows = data["rows"]
+                return data["hashes"], set(data["protected"]), set(data["dirs"])
+        self.remote_age = 0
+        args = ["rclone", "lsjson", self.target, "-R", "--hash", "--fast-list",
+                "--log-level", "ERROR", *self.flags]
+        if self.drive:
+            args += ["--drive-show-all-gdocs"]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                safe_f = pool.submit(run, *args, "--drive-skip-shortcuts")
+                full_f = pool.submit(run, *args)
+                safe, full = json.loads(safe_f.result()), json.loads(full_f.result())
+        else:
+            safe = full = json.loads(run(*args))
+        self.remote_rows = {"safe": safe, "full": full}
+        grouped = collections.defaultdict(list)
+        for x in safe:
+            grouped[x["Path"]].append(x)
+        full_counts = collections.Counter(x["Path"] for x in full)
+        protected = {p for p, n in full_counts.items() if n != len(grouped[p])}
+        hashes, dirs = {}, set()
+        for p, xs in grouped.items():
+            if len(xs) != 1 or not valid(p):
+                protected.add(p)
+                continue
+            x = xs[0]
+            if x["IsDir"]:
+                dirs.add(p)
+            elif x.get("Size", -1) < 0 or not x.get("Hashes", {}).get("md5"):
+                protected.add(p)
+            else:
+                hashes[p] = x["Hashes"]["md5"]
+        self.remote_details = {
+            "dangling": sorted({x["Path"] for x in full if x.get("MimeType") == "application/vnd.google-apps.shortcut.dangling"}),
+            "duplicates": sorted(p for p, xs in grouped.items() if len(xs) > 1),
+            "native": sorted({x["Path"] for x in safe if not x["IsDir"] and x.get("MimeType", "").startswith("application/vnd.google-apps.")}),
+            "shortcuts": sorted(p for p, n in full_counts.items() if n != len(grouped[p])),
+        }
+        # Google-native documents appear with an export extension, but the
+        # actual Drive name often omits it. Reserve both names.
+        if self.drive:
+            export_ext = {"application/vnd.google-apps.document": ".docx",
+                          "application/vnd.google-apps.spreadsheet": ".xlsx",
+                          "application/vnd.google-apps.presentation": ".pptx",
+                          "application/vnd.google-apps.drawing": ".svg"}
+            for x in full:
+                p=x["Path"]
+                if p in protected and not x["IsDir"] and not x.get("Hashes", {}).get("md5"):
+                    ext=export_ext.get(x.get("MimeType"))
+                    if ext:
+                        protected.add(p+ext)
+                    for ext in (".docx", ".xlsx", ".pptx", ".svg", ".pdf"):
+                        if p.endswith(ext): protected.add(p[:-len(ext)])
+        save(self.remote_cache, {"time":time.time(),"config":self.config,"hashes":hashes,
+            "protected":sorted(protected),"dirs":sorted(dirs),"details":self.remote_details,
+            "rows":self.remote_rows})
+        return hashes, protected, dirs
+
+    @staticmethod
+    def blocked(p, remote, protected, dirs):
+        parents = [str(x) for x in PurePosixPath(p).parents if str(x) != "."]
+        return p in protected or p in dirs or any(x in protected or x in remote for x in parents)
+
+    def endpoint(self, p):
+        return self.target + ("" if self.target.endswith(":") else "/") + p
+
+    def status(self, verbose=False, files=None):
+        # Let the user know immediately what is being checked, without noisy rclone logs.
+        root = str(self.root).replace(str(Path.home()) + "/", "~/", 1)
+        report("ok", "Repository", f"{root} → {self.config.get('display',self.target)} ({len(self.state['base']):,} tracked)")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            lf=pool.submit(self.local)
+            rf=pool.submit(self.remote, True)
+            local=lf.result()
+            remote, protected, dirs=rf.result()
+        base, head, index = (self.state[k] for k in ("base", "head", "index"))
+        paths = set(local) | set(remote) | set(base) | set(head) | set(index)
+        ignored = self.ignored(paths)
+        groups = collections.defaultdict(list)
+        for p in sorted(paths):
+            l, r, b, h, i = (m.get(p) for m in (local, remote, base, head, index))
+            blocked = self.blocked(p, remote, protected, dirs)
+            if p in ignored or blocked:
+                if p in local and blocked:
+                    groups["protected local"].append(p)
+                if h != b or i != h:
+                    groups["blocked"].append(p)
+                continue
+            if r != b:
+                # Match pull's actual conflict conditions, including remote deletions
+                # and staged or committed changes, rather than just working content.
+                if h != b and h == r:
+                    # The committed version is already on Drive; push adopts it.
+                    pass
+                elif r is None or h != b or i != b or (l != b and l != r):
+                    groups["conflicts"].append(p)
+                    continue
+                else:
+                    groups["incoming"].append(p)
+                    # A new remote file already present locally will be adopted by pull.
+                    if l == r:
+                        continue
+            if l != i:
+                groups["untracked" if i is None and b is None else "modified"].append(p)
+            if i != h:
+                groups["staged"].append(p)
+            if h != b:
+                groups["retained" if h is None else "outgoing"].append(p)
+        self.state["protected"] = sorted(protected)
+        self.write()
+        groups["ignored remote"] = sorted(set(remote) & ignored)
+        groups["dangling"] = self.remote_details["dangling"]
+        groups["duplicates"] = self.remote_details["duplicates"]
+        groups["native"] = self.remote_details["native"]
+        # Collapse shortcut descendants: these are not distinct shortcut objects.
+        groups["shortcuts"] = [p for p in self.remote_details["shortcuts"]
+                               if p not in groups["dangling"] and not any(
+                                   str(parent) in protected for parent in PurePosixPath(p).parents)]
+        n = lambda key: len(groups[key])
+        untracked, modified = n("untracked"), n("modified")
+        if untracked or modified:
+            report("warn", "Working", f"{untracked:,} untracked, {modified:,} modified · drivegit status --files working")
+        else:
+            report("ok", "Working", "No unstaged changes")
+        age = f" · Drive checked {self.remote_age}s ago" if self.remote_age else " · Drive checked just now"
+        if not any(n(k) for k in ("staged","outgoing","incoming","conflicts","blocked","retained")):
+            report("ok", "Sync", "All committed files synchronized · drivegit sync"+age)
+        else:
+            if n("staged"):
+                report("warn", "Commit", f"{n('staged'):,} staged · drivegit commit -m \"message\"")
+            if n("outgoing") or n("incoming"):
+                report("warn", "Sync", f"{n('outgoing'):,} outgoing, {n('incoming'):,} incoming · drivegit sync"+age)
+            if n("conflicts") or n("blocked"):
+                report("fail", "Conflicts", f"{n('conflicts'):,} conflicts, {n('blocked'):,} blocked · drivegit status --files conflicts")
+        if n("retained"):
+            report("warn", "Retained", f"{n('retained'):,} committed deletions kept on Drive · review: drivegit push --prune --dry-run")
+        if n("protected local") or n("native") or n("shortcuts"):
+            report("ok", "Protected", f"{n('protected local'):,} local paths excluded (native Docs, shortcuts, duplicates)")
+        if n("dangling") or n("duplicates"):
+            report("warn", "Drive", f"{n('dangling'):,} dangling shortcuts, {n('duplicates'):,} duplicate paths · drivegit repair --dry-run")
+        if n("ignored remote"):
+            report("warn", "Cleanup", f"{n('ignored remote'):,} ignored files still on Drive · drivegit clean --dry-run")
+        sections = {"working": ("untracked", "modified"), "conflicts": ("conflicts", "blocked"),
+                    "commit": ("staged",), "push": ("outgoing", "retained"), "pull": ("incoming",),
+                    "drive": ("dangling", "duplicates"), "cleanup": ("ignored remote",),
+                    "protected": ("protected local", "native", "shortcuts")}
+        if verbose or files:
+            labels = groups if verbose else sections[files]
+            for label in labels:
+                items = groups[label]
+                if items:
+                    print(f"\n{label} ({len(items):,}):")
+                    for p in items:
+                        print(f"  {p}")
+            if files == "working" and (untracked or modified):
+                print("\nNext: drivegit add <path>  (or drivegit add . for the current directory)")
+            if files == "conflicts" and n("conflicts"):
+                print("\nNext: drivegit resolve --ours <path>  or  drivegit resolve --theirs <path>")
+        return groups
+
+    def add(self, paths, dry_run=False):
+        index = self.state["index"]
+        prefixes = []
+        for value in paths:
+            absolute = Path(os.path.abspath(value))
+            try:
+                rel = absolute.relative_to(self.root).as_posix()
+            except ValueError:
+                raise RuntimeError(f"Outside repository: {value}") from None
+            if rel != "." and not valid(rel):
+                raise RuntimeError(f"Invalid path: {value}")
+            prefixes.append(rel)
+        local = self.local(prefixes)
+        selected = {p for p in set(local)|set(index) if any(rel=="." or p==rel or p.startswith(rel+"/") for rel in prefixes)}
+        ignored = self.ignored(selected)
+        protected=set(self.state.get("protected",[]))
+        blocked={p for p in selected if self.blocked(p,{},protected,set())}
+        if blocked: print(f"Skipping {len(blocked)} known protected path(s); use status -v for details")
+        for p in sorted(selected - ignored - blocked):
+            h = local.get(p)
+            if h == index.get(p):
+                continue
+            print(("stage " if h else "stage deletion ") + p)
+            if dry_run:
+                continue
+            if h is None:
+                index.pop(p, None)
+            else:
+                obj = self.objects / h
+                if not obj.exists():
+                    with tempfile.NamedTemporaryFile(dir=self.objects, delete=False) as f:
+                        tmp = Path(f.name)
+                    try:
+                        shutil.copyfile(self.path(p), tmp)
+                        if md5(tmp) != h:
+                            raise RuntimeError(f"File changed while staging: {p}")
+                        # Catch obvious plaintext Google keys even in ordinary files.
+                        # This is a narrow guard, not a substitute for review.
+                        if tmp.stat().st_size <= 10_000_000 and re.search(rb"AIza[0-9A-Za-z_-]{35}", tmp.read_bytes()):
+                            raise RuntimeError(f"Potential Google API key in {p}; not staged")
+                        os.replace(tmp, obj)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                index[p] = h
+        if not dry_run:
+            self.write()
+
+    def commit(self, message):
+        if self.state["head"] == self.state["index"]:
+            report("ok", "Commit", "Nothing staged")
+            return
+        count = sum(self.state["head"].get(p) != self.state["index"].get(p)
+                    for p in self.state["head"].keys() | self.state["index"].keys())
+        self.state["head"] = dict(self.state["index"])
+        self.write()
+        self.gc()
+        with (self.meta/"log.jsonl").open("a") as f:
+            f.write(json.dumps({"time": datetime.datetime.now(datetime.timezone.utc).isoformat(), "message": message, "files": len(self.state["head"])})+"\n")
+        report("ok", "Commit", f"{count:,} files · {message}")
+
+    def push(self, dry_run=False, prune=False, inventory=None):
+        base, head = self.state["base"], self.state["head"]
+        published = set(self.state["published"])
+        pending = {p for p in set(base)|set(head) if base.get(p)!=head.get(p)}
+        if not pending:
+            report("ok", "Push", "Nothing committed to push")
+            return
+        remote, protected, dirs = inventory if inventory is not None else self.remote()
+        ignored = self.ignored(pending)
+        uploads, deletions, adopted, conflicts = [], [], [], []
+        for p in sorted(pending):
+            b, h, r = (m.get(p) for m in (base, head, remote))
+            if p in ignored or self.blocked(p, remote, protected, dirs):
+                conflicts.append((p, "ignored or protected")); continue
+            if h is None and not prune:
+                print("KEEP remote (use --prune):", p); continue
+            if r == h:
+                adopted.append(p); continue
+            if r != b:
+                conflicts.append((p, "remote changed")); continue
+            if h is None:
+                if p not in published:
+                    conflicts.append((p, "not previously published")); continue
+                deletions.append(p)
+            else:
+                if not (self.objects/h).is_file() or md5(self.objects/h)!=h:
+                    conflicts.append((p, "missing or corrupt committed object")); continue
+                uploads.append(p)
+        for p in uploads: print("PUSH", p)
+        for p in deletions: print("TRASH", p)
+        for p, reason in conflicts: print("CONFLICT", reason, p)
+        if conflicts:
+            raise RuntimeError("Push blocked; resolve conflicts first")
+        if dry_run:
+            report("ok", "Push", f"{len(uploads):,} to publish, {len(deletions):,} to trash (dry run)")
+            return
+        if uploads or deletions:
+            self.invalidate_remote()
+        with tempfile.TemporaryDirectory(dir=self.meta) as tmp:
+            stage = Path(tmp)
+            for p in uploads:
+                f=stage/p; f.parent.mkdir(parents=True, exist_ok=True)
+                f.hardlink_to(self.objects/head[p])
+            flags = ["--drive-skip-shortcuts", "--drive-skip-gdocs"] if self.drive else []
+            if uploads:
+                subprocess.run(["rclone", "copy", str(stage), self.target, "--checksum",
+                    "--transfers", "8", *self.flags, *flags], check=True)
+            for p in deletions:
+                subprocess.run(["rclone", "deletefile", self.endpoint(p), *self.flags, *flags], check=True)
+        if uploads or deletions:
+            after, protected, dirs = self.remote()
+            for p in uploads+deletions:
+                if self.blocked(p, after, protected, dirs) or after.get(p)!=head.get(p):
+                    raise RuntimeError(f"Remote verification failed: {p}")
+        for p in uploads+deletions+adopted:
+            if p in head:
+                base[p]=head[p]
+            else:
+                base.pop(p,None)
+        published.update(uploads)
+        published.difference_update(deletions)
+        self.state["published"]=sorted(published)
+        self.state["protected"]=sorted(protected)
+        self.write()
+        self.gc()
+        report("ok", "Push", f"{len(uploads):,} published, {len(deletions):,} trashed, {len(adopted):,} already matched")
+
+    def pull(self, dry_run=False, inventory=None):
+        remote, protected, dirs = inventory if inventory is not None else self.remote()
+        # Only changed remote paths need working-copy hashes.
+        candidates = [p for p in remote.keys() | self.state["base"].keys()
+                      if remote.get(p) != self.state["base"].get(p)]
+        local = self.local(candidates) if candidates else {}
+        base, head, index = (self.state[k] for k in ("base", "head", "index"))
+        ignored = self.ignored(candidates)
+        conflicts, count = [], 0
+        for p in sorted(candidates):
+            if p in ignored or self.blocked(p, remote, protected, dirs): continue
+            b,h,i,l,r = (m.get(p) for m in (base,head,index,local,remote))
+            if r == b: continue
+            if h != b and h == r: continue  # push will adopt this already-uploaded commit
+            if r is None or h!=b or i!=b or (l!=b and l!=r):
+                conflicts.append(p); continue
+            f=self.path(p)
+            # An ignored or symlinked physical destination must not be overwritten.
+            if f.exists() and not f.is_file():
+                conflicts.append(p); continue
+            print("PULL" if l!=r else "ADOPT",p,flush=True)
+            if dry_run:
+                count += 1
+                continue
+            if l!=r:
+                with tempfile.TemporaryDirectory(dir=self.meta) as tmp:
+                    stage=Path(tmp)/"file"
+                    flags=["--drive-skip-shortcuts", "--drive-skip-gdocs"] if self.drive else []
+                    subprocess.run(["rclone","copyto",self.endpoint(p),str(stage),*self.flags,*flags],check=True)
+                    if md5(stage)!=r: raise RuntimeError(f"Remote changed during pull: {p}")
+                    f=self.path(p)
+                    if (md5(f) if f.is_file() else None)!=l: raise RuntimeError(f"Local changed during pull: {p}")
+                    f.parent.mkdir(parents=True,exist_ok=True)
+                    os.replace(stage,f)
+            base[p]=head[p]=index[p]=r
+            self.write()
+            count+=1
+        for p in conflicts: print("CONFLICT remote/local divergence or remote deletion",p)
+        report("fail" if conflicts else "ok", "Pull", f"{count:,} {'to pull/adopt' if dry_run else 'pulled/adopted'}, {len(conflicts):,} conflicts")
+        if conflicts: raise RuntimeError("Pull left conflicting paths untouched")
+
+    def sync(self, dry_run=False):
+        inventory = self.remote()
+        self.pull(dry_run, inventory)
+        self.push(dry_run, inventory=inventory)
+        report("ok", "Sync", "Checked both directions" + (" (dry run)" if dry_run else ""))
+
+    def drive_api(self, file_id, *, trash=False):
+        # The scan refreshed rclone's OAuth token. Use that same account for exact-ID
+        # trash, rather than a possibly unrelated default gws account.
+        if not hasattr(self, "_access_token"):
+            name = self.target.split(":",1)[0]
+            cfg = json.loads(run("rclone","config","dump")).get(name,{})
+            if cfg.get("type") != "drive" or not cfg.get("token"):
+                raise RuntimeError("Exact-ID repair requires an OAuth rclone Drive remote")
+            self._access_token = json.loads(cfg["token"])["access_token"]
+        fields = "id,name,mimeType,md5Checksum,parents,trashed,shortcutDetails,capabilities(canTrash),createdTime"
+        url = "https://www.googleapis.com/drive/v3/files/"+urllib.parse.quote(file_id,safe="")+"?"+urllib.parse.urlencode({
+            "supportsAllDrives":"true","fields":fields})
+        request = urllib.request.Request(url,
+            data=b'{"trashed":true}' if trash else None,
+            method="PATCH" if trash else "GET",
+            headers={"Authorization":"Bearer "+self._access_token,"Content-Type":"application/json"})
+        try:
+            with urllib.request.urlopen(request,timeout=30) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if not trash and error.code == 404: return None
+            raise RuntimeError(f"Drive API HTTP {error.code} for file {file_id}") from None
+
+    def clean(self, dry_run=False):
+        remote, protected, dirs = self.remote()
+        ignored = self.ignored(remote)
+        candidates = sorted(p for p in ignored if not self.blocked(p,remote,protected,dirs))
+        rows = {x["Path"]:x for x in self.remote_rows["safe"] if x["Path"] in candidates}
+        done=skipped=0
+        for p in candidates:
+            try:
+                f=self.path(p)
+                if not f.is_file() or md5(f)!=remote[p]:
+                    raise RuntimeError("local copy missing or different")
+                if any(self.state[k].get(p)!=self.state["base"].get(p) for k in ("head","index")):
+                    raise RuntimeError("unpublished staged/committed version")
+                if self.drive:
+                    info=self.drive_api(rows[p]["ID"])
+                    if not info or info.get("trashed") or info.get("md5Checksum")!=remote[p]:
+                        raise RuntimeError("remote file changed")
+                    if not info.get("capabilities",{}).get("canTrash"):
+                        raise RuntimeError("no trash permission")
+                if not dry_run:
+                    self.invalidate_remote()
+                    if self.drive:
+                        if not self.drive_api(rows[p]["ID"],trash=True).get("trashed"):
+                            raise RuntimeError("trash not verified")
+                    else:
+                        subprocess.run(["rclone","deletefile",self.endpoint(p),*self.flags],check=True)
+                    for k in ("base","head","index"):self.state[k].pop(p,None)
+                    self.state["published"]=[x for x in self.state["published"] if x!=p]
+                    self.write()
+                report("ok","Clean",("Would trash " if dry_run else "Trashed ")+p)
+                done+=1
+            except (RuntimeError,OSError,subprocess.CalledProcessError) as e:
+                report("warn","Clean",f"Kept {p} · {e}")
+                skipped+=1
+        report("warn" if skipped else "ok","Clean",f"{done:,} {'eligible' if dry_run else 'trashed'}, {skipped:,} kept")
+        if skipped:raise RuntimeError("Some ignored files need manual review")
+
+    def repair(self, dry_run=False, duplicates=False):
+        self.remote()
+        if not self.drive:
+            report("ok","Repair","No Drive shortcuts or duplicate IDs on local backend")
+            return
+        done=skipped=0
+        for x in self.remote_rows["full"]:
+            if x.get("MimeType")!="application/vnd.google-apps.shortcut.dangling":continue
+            p=x["Path"]
+            try:
+                info=self.drive_api(x["ID"])
+                if not info or info.get("trashed") or info.get("mimeType")!="application/vnd.google-apps.shortcut":
+                    raise RuntimeError("shortcut changed or inaccessible")
+                target=self.drive_api(info["shortcutDetails"]["targetId"])
+                if target and not target.get("trashed"):
+                    raise RuntimeError("target now accessible")
+                if not info.get("capabilities",{}).get("canTrash"):
+                    raise RuntimeError("no trash permission")
+                if not dry_run:
+                    self.invalidate_remote()
+                    if not self.drive_api(x["ID"],trash=True).get("trashed"):
+                        raise RuntimeError("trash not verified")
+                report("ok","Repair",("Would trash shortcut " if dry_run else "Trashed shortcut ")+p)
+                done+=1
+            except (RuntimeError,OSError) as e:
+                report("warn","Repair",f"Kept {p} · {e}")
+                skipped+=1
+        groups=collections.defaultdict(list)
+        for x in self.remote_rows["safe"]:groups[x["Path"]].append(x)
+        for p, xs in sorted(groups.items()):
+            if len(xs)<2:continue
+            hashes={(x.get("Hashes") or {}).get("md5") for x in xs}
+            if None in hashes or len(hashes)!=1 or any(x["IsDir"] for x in xs):
+                report("warn","Repair",f"Kept duplicate path {p} · distinct content or native documents")
+                skipped+=1;continue
+            if not duplicates:
+                report("warn","Repair",f"Identical duplicates {p} · review: drivegit repair --duplicates --dry-run")
+                skipped+=1;continue
+            try:
+                infos=[self.drive_api(x["ID"]) for x in xs]
+                if any(not x or x.get("trashed") or x.get("md5Checksum") not in hashes for x in infos):
+                    raise RuntimeError("duplicate changed")
+                if len({tuple(x.get("parents",[])) for x in infos})!=1:
+                    raise RuntimeError("different parent folders")
+                infos.sort(key=lambda x:(x.get("createdTime",""),x["id"]))
+                for info in infos[1:]:
+                    if not info.get("capabilities",{}).get("canTrash"):raise RuntimeError("no trash permission")
+                    if not dry_run:
+                        self.invalidate_remote()
+                        if not self.drive_api(info["id"],trash=True).get("trashed"):raise RuntimeError("trash not verified")
+                    report("ok","Repair",("Would trash duplicate " if dry_run else "Trashed duplicate ")+p+" · "+info["id"])
+                    done+=1
+            except (RuntimeError,OSError) as e:
+                report("warn","Repair",f"Kept {p} · {e}")
+                skipped+=1
+        report("warn" if skipped else "ok","Repair",f"{done:,} {'eligible' if dry_run else 'trashed'}, {skipped:,} need review")
+
+    def resolve(self, value, ours):
+        p=Path(os.path.abspath(value)).relative_to(self.root).as_posix()
+        remote, protected, dirs=self.remote()
+        if p in self.ignored([p]) or self.blocked(p,remote,protected,dirs):
+            raise RuntimeError("Cannot resolve an ignored or protected path")
+        f=self.path(p)
+        r=remote.get(p)
+        if not ours:
+            if f.is_file():
+                backup=self.meta/"conflicts"/datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")/p
+                backup.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(f,backup)
+                print("Saved working copy:",backup)
+            if r is None:
+                f.unlink(missing_ok=True)
+            else:
+                with tempfile.TemporaryDirectory(dir=self.meta) as tmp:
+                    stage=Path(tmp)/"file"
+                    flags=["--drive-skip-shortcuts","--drive-skip-gdocs"] if self.drive else []
+                    subprocess.run(["rclone","copyto",self.endpoint(p),str(stage),*self.flags,*flags],check=True)
+                    if md5(stage)!=r: raise RuntimeError("Remote changed during resolution")
+                    f.parent.mkdir(parents=True,exist_ok=True)
+                    os.replace(stage,f)
+        self.state["protected"]=sorted(protected)
+        for k in ("base","head","index"):
+            if r is None:self.state[k].pop(p,None)
+            else:self.state[k][p]=r
+        self.write()
+        if ours:self.add([str(f)])
+        self.gc()
+        report("ok", "Resolve", f"{p} · " + ("staged local version; commit to publish" if ours else "kept remote version"))
+
+    def gc(self):
+        needed = {v for k in ("head","index") for p,v in self.state[k].items()
+                  if self.state["base"].get(p)!=v}
+        for f in self.objects.iterdir():
+            if f.name not in needed: f.unlink()
+
+
+def init(root, target, folder_id):
+    meta=root/META
+    if meta.exists(): raise RuntimeError("Repository already initialized")
+    if ":" not in target:
+        if folder_id: raise RuntimeError("--folder-id requires a Drive remote")
+        target=str(Path(target).absolute())
+    elif not folder_id:
+        remote, path=target.split(":",1)
+        if path.strip("/"):
+            p=PurePosixPath(path)
+            parent="" if str(p.parent)=="." else str(p.parent)
+            rows=json.loads(run("rclone","lsjson",remote+":"+parent,"--dirs-only","--drive-skip-shortcuts"))
+            matches=[x["ID"] for x in rows if x["Name"]==p.name and x.get("ID")]
+            if len(matches)!=1: raise RuntimeError("Ambiguous or missing Drive folder; provide --folder-id")
+            folder_id=matches[0]
+    display=target
+    if folder_id: target=target.split(":",1)[0]+":"
+    meta.mkdir(mode=0o700)
+    try:
+        (meta/"objects").mkdir()
+        run("git","init","--bare","--quiet",str(meta/"ignore.git"))
+        save(meta/"config.json",{"target":target,"folder_id":folder_id,"display":display})
+        repo=Repo(root)
+        remote, protected, dirs=repo.remote()
+        local=repo.local()
+        matches={p:h for p,h in local.items() if remote.get(p)==h and not repo.blocked(p,remote,protected,dirs)}
+        for k in ("base","head","index"): repo.state[k]=dict(matches)
+        repo.state["protected"]=sorted(protected)
+        repo.write()
+        report("ok", "Init", f"{root} · adopted {len(matches):,} identical files; no uploads")
+    except BaseException:
+        shutil.rmtree(meta)
+        raise
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-C",type=Path,help="Run from directory")
+    sub=parser.add_subparsers(dest="command",required=True)
+    p=sub.add_parser("init",help="Initialize and adopt identical local/remote files")
+    p.add_argument("remote");p.add_argument("--folder-id")
+    p=sub.add_parser("status", help="Concise, actionable repository status")
+    p.add_argument("-v","--verbose",action="store_true",help="List every affected file")
+    p.add_argument("--refresh","--no-cache",action="store_true",help="Rehash local files and fetch fresh Drive inventory")
+    p.add_argument("--files",choices=("working","conflicts","commit","push","pull","drive","cleanup","protected"),
+                   help="List files only for the selected status category")
+    p=sub.add_parser("add");p.add_argument("paths",nargs="+");p.add_argument("--dry-run",action="store_true")
+    p=sub.add_parser("commit");p.add_argument("-m","--message",required=True)
+    p=sub.add_parser("resolve",help="Resolve one binary file conflict")
+    choice=p.add_mutually_exclusive_group(required=True);choice.add_argument("--ours",action="store_true");choice.add_argument("--theirs",action="store_true");p.add_argument("path")
+    for name in ("push","pull","sync","clean","repair"):
+        p=sub.add_parser(name);p.add_argument("--dry-run",action="store_true")
+        if name=="push":p.add_argument("--prune",action="store_true")
+        if name=="repair":p.add_argument("--duplicates",action="store_true",help="Trash byte-identical duplicate IDs (may break links)")
+        if name=="sync":p.add_argument("--refresh","--no-cache",action="store_true",help="Rehash changed working files; remote is always fresh")
+    args=parser.parse_args()
+    if args.C:os.chdir(args.C.expanduser())
+    cwd=Path.cwd()
+    if args.command=="init":
+        if any((p/META).exists() for p in (cwd,*cwd.parents)):
+            raise RuntimeError("Already inside a drivegit repository")
+        init(cwd,args.remote,args.folder_id);return
+    root=next((p for p in (cwd,*cwd.parents) if (p/META/"config.json").is_file()),None)
+    if root is None:raise RuntimeError("Not in a drivegit repository (run drivegit init)")
+    with (root/META/"lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        repo=Repo(root)
+        repo.refresh=getattr(args,"refresh",False)
+        if args.command=="status":repo.status(args.verbose,args.files)
+        elif args.command=="add":repo.add(args.paths,args.dry_run)
+        elif args.command=="commit":repo.commit(args.message)
+        elif args.command=="resolve":repo.resolve(args.path,args.ours)
+        elif args.command=="push":repo.push(args.dry_run,args.prune)
+        elif args.command=="pull":repo.pull(args.dry_run)
+        elif args.command=="sync":repo.sync(args.dry_run)
+        elif args.command=="clean":repo.clean(args.dry_run)
+        elif args.command=="repair":repo.repair(args.dry_run,args.duplicates)
+
+
+if __name__=="__main__":
+    try:main()
+    except (RuntimeError, subprocess.CalledProcessError, OSError, ValueError) as e:
+        report("fail", "drivegit", str(e), stream=sys.stderr);sys.exit(1)

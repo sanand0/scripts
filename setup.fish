@@ -335,7 +335,7 @@ function palette-bisync --description "Run the existing bisync options in the co
 end
 
 # Sync work files to Google drive
-abbr --add straivesync rclone bisync ~/Documents/straive gdrive-straive:straive $_RCLONE_BISYNC_OPTIONS
+abbr --add straivesync 'drivegit -C ~/Documents/straive status'
 abbr --add meetsync    'rclone bisync ~/Documents/Meet\ Recordings gdrive-straive:Meet\ Recordings' $_RCLONE_BISYNC_OPTIONS
 abbr --add demosync    rclone bisync ~/Documents/straive-demos straive-demos:straive-demos $_RCLONE_BISYNC_OPTIONS
 

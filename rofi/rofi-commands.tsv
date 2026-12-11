@@ -35,7 +35,7 @@ Sync Graphene to Plutonium	background	~	systemctl --user start sync-plutonium.se
 Run all daily backup jobs	background	~	systemctl --user start daily-activities.service	daily-backup	graphene		daily-backup	systemctl
 Publish website files	terminal	~/r2/files	palette-bisync "$HOME/r2/files" r2:files	site-files	graphene		site-files	rclone nmcli palette-bisync
 Publish website media	terminal	~/r2/media	palette-bisync "$HOME/r2/media" r2:media	site-media	graphene		site-media	rclone nmcli palette-bisync
-Sync Straive documents	terminal	~/Documents/straive	palette-bisync "$HOME/Documents/straive" gdrive-straive:straive	straive-docs	graphene		straive-docs	rclone nmcli palette-bisync
+Review Straive documents	terminal	~/Documents/straive	drivegit status	straive-docs	graphene		straive-docs	drivegit rclone
 Check failed background jobs	result	~/code/scripts	servicestatus --days 4 --no-ok	jobs-failed	graphene			servicestatus
 Check all background jobs	result	~/code/scripts	servicestatus	jobs-all	graphene			servicestatus
 Inspect scheduled job logs	terminal	~	timers	job-logs	graphene			timers
