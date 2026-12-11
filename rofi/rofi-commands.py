@@ -26,6 +26,11 @@ from pathlib import Path
 from zoneinfo import available_timezones
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+try:
+    import sanand_observability as meeting_obs
+except ModuleNotFoundError:
+    meeting_obs = None
 REGISTRY = Path(os.environ.get("ROFI_COMMANDS_REGISTRY", HERE / "rofi-commands.tsv"))
 INPUTS = {"title": "Title", "meet": "Meet recording", "audio": "Audio file",
           "caption": "Caption file", "timezone": "Time zone", "duration": "Duration"}
@@ -217,6 +222,20 @@ def journal(item: Item, mode: str, status: str, run: str, start: float, code: in
     fd = os.open(folder / "usage.jsonl", os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
     with os.fdopen(fd, "wb", buffering=0) as handle:
         handle.write((json.dumps(record) + "\n").encode())
+
+
+def meeting_job_for_rofi(item: Item, args: list[str]) -> tuple[str, str] | None:
+    if item.ident != "meet-transcribe":
+        return None
+    event_arg = next((value.partition("=")[2] for value in args if value.startswith("--event-id=")), None)
+    if event_arg:
+        rows, _ = cached_meetings()
+        for row in rows:
+            if any(value.partition("=")[2] == event_arg for value in row.get("args", []) if value.startswith("--event-id=")):
+                note = Path(row.get("note", ""))
+                if re.match(r"^\d{4}-\d{2}-\d{2} .+", note.stem):
+                    return note.stem, event_arg
+    return None
 
 
 def events() -> Iterator[dict]:
@@ -510,6 +529,13 @@ def terminal_command(item: Item, args: list[str]) -> str:
 def worker(item: Item, mode: str, args: list[str]) -> int:
     start, run = time.time(), uuid.uuid4().hex
     journal(item, mode, "launched", run, start)
+    rofi_job = meeting_job_for_rofi(item, args) if meeting_obs else None
+    rofi_start = datetime.now().astimezone().isoformat()
+    try:
+        rofi_attempt = (meeting_obs.append_meeting_stage(rofi_job[0], "rofi", "running",
+                        start=rofi_start, calendar_event_id=rofi_job[1])["attempt"] if rofi_job else None)
+    except OSError:
+        rofi_attempt = None
     path = state_dir() / f"{run}.log"
     status = 1
     lock = None
@@ -568,6 +594,15 @@ def worker(item: Item, mode: str, args: list[str]) -> int:
             lock.close()
         outcome = "interrupted" if interrupted or status < 0 or status in (129, 130, 143) else "failed" if status else "completed"
         journal(item, mode, outcome, run, start, status)
+        if rofi_job and rofi_attempt is not None:
+            try:
+                meeting_obs.append_meeting_stage(rofi_job[0], "rofi",
+                    "cancelled" if interrupted or status in (130, 143) else "failed" if status else "complete",
+                    start=rofi_start, end=datetime.now().astimezone().isoformat(),
+                    calendar_event_id=rofi_job[1], error=f"exit status {status}" if status else None,
+                    attempt=rofi_attempt)
+            except OSError:
+                pass
     if mode == "terminal":
         print(f"\n{item.name} · exit {status}", flush=True)
     elif mode == "result":

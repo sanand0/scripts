@@ -1,0 +1,303 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer>=0.12"]
+# ///
+"""Report and backfill meeting transcription pipeline jobs.
+
+Examples:
+    meetjobs report --since 2026-11-01
+    meetjobs backfill --since 2026-11-01 --until 2026-12-01
+    meetjobs report --format json
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import shlex
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+import sanand_observability as obs
+
+app = typer.Typer(add_completion=False, help=__doc__)
+DATE_JOB = re.compile(r"^\d{4}-\d{2}-\d{2} .+")
+
+
+def stamp(value: float) -> str:
+    return dt.datetime.fromtimestamp(value).astimezone().isoformat()
+
+
+def calendar_ends() -> dict[str, str]:
+    data = Path.home() / "Documents/data"
+    endings = {}
+    if data.exists():
+        for path in data.glob("*/calendar-*.jsonl"):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if row.get("id") and row.get("end_time"):
+                    endings[row["id"]] = row["end_time"]
+    return endings
+
+
+def event_instant(row: dict) -> float:
+    value = row.get("end") or row.get("start") or ""
+    return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def format_delay(seconds: float | None) -> str:
+    if seconds is None:
+        return ""
+    sign = "-" if seconds < 0 else ""
+    minutes = round(abs(seconds) / 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{sign}{hours}h {minutes}m" if hours else f"{sign}{minutes}m"
+
+
+def report(since: str, until: str, fmt: str) -> list[dict]:
+    rows = [row for row in obs.read_meeting_events() if since <= row.get("job", "")[:10] < until]
+    jobs: dict[str, list[dict]] = {}
+    meeting_ends = calendar_ends()
+    for row in rows:
+        jobs.setdefault(row["job"], []).append(row)
+    result = []
+    for job, events in sorted(jobs.items()):
+        latest = {}
+        for event in events:
+            previous = latest.get(event["stage"])
+            if previous is None or event_instant(event) > event_instant(previous):
+                latest[event["stage"]] = event
+        stages = {name: {"attempts": max(int(e.get("attempt", 1)) for e in events if e["stage"] == name),
+                         "status": event.get("status")}
+                  for name, event in latest.items()}
+        for name, data in stages.items():
+            data["attempts"] = len({
+                (int(event.get("attempt", 1)), event.get("start"))
+                for event in events if event["stage"] == name
+            })
+        completed = [e for e in events if e.get("status") == "complete"]
+        transcript_events = [e for e in completed if e.get("stage") in {"call", "transcribe", "meetcall", "transcript"}]
+        transcript = max(transcript_events, key=event_instant) if transcript_events else None
+        end = transcript.get("end") if transcript else None
+        event_id = next((e.get("calendar_event_id") for e in events if e.get("calendar_event_id")), None)
+        elapsed = None
+        if transcript and end and event_id in meeting_ends:
+            elapsed = (dt.datetime.fromisoformat(end) - dt.datetime.fromisoformat(meeting_ends[event_id])).total_seconds()
+        delay = format_delay(elapsed)
+        result.append({"job": job, "stages": stages, "last_stage": max(events, key=event_instant)["stage"],
+                       "transcript_at": end if transcript else None, "time_from_meeting_end": delay,
+                       "time_from_meeting_end_seconds": elapsed})
+    if fmt == "json":
+        typer.echo(json.dumps(result, ensure_ascii=False))
+    else:
+        typer.echo("job\tlast_stage\ttranscript_at\tdelay\tattempts\tstatus")
+        for row in result:
+            attempts = ", ".join(f"{stage}:{data['attempts']}" for stage, data in sorted(row["stages"].items()))
+            status = ", ".join(f"{stage}:{data['status']}" for stage, data in sorted(row["stages"].items()))
+            typer.echo(f"{row['job']}\t{row['last_stage']}\t{row['transcript_at'] or ''}\t{row['time_from_meeting_end']}\t{attempts}\t{status}")
+    return result
+
+
+def backfill(since: str, until: str) -> int:
+    home = Path.home()
+    jobs_dir = home / "Documents/calls"
+    transcripts_dir = home / "Dropbox/notes/transcripts"
+    artifacts = [(jobs_dir, "recording"), (transcripts_dir, "transcript")]
+    existing = {(r["job"], r["stage"], r["status"], tuple(r.get("outputs", [])))
+                for r in obs.read_meeting_events()}
+    existing_source_ids = {r["source_id"] for r in obs.read_meeting_events() if r.get("source_id")}
+    count = 0
+    for directory, stage in artifacts:
+        if not directory.exists():
+            continue
+        for path in directory.iterdir():
+            if not path.is_file() or not DATE_JOB.match(path.stem):
+                continue
+            day = path.stem[:10]
+            if not since <= day < until:
+                continue
+            key = (path.stem, stage, "complete", (str(path),))
+            source_id = f"file:{path}:{path.stat().st_mtime_ns}"
+            if key in existing or source_id in existing_source_ids:
+                continue
+            when = stamp(path.stat().st_mtime)
+            obs.append_meeting_stage(path.stem, stage, "complete", start=when, end=when,
+                                     outputs=[str(path)], inferred=True, source_id=source_id)
+            existing.add(key)
+            existing_source_ids.add(source_id)
+            count += 1
+    # Reuse the transcriber ledger as evidence of earlier attempts, including failures.
+    runlog = home / ".cache/sanand-scripts/transcribe_calls/run.jsonl"
+    if runlog.exists():
+        run_rows: dict[str, list[dict]] = {}
+        for line in runlog.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("run_id"):
+                run_rows.setdefault(str(row["run_id"]), []).append(row)
+        for records in run_rows.values():
+            beginning = next((row for row in records if row.get("event") == "start"), records[0])
+            terminal = next((row for row in reversed(records) if row.get("event") in {"saved", "error"}), None)
+            row = terminal or beginning
+            audio = Path(row.get("audio", ""))
+            if not DATE_JOB.match(audio.stem) or not since <= audio.stem[:10] < until:
+                continue
+            stage_status = {"start": "running", "saved": "complete", "error": "failed"}.get(row.get("event"))
+            if not stage_status:
+                continue
+            key = (audio.stem, "call", stage_status, (str(audio),))
+            source_id = f"call-run:{beginning.get('run_id')}"
+            if source_id in existing_source_ids:
+                continue
+            start_value = beginning.get("time")
+            end_value = terminal.get("time") if terminal else None
+            start_time = stamp(float(start_value)) if isinstance(start_value, (int, float)) else dt.datetime.now().astimezone().isoformat()
+            end_time = stamp(float(end_value)) if isinstance(end_value, (int, float)) else None
+            obs.append_meeting_stage(audio.stem, "call", stage_status, start=start_time,
+                end=end_time, inputs=[str(audio)],
+                outputs=[str(terminal.get("output", ""))] if terminal and terminal.get("output") else [],
+                error=row.get("reason"), inferred=True, source_id=source_id)
+            existing.add(key)
+            existing_source_ids.add(source_id)
+            count += 1
+    fish_dir = home / ".local/share/sanand-scripts/shell"
+    if fish_dir.exists():
+        for path in fish_dir.glob("fish-*.jsonl"):
+            for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                command = str(row.get("command", "")).strip()
+                try:
+                    words = shlex.split(command)
+                except ValueError:
+                    continue
+                if not words:
+                    continue
+                stage = words[0].split("/")[-1]
+                if stage not in {"meeting", "record", "opus"}:
+                    continue
+                when_value = row.get("time")
+                if not isinstance(when_value, str):
+                    continue
+                when = dt.datetime.fromisoformat(when_value.replace("Z", "+00:00"))
+                day = when.astimezone().date().isoformat()
+                if not since <= day < until:
+                    continue
+                if stage == "meeting":
+                    job = f"{day} {' '.join(words[1:])}".strip()
+                    outputs = []
+                else:
+                    target = Path(words[-1] if stage == "record" else words[1])
+                    if stage == "record" and not DATE_JOB.match(target.stem):
+                        continue
+                    job = target.stem if DATE_JOB.match(target.stem) else f"{day} {target.stem}"
+                    outputs = [str(target)]
+                status = "complete" if int(row.get("status", 0)) == 0 else "failed"
+                key = (job, stage, status, tuple(outputs))
+                source_id = f"fish:{path.name}:{line_number}"
+                if key in existing or source_id in existing_source_ids:
+                    continue
+                duration = float(row.get("duration_ms", 0)) / 1000
+                start_time = (when - dt.timedelta(seconds=duration)).isoformat()
+                obs.append_meeting_stage(job, stage, status, start=start_time, end=when.isoformat(),
+                    outputs=outputs, error=f"exit status {row.get('status')}" if status == "failed" else None,
+                    inferred=True, source_id=source_id)
+                existing.add(key)
+                existing_source_ids.add(source_id)
+                count += 1
+    captions_dir = home / "Documents/data/anand-chrome-tools/meetcaptions"
+    calendars = []
+    for path in (home / "Documents/data").glob("*/calendar-*.jsonl"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            calendars.append(event)
+    if captions_dir.exists():
+        for path in captions_dir.glob("*.md"):
+            header = path.read_text(encoding="utf-8-sig").split("---", 1)[0]
+            started = re.search(r"^- \*\*Started\*\*: (.+)$", header, re.MULTILINE)
+            code = re.search(r"^- \*\*Meeting code\*\*: (.+)$", header, re.MULTILINE)
+            if not started or not code:
+                continue
+            when = dt.datetime.fromisoformat(started[1].replace("Z", "+00:00"))
+            day = when.astimezone().date().isoformat()
+            if not since <= day < until:
+                continue
+            match = None
+            for event in calendars:
+                try:
+                    event_start = dt.datetime.fromisoformat(event["time"].replace("Z", "+00:00"))
+                except (KeyError, ValueError):
+                    continue
+                if event_start.tzinfo is None:
+                    event_start = event_start.replace(tzinfo=when.astimezone().tzinfo)
+                if abs((event_start - when).total_seconds()) <= 300:
+                    match = event
+                    break
+            job = f"{day} {match['title']}" if match else f"{day} Meet {code[1]}"
+            event_id = match.get("id") if match else None
+            key = (job, "meet-caption", "complete", (str(path),))
+            source_id = f"caption:{path}"
+            if key in existing or source_id in existing_source_ids:
+                continue
+            observed = re.search(r"^- \*\*Last observed\*\*: (.+)$", header, re.MULTILINE)
+            end = observed[1] if observed else started[1]
+            obs.append_meeting_stage(job, "meet-caption", "complete", start=started[1], end=end,
+                inputs=[str(path)], calendar_event_id=event_id, inferred=True, source_id=source_id)
+            existing.add(key)
+            existing_source_ids.add(source_id)
+            count += 1
+    typer.echo(f"Backfilled {count} inferred events.")
+    return count
+
+
+@app.command()
+def main(
+    action: Annotated[str, typer.Argument(help="report or backfill")],
+    job: Annotated[str | None, typer.Argument(help="Date-prefixed meeting title, for event")]=None,
+    stage: Annotated[str | None, typer.Argument(help="Pipeline stage, for event")]=None,
+    status: Annotated[str | None, typer.Argument(help="running, complete, failed, or cancelled")]=None,
+    since: Annotated[str, typer.Option(help="First included day, YYYY-MM-DD")] = "0001-01-01",
+    until: Annotated[str, typer.Option(help="Exclusive end day, YYYY-MM-DD")] = "9999-12-31",
+    format: Annotated[str, typer.Option("--format", help="text or json")] = "text",
+    attempt: Annotated[int | None, typer.Option("--attempt", min=1)]=None,
+    start: Annotated[str | None, typer.Option("--start")]=None,
+    error: Annotated[str | None, typer.Option("--error")]=None,
+    input: Annotated[list[str] | None, typer.Option("--input")]=None,
+    output: Annotated[list[str] | None, typer.Option("--output")]=None,
+    event_id: Annotated[str | None, typer.Option("--event-id")]=None,
+) -> None:
+    if action == "report":
+        report(since, until, format)
+    elif action == "backfill":
+        backfill(since, until)
+    elif action == "event":
+        if not job or not DATE_JOB.match(job) or not stage or status not in {"running", "complete", "failed", "cancelled"}:
+            raise typer.BadParameter("event requires a date-prefixed JOB, STAGE, and valid STATUS.")
+        if status != "running" and (not attempt or not start):
+            raise typer.BadParameter("Completing an event requires --attempt and --start from the running event.")
+        started = start or dt.datetime.now().astimezone().isoformat()
+        row = obs.append_meeting_stage(job, stage, status, start=started,
+            end=None if status == "running" else dt.datetime.now().astimezone().isoformat(),
+            inputs=input or [], outputs=output or [], calendar_event_id=event_id, error=error,
+            attempt=attempt)
+        typer.echo(str(row["attempt"]))
+    else:
+        raise typer.BadParameter("Action must be report or backfill.")
+
+
+if __name__ == "__main__":
+    app()

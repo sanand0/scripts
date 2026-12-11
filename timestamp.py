@@ -10,12 +10,18 @@ from __future__ import annotations
 import json
 import re
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import typer
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import sanand_observability as obs
+except ModuleNotFoundError:
+    obs = None
 
 DEFAULT_ROOT = Path.home() / "Dropbox/notes/transcripts"
 TRANSCRIPT_PART_SEPARATOR = "\n\n---\n\n"  # Candidate boundary written by `call`; only resets trigger shifts.
@@ -368,17 +374,20 @@ def main(
             raise ValueError("Multiple inputs would write to the same output file")
 
         for path, target in zip(paths, targets):
-            typer.echo(f"READ {path}", err=True)
-            source = path.read_text(encoding="utf-8")
-            result = update_markdown(source, starts)
-            changed = result.text != source
-            status = "dry-run" if dry_run else ("updated" if changed else ("copied" if output_dir else "unchanged"))
-            if not dry_run and (changed or output_dir is not None):
-                typer.echo(f"WRITE {target}", err=True)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(result.text, encoding="utf-8")
-            for warning in result.warnings:
-                typer.echo(f"WARNING {path.name}: {warning}", err=True)
+            stage = obs.meeting_stage(path.stem, "timestamp", inputs=[str(path)],
+                                      outputs=[str(target)]) if obs else nullcontext()
+            with stage:
+                typer.echo(f"READ {path}", err=True)
+                source = path.read_text(encoding="utf-8")
+                result = update_markdown(source, starts)
+                changed = result.text != source
+                status = "dry-run" if dry_run else ("updated" if changed else ("copied" if output_dir else "unchanged"))
+                if not dry_run and (changed or output_dir is not None):
+                    typer.echo(f"WRITE {target}", err=True)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(result.text, encoding="utf-8")
+                for warning in result.warnings:
+                    typer.echo(f"WARNING {path.name}: {warning}", err=True)
             record = {
                 "status": status, "input": str(path), "output": str(target), "chunks": result.chunk_count,
                 "adjusted_chunks": result.adjusted_chunks, "timestamps_changed": result.timestamps_changed,

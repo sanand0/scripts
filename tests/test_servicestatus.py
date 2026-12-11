@@ -32,6 +32,21 @@ def by_job(runs):
     return {r.job: (r.level, r.message) for r in runs}
 
 
+def test_active_timer_with_first_run_ahead_is_not_overdue(monkeypatch):
+    now = T0.astimezone()
+    started = (now - dt.timedelta(minutes=15)).strftime("%a %F %T %Z")
+    next_run = (now + dt.timedelta(minutes=15)).strftime("%a %F %T %Z")
+    output = (
+        f"Id=phonesync-usage.timer\nLastTriggerUSec=\nActiveState=active\n"
+        f"ActiveEnterTimestamp={started}\nNextElapseUSecRealtime={next_run}\n"
+    )
+    monkeypatch.setattr(ss.subprocess, "run", lambda *args, **kwargs: type("Result", (), {"stdout": output})())
+    periods = {"phonesync-usage.service": 3 / 24}
+    assert ss.overdue(periods, now) == []
+    assert ss.overdue(periods, now + dt.timedelta(hours=1))[0]["message"] == "timer never ran"
+    assert ss.discover()[1]["phonesync-usage.service"] == 3 / 24
+
+
 def test_wrapper_jobs_are_discovered_without_configuration():
     runs = ss.parse_invocation("daily-activities", "daily-activities", records(
         "2026-11-18T01:30:00+08:00 daily-activities: start brand-new-job: uv run new.py",

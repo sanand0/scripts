@@ -144,6 +144,16 @@ class CommandTests(unittest.TestCase):
         with patch.object(MODULE, "pick_meeting", return_value=None):
             self.assertIsNone(MODULE.collect_inputs(item))
 
+    def test_meet_job_uses_cached_note_title_and_ignores_bad_cache(self):
+        item = MODULE.Item("Transcribe", "command", ident="meet-transcribe")
+        rows = [{"note": "/tmp/2026-12-01 Meeting Ω.md",
+                 "args": ["--event-id=one", "--date=2026-12-01", "--account=test"]}]
+        with patch.object(MODULE, "cached_meetings", return_value=(rows, 0)):
+            self.assertEqual(("2026-12-01 Meeting Ω", "one"),
+                             MODULE.meeting_job_for_rofi(item, rows[0]["args"]))
+        with patch.object(MODULE, "cached_meetings", return_value=([], float("inf"))):
+            self.assertIsNone(MODULE.meeting_job_for_rofi(item, rows[0]["args"]))
+
     def test_local_transcription_lock_allows_a_different_output(self):
         item = MODULE.Item("Local audio", "command", mode="background", cwd="~",
                            command="true", ident="local", lock="audio-transcription")

@@ -32,6 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import typer
+from fish_events import first_logged_at, iter_logged_events
 
 app = typer.Typer(add_completion=False, no_args_is_help=False, help=__doc__)
 
@@ -618,7 +619,7 @@ def collect_browser(ctx: Context) -> list[Activity]:
             "--limit",
             str(ctx.limit_per_source),
             "--fields",
-            "timestamp,title,url,activity_source",
+            "timestamp,title,url,activity_source,device",
             "--format",
             "json",
         ]
@@ -628,6 +629,10 @@ def collect_browser(ctx: Context) -> list[Activity]:
     for row in data:
         when = parse_iso(row.get("timestamp", ""))
         desc, key = browser_description(row)
+        device = row.get("device") or "graphene"
+        if device != "graphene":
+            desc = f"{desc} · {device}"
+            key = f"{device}:{key}"
         previous = seen.get(key) or seen.get(desc.casefold())
         if previous and abs((when - previous).total_seconds()) <= 180:
             continue
@@ -837,6 +842,8 @@ def is_signal_shell_command(command: str) -> bool:
 def shell_command_score(command: str) -> int:
     lowered = command.casefold()
     score = 0
+    if "[failed:" in lowered or "[pipeline failed]" in lowered:
+        score += 10
     scoring = [
         (r"\bgit (commit|push|merge|rebase|tag)\b", 7),
         (r"\b(transcribe_calls|backupmeet|backupwhatsapp|mcpserver|activities|browsing_history)\.py\b", 6),
@@ -861,32 +868,49 @@ def preload_shell_commands(start: dt.datetime, end: dt.datetime) -> None:
     global SHELL_CACHE
     if SHELL_CACHE and SHELL_CACHE[0] <= start and SHELL_CACHE[1] >= end:
         return
-    result = subprocess.run(
-        ["fish", "-lc", 'history --show-time="%s " --null --max 50000'],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if result.returncode != 0:
-        eprint(f"warning: skipped fish history: {result.stderr.decode(errors='replace').strip()}")
-        SHELL_CACHE = (start, end, [])
-        return
-    eprint("preloading fish shell history...")
+    first_log = first_logged_at(Path.home())
     rows = []
-    for record in result.stdout.split(b"\0"):
-        if not record.strip():
+    for event in iter_logged_events(start, end, Path.home()):
+        command = clean_shell_command(event["command"])
+        if not command:
             continue
-        head, _, body = record.partition(b" ")
-        try:
-            when = dt.datetime.fromtimestamp(int(head), start.tzinfo).astimezone()
-        except ValueError:
+        status = event.get("status", 0)
+        pipeline_failed = any(code != 0 for code in event.get("pipestatus", []))
+        if status:
+            command = f"{command} [failed: {status}]"
+        elif pipeline_failed:
+            command = f"{command} [pipeline failed]"
+        elif not is_signal_shell_command(command):
             continue
-        if not (start <= when < end):
-            continue
-        command = clean_shell_command(body.decode(errors="replace"))
-        if not command or not is_signal_shell_command(command):
-            continue
-        rows.append(Activity(when, "shell", command, "fish-history", f"fish:{int(when.timestamp())}:{command[:80]}"))
+        when = event["_when"].astimezone()
+        source_id = f"fish:{event.get('session', '')}:{event.get('time', '')}"
+        rows.append(Activity(when, "shell", command, "fish-command-log", source_id))
+
+    if first_log is None or start < first_log:
+        result = subprocess.run(
+            ["fish", "-lc", 'history --show-time="%s " --null --max 50000'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if result.returncode != 0:
+            eprint(f"warning: skipped fish history: {result.stderr.decode(errors='replace').strip()}")
+        else:
+            eprint("preloading fish shell history...")
+            for record in result.stdout.split(b"\0"):
+                if not record.strip():
+                    continue
+                head, _, body = record.partition(b" ")
+                try:
+                    when = dt.datetime.fromtimestamp(int(head), start.tzinfo).astimezone()
+                except ValueError:
+                    continue
+                if not (start <= when < end) or (first_log and when >= first_log):
+                    continue
+                command = clean_shell_command(body.decode(errors="replace"))
+                if not command or not is_signal_shell_command(command):
+                    continue
+                rows.append(Activity(when, "shell", command, "fish-history", f"fish:{int(when.timestamp())}:{command[:80]}"))
     rows.sort(key=lambda item: item.when)
     SHELL_CACHE = (start, end, rows)
 
@@ -909,7 +933,8 @@ def collect_shell(ctx: Context) -> list[Activity]:
         more = len(ordered_commands) - len(samples)
         suffix = "" if more <= 0 else f"; +{more} more"
         activity = trim_middle("CLI: " + "; ".join(samples) + suffix, SHELL_COMMAND_MAX_CHARS)
-        activities.append(Activity(burst[0].when, "shell", activity, "fish-history", f"fish-burst:{int(burst[0].when.timestamp())}"))
+        source = "fish-command-log" if any(row.source == "fish-command-log" for row in burst) else "fish-history"
+        activities.append(Activity(burst[0].when, "shell", activity, source, f"fish-burst:{int(burst[0].when.timestamp())}"))
     return activities[: ctx.limit_per_source]
 
 

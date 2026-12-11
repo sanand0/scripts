@@ -108,6 +108,97 @@ def append_jsonl(path: Path, row: dict[str, Any]) -> None:
         os.fsync(handle.fileno())
 
 
+def meeting_job_path() -> Path:
+    return meeting_job_path_for(dt.datetime.now().astimezone().isoformat())
+
+
+def meeting_job_path_for(start: str) -> Path:
+    root = Path(os.environ.get("SANAND_MEETING_JOBS_DIR", Path.home() / ".local/share/sanand-scripts/jobs"))
+    month = dt.datetime.fromisoformat(start.replace("Z", "+00:00")).astimezone().strftime("%Y-%m")
+    return root / f"meetings-{month}.jsonl"
+
+
+def append_meeting_stage(
+    job: str, stage: str, status: str, *, start: str, end: str | None = None,
+    inputs: list[str] | None = None, outputs: list[str] | None = None,
+    calendar_event_id: str | None = None, error: str | None = None,
+    inferred: bool = False, attempt: int | None = None, source_id: str | None = None,
+) -> dict[str, Any]:
+    """Append a meeting pipeline event without recording transcript contents."""
+    path = meeting_job_path_for(start)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_suffix(".jsonl.lock").open("a", encoding="utf-8") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if attempt is None:
+            attempts = [int(event.get("attempt", 1)) for event in read_meeting_events(path)
+                        if event.get("job") == job and event.get("stage") == stage]
+            attempt = max(attempts, default=0) + 1
+        row = {
+            "job": job, "stage": stage, "attempt": attempt, "status": status,
+            "start": start, "end": end, "inputs": inputs or [], "outputs": outputs or [],
+            "calendar_event_id": calendar_event_id, "error": error, "inferred": inferred,
+            "source_id": source_id,
+        }
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(compact_json(row) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    return row
+
+
+def read_meeting_events(path: Path | None = None) -> list[dict[str, Any]]:
+    """Read valid meeting events from monthly files or one explicit file."""
+    root = Path(os.environ.get("SANAND_MEETING_JOBS_DIR", Path.home() / ".local/share/sanand-scripts/jobs"))
+    paths = [path] if path else sorted(root.glob("meetings-*.jsonl"))
+    rows = []
+    for source in paths:
+        if not source.exists():
+            continue
+        for line in source.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict) and row.get("job") and row.get("stage"):
+                rows.append(row)
+    return rows
+
+
+@contextmanager
+def meeting_stage(job: str, stage: str, *, inputs: list[str] | None = None,
+                 outputs: list[str] | None = None, calendar_event_id: str | None = None):
+    """Record one stage attempt and its outcome."""
+    start = dt.datetime.now().astimezone().isoformat()
+    try:
+        attempt = append_meeting_stage(job, stage, "running", start=start, inputs=inputs,
+                                       outputs=outputs, calendar_event_id=calendar_event_id)["attempt"]
+    except OSError:
+        attempt = None
+    try:
+        yield
+    except BaseException as exc:
+        if attempt is not None:
+            try:
+                append_meeting_stage(job, stage, "failed", start=start,
+                    end=dt.datetime.now().astimezone().isoformat(), inputs=inputs, outputs=outputs,
+                    calendar_event_id=calendar_event_id, error=f"{type(exc).__name__}: {exc}",
+                    attempt=attempt)
+            except OSError:
+                pass
+        raise
+    else:
+        if attempt is not None:
+            try:
+                append_meeting_stage(job, stage, "complete", start=start,
+                    end=dt.datetime.now().astimezone().isoformat(), inputs=inputs, outputs=outputs,
+                    calendar_event_id=calendar_event_id, attempt=attempt)
+            except OSError:
+                pass
+
+
 def git_hash(cwd: Path | None = None) -> str:
     try:
         return subprocess.run(

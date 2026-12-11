@@ -41,7 +41,7 @@ Check all background jobs	result	~/code/scripts	servicestatus	jobs-all	graphene	
 Inspect scheduled job logs	terminal	~	timers	job-logs	graphene			timers
 Review email archive queue	result	~/code/scripts	mail-archive --queue	mail-queue	graphene			mail-archive
 Check email archive completeness	result	~/code/scripts	mail-archive --completeness	mail-completeness	graphene			mail-archive
-Preview calendar invitation reconciliation	result	~/code/scripts	accept-invites --dry-run	invites-preview	graphene			accept-invites
+Accept calendar invites	background	~/code/scripts	accept-invites	accept-invites	graphene			accept-invites
 Refresh personal context index	terminal	~/code/scripts	context.py rebuild	context-refresh	graphene		context-index	context.py
 Refresh Rofi file index	background	~/code/scripts	./daily-activities --refresh-file-index	file-index	graphene
 Check Tailscale connectivity	result	~	tailscale status	tailscale-status	graphene			tailscale

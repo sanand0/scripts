@@ -79,6 +79,87 @@ abbr --add giit git
 abbr --add grep ug
 abbr --add search ug --smart-case --bool -Q --sort=rtime
 
+# Record interactive command outcomes for usage analysis. Keep this in Fish so
+# logging avoids starting a process for every command.
+set -g __sanand_fish_session $fish_pid:(date +%s)
+set -g __sanand_fish_host (hostname 2>/dev/null; or uname -n)
+begin
+    set -l old_umask (umask)
+    umask 077
+    mkdir -p "$HOME/.local/share/sanand-scripts/shell" 2>/dev/null
+    umask $old_umask
+end
+function __sanand_json_string --argument-names value
+    set -l marker
+    if string match -rq '[\x5c\x22\x01-\x1f]' -- "$value"
+        if string match -rq '[\x01-\x1f]' -- "$value"
+            set marker (string join '_' __FISH_JSON "$fish_pid" (random) __)
+            while string match -F -q -- "$marker" "$value"
+                set marker (string join '_' __FISH_JSON "$fish_pid" (random) __)
+            end
+            set -l newline_marker (string join '_' "$marker" 10 "$marker")
+            set value (string replace -ar '\n' "$newline_marker" -- "$value")
+            for code in 1 2 3 4 5 6 7 8 9 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+                set -l control (printf '%b' "\\x"(printf '%02x' $code))
+                set -l control_marker (string join '_' "$marker" "$code" "$marker")
+                set value (string replace -a "$control" "$control_marker" -- "$value")
+            end
+        end
+        set value (string replace -a '\\' '\\\\' -- "$value")
+        set value (string replace -a '"' '\\"' -- "$value")
+        if test -n "$marker"
+            for code in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+                set -l escaped (printf "\\\\u%04x" $code)
+                set -l control_marker (string join '_' "$marker" "$code" "$marker")
+                set value (string replace -a "$control_marker" "$escaped" -- "$value")
+            end
+        end
+    end
+    printf '"%s"' "$value"
+end
+
+function __sanand_log_command --on-event fish_postexec
+    set -l status_code $status
+    set -l pipeline_status $pipestatus
+    set -l command "$argv"
+    string match -q ' *' -- "$command"; and return
+    string match -rq '(^|[;&|]+[[:space:]]*)(?:[[:alnum:]_]+=(?:"(?:\x5c.|[^"\x5c])*"|\x27(?:\x5c.|[^\x27\x5c])*\x27|[^[:space:]]+)[[:space:]]+)*(?:command[[:space:]]+|builtin[[:space:]]+|exec[[:space:]]+|sudo[[:space:]]+)?secret([[:space:]]|$)' -- "$command"; and return
+
+    set command (string replace -air '([[:alnum:]_]*(KEY|TOKEN|SECRET|PASS)[[:alnum:]_]*=)("(?:\x5c.|[^"\x5c])*"|\x27(?:\x5c.|[^\x27\x5c])*\x27|[^[:space:];|&]+)' '$1[redacted]' -- "$command")
+    set -l time (date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null)
+    set -l month (string sub -l 7 -- "$time")
+    set -l directory "$HOME/.local/share/sanand-scripts/shell"
+    set -l file "$directory/fish-$month.jsonl"
+    set -l pipeline_json (string join ',' -- $pipeline_status)
+    set -l terminal plain
+    if set -q TMUX
+        set terminal tmux
+    else if set -q VSCODE_PID; or test "$TERM_PROGRAM" = vscode
+        set terminal vscode
+    end
+    set -l duration_ms 0
+    if set -q CMD_DURATION
+        set duration_ms $CMD_DURATION
+    end
+    set -l json_cwd (__sanand_json_string "$PWD")
+    set -l json_command (__sanand_json_string "$command")
+    test -d "$directory"; or return
+    test -w "$directory"; or return
+    if not test -e "$file"
+        set -l old_umask (umask)
+        umask 077
+        begin
+            printf '' >> "$file"
+        end >/dev/null 2>&1
+        umask $old_umask
+    end
+    begin
+        printf '{"time":"%s","duration_ms":%s,"status":%s,"pipestatus":[%s],"cwd":%s,"command":%s,"host":"%s","session":"%s","terminal":"%s"}\n' \
+            "$time" "$duration_ms" "$status_code" "$pipeline_json" "$json_cwd" "$json_command" \
+            "$__sanand_fish_host" "$__sanand_fish_session" "$terminal" >> "$file"
+    end >/dev/null 2>&1
+end
+
 # Faster, better less (bat doesn't have keyboard shortcuts for wrapping, moor does)
 abbr --add less moor
 
@@ -498,14 +579,50 @@ end
 #   -b:a 24k                     # Sets bitrate to 24 kb/s for voice quality recording
 #   -page_duration 2000000       # Periodically (microseconds)
 #   -flush_packets 1             # flush the output
+# Keep meeting stages in the private job journal. If logging is unavailable, the
+# recording and conversion still run normally.
+function __meetjobs_start --argument-names job stage input output
+    set -l started (date '+%Y-%m-%dT%H:%M:%S%:z')
+    set -l options --start "$started"
+    test -n "$input"; and set -a options --input "$input"
+    test -n "$output"; and set -a options --output "$output"
+    set -l attempt (meetjobs event "$job" "$stage" running $options 2>/dev/null)
+    printf '%s\n%s\n' "$started" "$attempt"
+end
+
+function __meetjobs_finish --argument-names job stage outcome started attempt output error
+    test -n "$attempt"; or return 0
+    set -l options --attempt "$attempt" --start "$started"
+    test -n "$output"; and set -a options --output "$output"
+    test -n "$error"; and set -a options --error "$error"
+    meetjobs event "$job" "$stage" "$outcome" $options >/dev/null 2>&1
+end
+
 function record --description "record audio from mic + speakers into ~/Documents/calls"
-  read -l -P "Use HEADSET to avoid echo. ENTER starts, Ctrl+C cancels: "
-  or return
   # Optional output filename; default to timestamped path
   if test (count $argv) -gt 0
     set out "$argv[1..]"
   else
     set out record-$(date "+%Y-%m-%d-%H-%M-%S")
+  end
+  set -l job "$argv[1..]"
+  if test -z "$job"
+    set job "$out"
+  end
+  if not string match -rq '^\d{4}-\d{2}-\d{2} ' -- "$job"
+    set job "$(date -Idate) $job"
+  end
+  set -l output "$HOME/Documents/calls/$out.opus"
+  set -l trace (__meetjobs_start "$job" record "" "$output")
+  set -l started $trace[1]
+  set -l attempt $trace[2]
+  read -l -P "Use HEADSET to avoid echo. ENTER starts, Ctrl+C cancels: "
+  or begin
+    set -l result $status
+    set -l outcome cancelled
+    test $result -eq 130; or set outcome failed
+    __meetjobs_finish "$job" record "$outcome" "$started" "$attempt" "$output" "cancelled before recording"
+    return $result
   end
   ffmpeg -hide_banner -stats -v error \
   -f pulse -i default \
@@ -521,7 +638,17 @@ function record --description "record audio from mic + speakers into ~/Documents
   -b:a 24k \
   -page_duration 5000000 \
   -flush_packets 1 \
-  "$HOME/Documents/calls/$out.opus"
+  "$output"
+  set -l result $status
+  set -l outcome complete
+  set -l error ""
+  if test $result -ne 0
+    set outcome failed
+    test $result -eq 130; and set outcome cancelled
+    set error "ffmpeg exited $result"
+  end
+  __meetjobs_finish "$job" record "$outcome" "$started" "$attempt" "$output" "$error"
+  return $result
 end
 
 # Screen record only
@@ -709,6 +836,9 @@ end
 function meeting --description "Create a new meeting transcript file"
     set date $(date -Idate)
     set title "$date $argv[1..]"
+    set -l trace (__meetjobs_start "$title" meeting "" "")
+    set -l started $trace[1]
+    set -l attempt $trace[2]
     set file "$HOME/Dropbox/notes/transcripts/$title.md"
     code $file
     if not test -e $file
@@ -727,6 +857,16 @@ function meeting --description "Create a new meeting transcript file"
     end
     # Also start an audio recording named after the meeting
     record "$title"
+    set -l result $status
+    set -l outcome complete
+    set -l error ""
+    if test $result -ne 0
+        set outcome failed
+        test $result -eq 130; and set outcome cancelled
+        set error "record exited $result"
+    end
+    __meetjobs_finish "$title" meeting "$outcome" "$started" "$attempt" "$file" "$error"
+    return $result
 end
 
 function blog --description "Create a new blog post"
@@ -862,7 +1002,25 @@ end
 # Convert file to Opus. (libopus has no GPU encoder.)
 function opus --description "opus *.mp4 converts it to *.opus (voice quality)"
     for file in $argv
-        ffmpeg -hide_banner -stats -v warning -i $file -c:a libopus -b:a 12k -ac 1 -application voip -vbr on -compression_level 10 (string replace -r '\.[^.]+$' '.opus' $file)
+        set -l output (string replace -r '\.[^.]+$' '.opus' $file)
+        set -l job (path change-extension '' -- (path basename -- "$file"))
+        if not string match -rq '^\d{4}-\d{2}-\d{2} ' -- "$job"
+            set job "$(date -Idate) $job"
+        end
+        set -l trace (__meetjobs_start "$job" opus "$file" "$output")
+        set -l started $trace[1]
+        set -l attempt $trace[2]
+        ffmpeg -hide_banner -stats -v warning -i "$file" -c:a libopus -b:a 12k -ac 1 -application voip -vbr on -compression_level 10 "$output"
+        set -l result $status
+        set -l outcome complete
+        set -l error ""
+        if test $result -ne 0
+            set outcome failed
+            test $result -eq 130; and set outcome cancelled
+            set error "ffmpeg exited $result"
+        end
+        __meetjobs_finish "$job" opus "$outcome" "$started" "$attempt" "$output" "$error"
+        test $result -eq 0; or return $result
     end
 end
 

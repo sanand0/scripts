@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -169,3 +170,54 @@ def test_counts_renamed_scripts_under_their_current_name(fish_home: Path) -> Non
         "script",
     )
     assert "transcribe_calls.py" not in rows
+
+
+def test_logged_invocations_and_history_fallback(fish_home: Path) -> None:
+    now = int(time.time())
+    history = fish_home / ".local/share/fish/fish_history"
+    history.parent.mkdir(parents=True)
+    history.write_text(
+        f"- cmd: blog\n  when: {now - 86400}\n"
+        f"- cmd: mcpserver.py newer-history-copy\n  when: {now}\n"
+    )
+    logs = fish_home / ".local/share/sanand-scripts/shell"
+    logs.mkdir(parents=True)
+    (logs / f"fish-{time.strftime('%Y-%m')}.jsonl").write_text(
+        json.dumps(
+            {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "command": "mcpserver.py logged"}
+        )
+        + "\n"
+    )
+    result = subprocess.run(
+        [str(SCRIPT), "90"],
+        env=os.environ | {"HOME": str(fish_home)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    uses = {
+        row[3]: int(row[0])
+        for line in result.stdout.splitlines()[1:]
+        for row in [line.split("\t")]
+    }
+    assert uses["blog"] == 1
+    assert uses["mcpserver.py"] == 1
+
+
+def test_logged_usage_does_not_require_history_file(fish_home: Path) -> None:
+    logs = fish_home / ".local/share/sanand-scripts/shell"
+    logs.mkdir(parents=True)
+    (logs / f"fish-{time.strftime('%Y-%m')}.jsonl").write_text(
+        json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "command": "blog"})
+        + "\n"
+    )
+    result = subprocess.run(
+        [str(SCRIPT), "90"],
+        env=os.environ | {"HOME": str(fish_home)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "1\t" in next(line for line in result.stdout.splitlines() if line.endswith("\tblog"))

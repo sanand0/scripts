@@ -18,6 +18,7 @@ Examples:
 from __future__ import annotations
 
 import csv
+import bisect
 import hashlib
 import heapq
 import json
@@ -38,6 +39,7 @@ app = typer.Typer(add_completion=False, no_args_is_help=False)
 
 CHROME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
 DEFAULT_DB = Path("~/Documents/data/browsing-history.db").expanduser()
+DEVICE_MAP = Path("~/.config/sanand-scripts/edge-devices.json").expanduser()
 DEFAULT_FIELDS = [
     "timestamp",
     "url",
@@ -58,6 +60,12 @@ DEFAULT_FIELDS = [
     "visit_id",
     "url_id",
     "shortcut_id",
+    "device",
+    "visit_key",
+    "originator_cache_guid",
+    "originator_visit_id",
+    "is_known_to_sync",
+    "app_id",
 ]
 SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 ACTIVITY_FILES = ("History", "Shortcuts")
@@ -92,6 +100,9 @@ DESCRIBE = {
         "shortcut": "Recovered omnibox URL activity from Shortcuts.omni_box_shortcuts.",
     },
     "lock_safety": "Copies SQLite databases plus journal/WAL sidecars to a temp dir before reads.",
+    "device_map": str(DEVICE_MAP),
+    "device_filter": "--device filters rows by their device label. Unknown Edge GUIDs are labeled unknown:<prefix>.",
+    "device_check": "--check-devices checks phone-tagged visits against phonesync app_usage events within five minutes.",
 }
 DB_COLUMNS = [
     "activity_source",
@@ -121,6 +132,12 @@ DB_COLUMNS = [
     "visit_id",
     "url_id",
     "shortcut_id",
+    "originator_cache_guid",
+    "originator_visit_id",
+    "is_known_to_sync",
+    "app_id",
+    "device",
+    "visit_key",
 ]
 
 
@@ -233,6 +250,35 @@ def columns(con: sqlite3.Connection, table: str) -> set[str]:
 
 
 @cache
+def device_map(path: Path = DEVICE_MAP) -> dict[str, str]:
+    if not path.exists():
+        return {"": "graphene"}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or any(not isinstance(key, str) or not isinstance(value, str) for key, value in data.items()):
+        raise ValueError(f"Expected a JSON object of Edge GUID to device labels in {path}")
+    return data
+
+
+def device_label(guid: str, mapping: dict[str, str]) -> str:
+    if guid in mapping:
+        return mapping[guid]
+    if not guid:
+        return "graphene"
+    return f"unknown:{guid[:8]}"
+
+
+def visit_key(row: dict[str, Any]) -> str:
+    if row.get("activity_source") == "shortcut":
+        return f"shortcut:{row.get('source', '')}:{row.get('shortcut_id', '')}"
+    guid = str(row.get("originator_cache_guid") or "")
+    originator_visit_id = row.get("originator_visit_id")
+    if guid and originator_visit_id not in (None, ""):
+        return f"sync:{guid}:{originator_visit_id}"
+    profile_path = str(Path(str(row.get("source", ""))).parent.resolve()) if row.get("source") else row.get("profile", "")
+    return f"local:{profile_path}:{row.get('visit_id', '')}"
+
+
+@cache
 def profile_name(profile_path: Path) -> str:
     prefs = profile_path / "Preferences"
     if not prefs.exists():
@@ -279,6 +325,8 @@ def history_query(con: sqlite3.Connection, since: int | None, until: int | None,
     select.append("u.last_visit_time" if "last_visit_time" in url_cols else "0 AS last_visit_time")
     select.append("u.hidden" if "hidden" in url_cols else "0 AS hidden")
     select.append("kst.term AS search_term" if table_exists(con, "keyword_search_terms") else "'' AS search_term")
+    for name in ("originator_cache_guid", "originator_visit_id", "is_known_to_sync", "app_id"):
+        select.append(f"v.{name}" if name in visit_cols else f"NULL AS {name}")
 
     joins = ["JOIN urls u ON u.id = v.url"]
     if "from_visit" in visit_cols:
@@ -340,7 +388,8 @@ def iter_history_rows(history_path: Path, since: int | None, until: int | None, 
             query, params = history_query(con, since, until, search)
             for row in con.execute(query, params):
                 duration = int(row["visit_duration"] or 0) / 1_000_000
-                yield base_row(history_path, row["visit_time"], "history") | {
+                raw = {name: row[name] for name in ("originator_cache_guid", "originator_visit_id", "is_known_to_sync", "app_id")}
+                item = base_row(history_path, row["visit_time"], "history") | {
                     "url": row["url"] or "",
                     "title": row["title"] or "",
                     "visit_count": row["visit_count"] or 0,
@@ -354,7 +403,11 @@ def iter_history_rows(history_path: Path, since: int | None, until: int | None, 
                     "hidden": row["hidden"] or 0,
                     "visit_id": row["visit_id"],
                     "url_id": row["url_id"],
+                    **raw,
                 }
+                item["device"] = device_label(str(item["originator_cache_guid"] or ""), device_map())
+                item["visit_key"] = visit_key(item)
+                yield item
         finally:
             con.close()
 
@@ -417,6 +470,8 @@ def iter_shortcut_rows(shortcuts_path: Path, since: int | None, until: int | Non
                     "shortcut_type": row["type"] if row["type"] is not None else "",
                     "document_type": row["document_type"] if row["document_type"] is not None else "",
                     "number_of_hits": row["number_of_hits"] or 0,
+                    "device": "graphene",
+                    "visit_key": f"shortcut:{shortcuts_path.resolve()}:{row['id']}",
                 }
         finally:
             con.close()
@@ -491,6 +546,12 @@ def create_activity_table(con: sqlite3.Connection) -> None:
             visit_id TEXT,
             url_id TEXT,
             shortcut_id TEXT,
+            originator_cache_guid TEXT,
+            originator_visit_id TEXT,
+            is_known_to_sync INTEGER,
+            app_id TEXT,
+            device TEXT,
+            visit_key TEXT,
             first_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (activity_source, record_id)
@@ -526,6 +587,10 @@ def migrate_activity_table(con: sqlite3.Connection) -> None:
     rows = con.execute("SELECT * FROM activity_legacy ORDER BY source LIKE '%/microsoft-edge-cdp/%'")
     for old_row in rows:
         data = dict(old_row)
+        for column in DB_COLUMNS:
+            data.setdefault(column, None if column in {"originator_cache_guid", "originator_visit_id", "is_known_to_sync", "app_id"} else "")
+        data["device"] = data["device"] or "unknown:unbackfilled"
+        data["visit_key"] = data["visit_key"] or visit_key(data)
         data["record_id"] = record_id(data)
         data["source"] = str(Path(data["source"]).expanduser().resolve())
         con.execute(sql, data)
@@ -537,11 +602,12 @@ def ensure_db(con: sqlite3.Connection) -> None:
     con.execute("PRAGMA synchronous = NORMAL")
     if not table_exists(con, "activity"):
         create_activity_table(con)
-    elif primary_key(con, "activity") != ["activity_source", "record_id"]:
+    elif primary_key(con, "activity") != ["activity_source", "record_id"] or not set(DB_COLUMNS).issubset(columns(con, "activity")):
         migrate_activity_table(con)
     con.execute("CREATE INDEX IF NOT EXISTS idx_activity_time ON activity(sort_visit_time DESC)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_activity_url ON activity(url)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_activity_source ON activity(activity_source)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_activity_visit_source ON activity(source, visit_id, sort_visit_time, url)")
 
 
 def normalize_db_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -549,10 +615,11 @@ def normalize_db_row(row: dict[str, Any]) -> dict[str, Any]:
     data["record_id"] = record_id(row)
     data["sort_visit_time"] = int(row.get("_sort_visit_time") or 0)
     data["timestamp"] = row.get("timestamp") or from_chrome_time(data["sort_visit_time"])
+    data["visit_key"] = row.get("visit_key") or visit_key(row)
     return data
 
 
-def sync_database(db: Path, activity_files: Sequence[Path]) -> int:
+def sync_database(db: Path, activity_files: Sequence[Path], backfill_counts: dict[str, int] | None = None) -> int:
     db.parent.mkdir(parents=True, exist_ok=True)
     placeholders = ", ".join(":" + column for column in DB_COLUMNS)
     updates = ", ".join(f"{column} = excluded.{column}" for column in DB_COLUMNS if column != "record_id")
@@ -568,10 +635,30 @@ def sync_database(db: Path, activity_files: Sequence[Path]) -> int:
     with sqlite3.connect(db) as con:
         ensure_db(con)
         with con:
+            if backfill_counts is not None:
+                old_rows = con.execute(
+                    "SELECT source, visit_id, sort_visit_time, url FROM activity "
+                    "WHERE activity_source='history' AND device='unknown:unbackfilled'"
+                )
+                old_keys = {(source, str(visit_id), int(sort_time), url) for source, visit_id, sort_time, url in old_rows}
             for row in merged_rows(activity_files, None, None, None):
                 data = normalize_db_row(row)
                 if not data["record_id"]:
                     continue
+                if data["activity_source"] == "history":
+                    visit_source_key = (data["source"], str(data["visit_id"]), int(data["sort_visit_time"]), data["url"])
+                    matched = con.execute(
+                        "UPDATE activity SET "
+                        + ", ".join(f"{column} = :{column}" for column in DB_COLUMNS if column != "record_id")
+                        + ", updated_at = CURRENT_TIMESTAMP "
+                        "WHERE activity_source='history' AND source=:source AND visit_id=:visit_id "
+                        "AND sort_visit_time=:sort_visit_time AND url=:url",
+                        data,
+                    ).rowcount
+                    if matched:
+                        if backfill_counts is not None and visit_source_key in old_keys:
+                            backfill_counts[data["device"]] = backfill_counts.get(data["device"], 0) + matched
+                        continue
                 key = (str(data["activity_source"]), str(data["record_id"]))
                 if key in seen:
                     continue
@@ -587,6 +674,7 @@ def query_database(
     until: int | None,
     search: str | None,
     limit: int | None,
+    device: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     where = []
     params: list[Any] = []
@@ -602,18 +690,87 @@ def query_database(
         )
         needle = f"%{search}%"
         params.extend([needle] * 5)
-    sql = "SELECT * FROM activity"
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY sort_visit_time DESC, activity_source, record_id"
-    if limit is not None:
-        sql += " LIMIT ?"
-        params.append(limit)
-
-    with sqlite3.connect(db) as con:
+    with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
         con.row_factory = sqlite3.Row
+        fields = columns(con, "activity")
+        label = "device" if "device" in fields else "'unknown:unbackfilled'"
+        device_field = "" if "device" in fields else f", {label} AS device"
+        key = "coalesce(nullif(visit_key, ''), record_id)" if "visit_key" in fields else "record_id"
+        if device:
+            where.append(f"{label} = ?")
+            params.append(device)
+        sql = f"""SELECT * FROM (
+            SELECT activity.*{device_field}, ROW_NUMBER() OVER (
+                PARTITION BY {key} ORDER BY source LIKE '%/microsoft-edge-cdp/%' DESC, source
+            ) AS visit_rank FROM activity"""
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += ") WHERE visit_rank = 1 ORDER BY sort_visit_time DESC, activity_source, record_id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         for row in con.execute(sql, params):
             yield dict(row)
+
+
+def check_phone_alignment(activity_files: Sequence[Path], usage_files: Sequence[Path], mapping: dict[str, str]) -> tuple[int, int]:
+    usage_times = []
+    for path in usage_files:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                data = json.loads(line).get("data", {})
+                timestamp = data.get("timestamp_ms")
+                if timestamp is not None and data.get("package") == "com.microsoft.emmx" and data.get("type") == "ACTIVITY_RESUMED":
+                    usage_times.append(int(timestamp))
+    usage_times.sort()
+    if not usage_times:
+        return 0, 0
+    first_usage, last_usage = usage_times[0], usage_times[-1]
+    phone_visits = 0
+    matched_visits = 0
+    for path in activity_files:
+        if path.name != "History":
+            continue
+        with tempfile.TemporaryDirectory(prefix="edge-devices-") as tmp:
+            copy = copy_sqlite(path, Path(tmp))
+            con = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
+            try:
+                if not table_exists(con, "visits"):
+                    continue
+                visit_cols = columns(con, "visits")
+                if "originator_cache_guid" not in visit_cols:
+                    continue
+                rows = con.execute("SELECT originator_cache_guid, visit_time FROM visits")
+                for guid, visit_time in rows:
+                    if device_label(str(guid or ""), mapping) != "phone":
+                        continue
+                    target_ms = (int(visit_time) - chrome_time(datetime(1970, 1, 1, tzinfo=timezone.utc))) // 1000
+                    if not first_usage <= target_ms <= last_usage:
+                        continue
+                    phone_visits += 1
+                    index = bisect.bisect_left(usage_times, target_ms - 300_000)
+                    if index < len(usage_times) and usage_times[index] <= target_ms + 300_000:
+                        matched_visits += 1
+            finally:
+                con.close()
+    return matched_visits, phone_visits
+
+
+def report_unknown_devices(db: Path) -> None:
+    with sqlite3.connect(db) as con:
+        unknown_guids = con.execute(
+            "SELECT originator_cache_guid, COUNT(*) FROM activity "
+            "WHERE device LIKE 'unknown:%' AND COALESCE(originator_cache_guid, '') != '' "
+            "GROUP BY originator_cache_guid ORDER BY COUNT(*) DESC"
+        ).fetchall()
+        for guid, count in unknown_guids:
+            urls = con.execute(
+                "SELECT url FROM activity WHERE originator_cache_guid = ? AND url != '' "
+                "ORDER BY sort_visit_time DESC LIMIT 3",
+                (guid,),
+            ).fetchall()
+            samples = ", ".join(row[0] for row in urls)
+            print(f"unknown Edge device {guid}: {count} visits; sample URLs: {samples}", file=sys.stderr)
 
 
 def merged_rows(
@@ -660,6 +817,8 @@ def main(
     since: str | None = typer.Option(None, "--since", help="Start time: ISO date/time, 7d, 12h, or 6m."),
     until: str | None = typer.Option(None, "--until", help="End time: ISO date/time, 7d, 12h, or 6m."),
     search: str | None = typer.Option(None, "--search", help="Case-insensitive substring in URL or title."),
+    device: str | None = typer.Option(None, "--device", help="Keep visits labeled with this device."),
+    check_devices: bool = typer.Option(False, "--check-devices", help="Check phone-tagged Edge visits against phonesync app_usage events."),
     limit: int | None = typer.Option(None, "--limit", "-n", min=1, help="Stop after this many visits."),
     list_profiles: bool = typer.Option(False, "--list-profiles", help="List discovered Edge profile activity files and exit."),
     describe: bool = typer.Option(False, "--describe", help="Print machine-readable CLI metadata and exit."),
@@ -672,7 +831,15 @@ def main(
         raise typer.BadParameter("--format must be tsv, csv, or json")
 
     roots = root or default_roots()
-    activity_files = [] if no_sync else find_activity_files(roots)
+    activity_files = find_activity_files(roots) if check_devices or not no_sync else []
+    if check_devices:
+        usage_files = sorted(Path("~/Documents/data").expanduser().glob("phone-*/app_usage--*.jsonl"))
+        matched, visits = check_phone_alignment(activity_files, usage_files, device_map())
+        rate = matched / visits if visits else 0
+        print(f"phone alignment: {matched}/{visits} visits ({rate:.1%}), {len(usage_files)} app_usage file(s)")
+        if rate < 0.9:
+            raise typer.Exit(code=1)
+        return
     if list_profiles:
         profiles = sorted({path.parent for path in activity_files})
         for profile in profiles:
@@ -683,8 +850,13 @@ def main(
         checked = ", ".join(str(path.expanduser()) for path in roots) or "default Edge roots"
         raise typer.BadParameter(f"No Edge activity files found under {checked}. Pass --root.")
     if not no_sync:
-        count = sync_database(db.expanduser(), activity_files)
+        backfill_counts: dict[str, int] = {}
+        count = sync_database(db.expanduser(), activity_files, backfill_counts)
         print(f"synced {count} source rows into {db.expanduser()}", file=sys.stderr)
+        if backfill_counts:
+            report = ", ".join(f"{name}={value}" for name, value in sorted(backfill_counts.items()))
+            print(f"backfilled archived visits by device: {report}", file=sys.stderr)
+        report_unknown_devices(db.expanduser())
         if sync_only:
             return
     if not db.expanduser().exists():
@@ -693,7 +865,7 @@ def main(
     start = parse_time(since)
     end = parse_time(until, end=True)
     selected_fields = parse_fields(fields)
-    write_rows(query_database(db.expanduser(), start, end, search, limit), selected_fields, format)
+    write_rows(query_database(db.expanduser(), start, end, search, limit, device), selected_fields, format)
 
 
 if __name__ == "__main__":

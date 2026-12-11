@@ -22,6 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import typer
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sanand_observability as obs
 
 DEFAULT_MODEL = "gemini-3.8-flash"
 # Gemini API standard paid-tier USD per million tokens, as of October 2026.
@@ -169,19 +172,20 @@ def main(
     failed: list[Path] = []
     for path in audio:
         try:
-            if not path.is_file():
-                raise ValueError(f"Not a file: {path}")
-            if path.suffix.lower() == ".md":
-                raise ValueError(f"Expected audio, not Markdown: {path}")
             output = path.with_suffix(".md")
-            if output.exists() and not force:
-                typer.echo(f"SKIP {output}", err=True)
-                continue
-            if client is None:
-                client = build_client()
-            result = transcribe_file(client, path, model, prompt)
-            output.write_text(result.text, encoding="utf-8")
-            typer.echo(f"{output}\tmodel={model}\tthinking={result.thinking}\tcost_est_usd={format_cost(result.cost_usd)}")
+            with obs.meeting_stage(path.stem, "transcribe", inputs=[str(path)], outputs=[str(output)]):
+                if not path.is_file():
+                    raise ValueError(f"Not a file: {path}")
+                if path.suffix.lower() == ".md":
+                    raise ValueError(f"Expected audio, not Markdown: {path}")
+                if output.exists() and not force:
+                    typer.echo(f"SKIP {output}", err=True)
+                    continue
+                if client is None:
+                    client = build_client()
+                result = transcribe_file(client, path, model, prompt)
+                output.write_text(result.text, encoding="utf-8")
+                typer.echo(f"{output}\tmodel={model}\tthinking={result.thinking}\tcost_est_usd={format_cost(result.cost_usd)}")
         except Exception as exc:
             cost = format_cost(getattr(exc, "cost_usd", None))
             typer.echo(f"ERROR {path}: {exc} model={model} cost_est_usd={cost}", err=True)

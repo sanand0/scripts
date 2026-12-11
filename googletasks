@@ -10,6 +10,7 @@ Examples:
   googletasks | xclip -selection clipboard
   googletasks --list Notes,habits,trav
   googletasks --all-lists --status all
+  googletasks --snapshot
   googletasks --account root.node@gmail.com --format jsonl | jaq -r .title
   googletasks --delete --dry-run
 """
@@ -17,10 +18,13 @@ Examples:
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import closing
 from datetime import datetime
 from enum import StrEnum
 from graphlib import TopologicalSorter
@@ -34,6 +38,7 @@ import typer
 DEFAULT_ACCOUNT = "root.node@gmail.com"
 WORK_ACCOUNT = "s.anand@straive.com"
 TODO_ZONE = ZoneInfo("Asia/Singapore")
+SNAPSHOT_DIR = Path.home() / "Documents/data/google-tasks"
 
 app = typer.Typer(add_completion=False, rich_markup_mode=None)
 
@@ -154,6 +159,55 @@ def write_jsonl(task: dict) -> None:
     typer.echo(json.dumps(task, ensure_ascii=False))
 
 
+def list_tasks(gws: Gws, item: dict, status: Status) -> Iterator[dict]:
+    for task in gws.pages(
+        "tasks", "tasks", "list", tasklist=item["id"], showCompleted=status != Status.open,
+        showHidden=status != Status.open, showDeleted=False, showAssigned=True,
+    ):
+        if not task.get("deleted") and (status == Status.all or completed(task) == (status == Status.completed)):
+            yield dict(task, list=item["title"], listId=item["id"])
+
+
+def snapshot_tasks(gws: Gws, account: str, directory: Path) -> Path:
+    """Refresh today's private snapshot, preserving versions seen before cleanup."""
+    directory = directory.expanduser()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(directory / ".snapshot.lock", timeout=60)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        now = datetime.now(TODO_ZONE)
+        output = directory / f"{now.date()}.jsonl"
+        previous = {}
+
+        def key(row):
+            return row["account"], row["record"], row["listId"], row.get("id"), row.get("updated")
+
+        if output.exists():
+            with output.open() as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    previous[key(row)] = row
+        metadata = {"account": account, "snapshot_at": now.isoformat(timespec="seconds")}
+        for item in gws.pages("tasks", "tasklists", "list"):
+            row = {**item, **metadata, "record": "list", "listId": item["id"]}
+            previous[key(row)] = row
+            for task in list_tasks(gws, item, Status.all):
+                row = {**task, **metadata, "record": "task"}
+                previous[key(row)] = row
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+                temporary = Path(stream.name)
+                for row in previous.values():
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(output)
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
+    return output
+
+
 @app.command(help=__doc__)
 def main(
     account: str = typer.Option(DEFAULT_ACCOUNT, envvar="GOOGLETASKS_ACCOUNT", help="Email for an existing gws login."),
@@ -164,6 +218,8 @@ def main(
     status: Status | None = typer.Option(None, help="Export open tasks (default), all tasks, or completed tasks."),
     format: Format = typer.Option(Format.markdown, "--format", help="Paste-ready Markdown or one JSON object per line."),
     delete: bool = typer.Option(False, "--delete", help="Permanently delete completed tasks, including hidden ones."),
+    snapshot: bool = typer.Option(False, "--snapshot", help="Save all lists and task statuses to today's private JSONL file."),
+    snapshot_dir: Path = typer.Option(SNAPSHOT_DIR, help="Snapshot directory, also used before live deletion."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview the completed tasks selected by --delete."),
     yes: bool = typer.Option(False, "--yes", help="Confirm --delete for non-interactive use."),
     describe: bool = typer.Option(False, "--describe", help="Print the CLI schema as JSON."),
@@ -181,6 +237,8 @@ def main(
                 "--status": {"enum": list(Status), "default": Status.open, "export_only": True},
                 "--format": {"enum": list(Format), "default": Format.markdown},
                 "--delete": {"type": "boolean", "default": False},
+                "--snapshot": {"type": "boolean", "excludes": ["--delete", "--list", "--all-lists", "--status"]},
+                "--snapshot-dir": {"type": "path", "default": str(SNAPSHOT_DIR)},
                 "--dry-run": {"type": "boolean", "requires": "--delete"},
                 "--yes": {"type": "boolean", "requires": "--delete", "confirms": "permanent deletion"},
                 "--describe": {"type": "boolean"},
@@ -195,6 +253,8 @@ def main(
         raise typer.BadParameter("Use the email address of a configured gws account.", param_hint="--account")
     if (dry_run or yes) and not delete:
         raise typer.BadParameter("Use --dry-run and --yes with --delete.")
+    if snapshot and (delete or list_names or all_lists or status):
+        raise typer.BadParameter("--snapshot reads all lists and statuses. Run it by itself.")
     if delete and status is not None:
         raise typer.BadParameter("--status applies to exports. --delete always selects completed tasks.")
     selectors = []
@@ -213,6 +273,9 @@ def main(
     actual = profile.get("emailAddress", "").lower()
     if actual != account:
         fail(f"Expected gws account {account}, got {actual or 'no email'}. Check the gws login and token overrides.")
+    if snapshot:
+        typer.echo(snapshot_tasks(gws, account, snapshot_dir))
+        return
 
     tasklists = gws.pages("tasks", "tasklists", "list")
     lists = list(tasklists if selectors or all_lists or delete else islice(tasklists, 1))
@@ -231,16 +294,7 @@ def main(
 
     tasks = []
     for item in lists:
-        for task in gws.pages(
-            "tasks", "tasks", "list",
-            tasklist=item["id"], showCompleted=status != Status.open,
-            showHidden=status != Status.open, showDeleted=False, showAssigned=True,
-        ):
-            if task.get("deleted"):
-                continue
-            if status != Status.all and completed(task) != (status == Status.completed):
-                continue
-            task.update(list=item["title"], listId=item["id"])
+        for task in list_tasks(gws, item, status):
             if not delete and format == Format.jsonl:
                 write_jsonl(task)
             else:
@@ -254,11 +308,14 @@ def main(
         if not dry_run:
             if tasks and not yes:
                 typer.confirm("Permanently delete these completed tasks?", abort=True, err=True)
+            if tasks:
+                typer.echo(f"Saved pre-delete snapshot to {snapshot_tasks(gws, account, snapshot_dir)}", err=True)
             for index, task in enumerate(tasks, 1):
                 params = {"tasklist": task["listId"], "task": task["id"]}
                 typer.echo(f"Checking and deleting completed task {index}/{len(tasks)}.", err=True)
                 current = gws.call("tasks", "tasks", "get", **params)
-                if not completed(current) or current.get("assignmentInfo") or current.get("deleted"):
+                if (not completed(current) or current.get("assignmentInfo") or current.get("deleted")
+                    or current.get("updated") != task.get("updated")):
                     fail("A selected task changed since it was listed. Run --delete --dry-run to refresh the plan.")
                 gws.call("tasks", "tasks", "delete", **params)
             typer.echo(f"Deleted {len(tasks)} completed tasks from {account}.", err=True)

@@ -152,7 +152,7 @@ Initial-audit temporary evidence, available for this session:
 
 For reproduction, use `just verify` for the durable test gate. The temporary fixture runner declares its required packages in the review tool invocation rather than adding a test requirements file to this repository.
 
-# 27 Nov 2026 reliability follow-up
+# 2026-11-27 — Reliability follow-up
 
 ## Call failures
 
@@ -174,3 +174,54 @@ Start with the run's `summary.json` for retry count, section outcomes and cost. 
 - **Retirement.** `setup/touchegg.conf` is empty and the setup instructions use the root copy. Confirm there is no external reference before removing it. The earlier review also identified `.qdrant-initialized`, archived Python 2 code, overlapping Codex log utilities and Windows-era setup aliases.
 
 The earlier context-index temp-file race has since been addressed. The current rebuild uses a unique temporary directory and publishes with an atomic replacement. Rebuilding still parses every source. [Context index implementation](../context.py)
+
+# 2026-12-10 — Tool observability
+
+- **`browsing_history.py`** keeps Edge's raw sync fields and a canonical visit key, so usage queries can group by device and collapse duplicate synced copies.
+  - The live backfill attributed 129,289 archived visits to Graphene, 8,095 to the phone, and 781 to Plutonium. A further 52,048 older rows had no matching retained Edge record.
+  - The live check matched 1,159 of 1,160 phone-tagged visits to an Android Edge resume within five minutes.
+  - Use `browsing_history.py --no-sync --device phone --fields timestamp,device,url` or `browsing_history.py --check-devices`. Name additional device GUIDs in `~/.config/sanand-scripts/edge-devices.json`.
+  - The 10 December TSV has three phone-tagged browser rows and preserves the three-column format.
+- **`setup.fish`** and **`fish_events.py`** log every Fish command to `~/.local/share/sanand-scripts/shell/fish-YYYY-MM.jsonl` with its timestamp, working directory, exit status, pipeline statuses and duration. Start a new Fish session to enable it.
+  - Leading-space commands and secret lookups are excluded, and sensitive inline assignments are masked. The hook averaged about 3.8 ms across 1,000 calls.
+  - `fish_usage.py 30` and `rofi/rofi-commands.py --usage` count invocations from the log, falling back to Fish history for older dates.
+  - `activities.py` marks failed commands in the activity digest. Use failed log rows to retrieve the working directory and original invocation for a regression test.
+- **`usage.py`** builds the private SQLite usage index from [usage.toml](../usage.toml).
+  - `usage.py tools --days 90 --until 2026-12-10` counted 75 meeting-pipeline days, 61 Music days, and 77 blog days.
+  - `usage.py coverage --format json` lists all sources, including on-demand title changes and Copilot sessions and the pending Music and Chats feeds.
+  - The phone Edge join inferred 49 installed-PWA Music resumes versus 1 tab, 30 versus 10 for Swipe, and 8 versus 86 for Chats.
+  - `servicestatus --name usage` shows sources with a freshness cadence.
+- **`daily-activities`** merges the latest skill-use scan into the skill ledger, snapshots all Google Tasks lists and statuses, and refreshes the usage index.
+  - Coverage flagged the old skill ledger as stale and showed it fresh after the refresh. The merged ledger contains 2,080 observations, including all 1,906 pre-refresh rows recovered from the original index. The 64 undated observations stay in the TSV.
+  - `googletasks --snapshot` takes a manual checkpoint, and a live `googletasks --delete` takes one before cleanup. The first personal snapshot captured four lists and 168 tasks, 74 completed.
+- **`services/phonesync-usage.*`** archives Android app usage every three hours and on USB attach.
+  - The three-hour `phonesync-usage.timer` is active. The first scheduled run completed at 18:01 SGT, and the absent-phone check skipped cleanly.
+  - Graphene’s USB-attach rule is installed and matched the connected phone in `udevadm test`. [Android app usage setup](../setup/linux.md#android-app-usage-archive)
+  - `servicestatus` allows an active timer to reach its first scheduled run. Phone-event freshness warns at six days and turns red at eight.
+  - `infra/phone-sync/README.md` documents which tool owns app usage capture.
+- **`meetjobs`** reports each meeting's stage attempts and transcript delay: `meetjobs report --since 2026-11-01`.
+  - `call`, `callprompt`, `meetcall`, `transcribe` and `timestamp.py` record their stages through `sanand_observability.py`.
+  - November backfill recovered 372 inferred events from local recordings, transcripts, run receipts, Meet cache, and captions. Six jobs had a calendar end and a transcript timestamp. A second backfill found zero additional events.
+- **`mcpserver.py`** (LocalMCP2) accepts a short optional `purpose` on every tool.
+  - `mcpserver.py report --month 2026-11` shows scripts called, errors, and captured purposes.
+  - Compressing 24 closed logs shrank the log directory from 1.9 GB to 545 MB.
+  - The HTTP test recorded a purpose and supplied client and conversation IDs. The connected ChatGPT schema still needs to reload before it can supply purposes.
+- **`phonemusic`** `sync` merges any `music-events.jsonl` it finds by event ID and sorts by timestamp.
+
+# 2026-12-11 — App observability follow-up
+
+- **`services/phonesync-usage.sh`** waits up to 15 seconds for ADB when the configured phone is already visible on the USB bus. A physical USB attach had launched the service before ADB finished enumerating.
+  - An absent phone still skips immediately.
+  - The retry path passed a delayed-ADB fixture, and the patched service completed a real sync. Physical reconnects at 08:52 and 08:58 on 11 Dec each synced on the first attempt.
+- **`personal-apps/`** journals Chats edits and access, and names browsers across apps.
+  - `acv.py` preserves accepted Chats edits in a monthly journal before updating SQLite. The access journal records status, latency, serving host and staleness for chat fetches.
+  - `shared/device.js` lets you name a browser once in the launcher, Chats or Swipe settings, and rename it whenever needed. An isolated Edge profile verified one shared name across both ports.
+  - `swipe_store.py` records the registered name on new Swipe decisions at acceptance and keeps their original device ID for undo.
+  - An overwrite test passed on Windows, and the live smoke check produced a Plutonium access record. `usage.py build` uses the recorded device names when the journals reach Graphene.
+- **`tools/music/`** appends a listening event log, `music-events.jsonl`, beside `music-history.tsv`.
+  - Events cover library readiness, searches, playback requests with their trigger, audible starts, skips, stalls, errors and stop reasons. Set the browser label in Help.
+  - Inspect recent rows with `music.getEvents({limit: 50})`. Pair `play-request` with `audible-start` by request ID to measure delay to sound. `session-start.ms_to_load` measures library load without any permission prompt; `ms_to_ready` counts from page load.
+  - File System Access copies the whole file per save, so events raised during a save share the next one. Each save's first row records `log_bytes_before`, `prev_save_ms` and `prev_save_events`; watch those on the phone as the journal grows.
+  - Event saves use their own chain and never delay history writes.
+  - A real browser verified cold start, skip, natural end and a decode error using disposable audio. On the phone, songs logged 344–456 ms to sound (about 1 s when resuming mid-song) and 0.8–5 s per save at under 10 KB.
+  - `phonemusic sync` merges the event journals by ID, and `usage.py build` reads the timing and correlation fields.

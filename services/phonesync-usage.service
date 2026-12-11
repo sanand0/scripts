@@ -1,0 +1,11 @@
+[Unit]
+Description=Archive Android app usage events while the phone is reachable
+ConditionPathExists=%h/.config/sanand-scripts/phonesync.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/sanand-scripts/phonesync.env
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+TimeoutStartSec=6min
+ExecStart=%h/code/scripts/services/phonesync-usage.sh

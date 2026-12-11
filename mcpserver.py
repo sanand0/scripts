@@ -11,14 +11,18 @@
 # Test with
 #   just test-mcpserver
 
+import argparse
 import asyncio
 import base64
 import codecs
 import errno
+import gzip
 import hashlib
 import json
 import mimetypes
 import os
+import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -260,8 +264,11 @@ def http_request_info() -> dict[str, Any] | None:
             "user_agent": headers.get("user-agent"),
             "session_id": headers.get("mcp-session-id"),
             "protocol_version": headers.get("mcp-protocol-version"),
+            "client_id": headers.get("x-client-id"),
+            "conversation_id": headers.get("x-conversation-id")
+            or headers.get("openai-conversation-id"),
         }
-        return info
+        return {key: value for key, value in info.items() if value is not None}
     return None
 
 
@@ -286,6 +293,8 @@ def write_request_log(event: dict[str, Any]) -> None:
         "server_start_id": event["server_start_id"],
         "timestamp": event["timestamp"],
         "session_id": http.get("session_id"),
+        "client_id": http.get("client_id"),
+        "conversation_id": http.get("conversation_id"),
         "mcp_method": event.get("method"),
         "http_path": http.get("path"),
         "user_agent": http.get("user_agent"),
@@ -783,6 +792,7 @@ class ToolAuditMiddleware(Middleware):
         arguments = json.loads(
             json.dumps(context.message.arguments or {}, default=str, ensure_ascii=False)
         )
+        purpose = arguments.get("purpose")
         console_tool_request(tool, arguments)
         start = time.monotonic()
         try:
@@ -803,6 +813,7 @@ class ToolAuditMiddleware(Middleware):
                 response=response,
                 is_error=True,
                 duration_ms=duration_ms,
+                purpose=purpose,
             )
             console_tool_response(tool, response, duration_ms, True)
             raise
@@ -816,6 +827,7 @@ class ToolAuditMiddleware(Middleware):
             response=response,
             is_error=result.is_error,
             duration_ms=duration_ms,
+            purpose=purpose,
         )
         console_tool_response(tool, response, duration_ms, result.is_error)
         return result
@@ -1183,6 +1195,8 @@ Paths contain spaces. Prefer null-delimited loops (`fd -0`, `xargs -0`).
 
 This is not Code Interpreter. There's no `/mnt/data`. Use /tmp or user/repo paths.
 
+When calling a tool, include an optional one-line `purpose` describing the task in the user's terms.
+
 CLI tools: fd --max-depth 3 --type f, ug, rga for binary docs, jaq (faster jq), duckdb/sqlite3, sg (at search), git/gh, agent-browser, ...
 Before using an unfamiliar/version-sensitive CLI, inspect `--help` / `--version`; do not infer flags.
 Before querying structured data, inspect its type/schema/sample first (JSON vs JSONL, keys, columns).
@@ -1221,7 +1235,12 @@ Summarize and cite paths/lines instead.
 """
 
 
-async def bash(commands: str, timeout_ms: int = 30_000, cwd: str | None = None) -> ToolResult:
+async def bash(
+    commands: str,
+    timeout_ms: int = 30_000,
+    cwd: str | None = None,
+    purpose: str | None = None,
+) -> ToolResult:
     ctx = get_context()
     cancel_event = threading.Event()
     future = asyncio.get_running_loop().run_in_executor(
@@ -1235,7 +1254,14 @@ async def bash(commands: str, timeout_ms: int = 30_000, cwd: str | None = None) 
     request_id = getattr(ctx, "request_id", None)
     result["request_id"] = str(request_id) if request_id is not None else None
     request = {"server_start_id": SERVER_START_ID, "timeout_ms": timeout_ms, "cwd": cwd}
-    log_event("bash", commands=commands, request=request, output=output, result=result)
+    log_event(
+        "bash",
+        commands=commands,
+        request=request,
+        output=output,
+        result=result,
+        purpose=purpose,
+    )
     result["output"] = output
     return ToolResult(
         content=[TextContent(type="text", text=output)],
@@ -1866,21 +1892,37 @@ def _search(
     annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 )
 async def read_file(
-    path: str, start_line: int = 1, line_count: int = DEFAULT_READ_LINES
+    path: str,
+    start_line: int = 1,
+    line_count: int = DEFAULT_READ_LINES,
+    purpose: str | None = None,
 ) -> dict[str, Any]:
-    """Read exact UTF-8 text with 1-based lines; next_start_line tells you how to continue."""
+    """Read exact UTF-8 text with 1-based lines; next_start_line continues. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(_read_file, path, start_line, line_count)
-    log_event("read_file", request={"path": result["path"], "start_line": start_line, "line_count": line_count})
+    log_event(
+        "read_file",
+        request={"path": result["path"], "start_line": start_line, "line_count": line_count},
+        purpose=purpose,
+    )
     return result
 
 
 @mcp.tool(
     annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 )
-async def read_files(paths: list[str], start_line: int = 1, line_count: int = 100) -> dict[str, Any]:
-    """Read up to 12 known UTF-8 text files; individual failures do not fail the batch."""
+async def read_files(
+    paths: list[str],
+    start_line: int = 1,
+    line_count: int = 100,
+    purpose: str | None = None,
+) -> dict[str, Any]:
+    """Read up to 12 known UTF-8 text files; individual failures do not fail the batch. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(_read_files, paths, start_line, line_count)
-    log_event("read_files", request={"paths": paths, "start_line": start_line, "line_count": line_count})
+    log_event(
+        "read_files",
+        request={"paths": paths, "start_line": start_line, "line_count": line_count},
+        purpose=purpose,
+    )
     return result
 
 
@@ -1892,8 +1934,9 @@ async def list_directory(
     depth: int = 2,
     max_entries: int = DEFAULT_LIST_ENTRIES,
     include_hidden: bool = False,
+    purpose: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect directory shape: entrypoint files first, breadth-first, without expanding cache/vendor trees."""
+    """Inspect directory shape breadth-first without expanding cache/vendor trees. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(
         _list_directory,
         path,
@@ -1902,17 +1945,23 @@ async def list_directory(
         min(DEFAULT_LIST_PER_DIRECTORY, max_entries),
         include_hidden,
     )
-    log_event("list_directory", request={"path": result["path"], "depth": depth, "max_entries": max_entries})
+    log_event(
+        "list_directory",
+        request={"path": result["path"], "depth": depth, "max_entries": max_entries},
+        purpose=purpose,
+    )
     return result
 
 
 @mcp.tool(
     annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 )
-async def file_info(path: str, sha256: bool = False) -> dict[str, Any]:
-    """Return compact file/directory metadata. Hashing is opt-in; line counts are computed only for small text."""
+async def file_info(
+    path: str, sha256: bool = False, purpose: str | None = None
+) -> dict[str, Any]:
+    """Return compact file/directory metadata. Hashing is opt-in. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(_file_info, path, sha256)
-    log_event("file_info", request={"path": result["path"], "sha256": sha256}, result=result)
+    log_event("file_info", request={"path": result["path"], "sha256": sha256}, result=result, purpose=purpose)
     return result
 
 
@@ -1928,15 +1977,21 @@ async def search(
     case_sensitive: bool = False,
     hidden: bool = False,
     max_results: int = 50,
+    purpose: str | None = None,
 ) -> dict[str, Any]:
-    """Search content or filenames, literal/case-insensitive by default; broad queries return shape + a sample."""
+    """Search content or filenames, literal/case-insensitive by default. Add a purpose when useful."""
     result = await asyncio.to_thread(
         _search, query, path, mode, file_glob, regex, case_sensitive, hidden, max_results, 20
     )
     log_event(
         "search",
         request={"query": query, "path": result["path"], "mode": mode, "file_glob": file_glob, "regex": regex},
-        result={"broad": result["broad"], "matched_files": result["matched_files"], "total_matches": result["total_matches"]},
+        result={
+            "broad": result["broad"],
+            "matched_files": result["matched_files"],
+            "total_matches": result["total_matches"],
+        },
+        purpose=purpose,
     )
     return result
 
@@ -1954,8 +2009,9 @@ async def edit_block(
     old_string: str,
     new_string: str,
     expected_replacements: int = 1,
+    purpose: str | None = None,
 ) -> dict[str, Any]:
-    """Atomically replace exact text. Refuses ambiguous/stale edits; use read_file/search first."""
+    """Atomically replace exact text. Refuses ambiguous/stale edits; use read_file/search first. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(
         _edit_block, path, old_string, new_string, expected_replacements
     )
@@ -1963,6 +2019,7 @@ async def edit_block(
         "edit_block",
         request={"path": result["path"], "expected_replacements": expected_replacements},
         result=result,
+        purpose=purpose,
     )
     return result
 
@@ -2068,11 +2125,11 @@ def _download_file(path: str) -> ToolResult:
     annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     output_schema=DOWNLOAD_FILE_OUTPUT_SCHEMA,
 )
-async def download_file(path: str) -> ToolResult:
-    """Download large/binary files as an MCP embedded resource. Use read_file for normal text."""
+async def download_file(path: str, purpose: str | None = None) -> ToolResult:
+    """Download large/binary files as an MCP embedded resource. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(_download_file, path)
     metadata = result.structured_content
-    log_event("download_file", result=metadata)
+    log_event("download_file", result=metadata, purpose=purpose)
     return result
 
 
@@ -2188,10 +2245,10 @@ def _save_file(file: ChatGPTUpload, destination: str, overwrite: bool = False) -
         "openWorldHint": True,
     },
 )
-async def save_file(file: ChatGPTUpload, destination: str, overwrite: bool = False) -> dict[str, Any]:
-    """Stream a ChatGPT-uploaded file to an allowed writable local path."""
+async def save_file(file: ChatGPTUpload, destination: str, overwrite: bool = False, purpose: str | None = None) -> dict[str, Any]:
+    """Stream a ChatGPT-uploaded file to an allowed writable local path. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(_save_file, file, destination, overwrite)
-    log_event("save_file", result=result)
+    log_event("save_file", result=result, purpose=purpose)
     return result
 
 
@@ -2199,6 +2256,96 @@ def latest_session_id() -> str:
     with suppress(OSError):
         return (LOG_DIR / "latest-session").read_text(encoding="utf-8").strip()
     return ""
+
+
+def read_jsonl(path: Path):
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                yield json.loads(line)
+
+
+def compress_closed_logs(month: str) -> int:
+    """Gzip monthly logs before the current month, atomically preserving each record."""
+    compressed = 0
+    for path in sorted(LOG_DIR.glob("*-????-??.jsonl")):
+        log_month = path.stem[-7:]
+        if log_month >= month:
+            continue
+        temporary = path.with_suffix(path.suffix + ".gz.tmp")
+        with path.open("rb") as source, gzip.open(temporary, "wb", compresslevel=6) as target:
+            while chunk := source.read(1024 * 1024):
+                target.write(chunk)
+        temporary.replace(path.with_suffix(path.suffix + ".gz"))
+        path.unlink()
+        compressed += 1
+    return compressed
+
+
+def script_names(command: str) -> set[str]:
+    """Find explicit script paths in shell command text for aggregate reporting."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace_split = True
+    tokens = []
+    try:
+        while token := lexer.get_token():
+            tokens.append(token)
+    except ValueError:
+        # Old command logs can contain intentionally incomplete shell snippets.
+        pass
+    launchers = {"python", "python3", "node", "bun", "deno", "bash", "sh", "fish"}
+    scripts = set()
+    for index, token in enumerate(tokens):
+        if not token.lower().endswith((".py", ".sh", ".fish", ".js", ".mjs")):
+            continue
+        previous = tokens[index - 1] if index else ""
+        before_previous = tokens[index - 2] if index > 1 else ""
+        if index == 0 or previous in launchers or (previous == "run" and before_previous == "uv"):
+            scripts.add(token)
+    return scripts
+
+
+def report_month(month: str) -> str:
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        raise SystemExit("Month must be YYYY-MM")
+    current_month = datetime.now(UTC).strftime("%Y-%m")
+    compressed = compress_closed_logs(current_month)
+    events_path = LOG_DIR / f"events-{month}.jsonl"
+    events_gz_path = events_path.with_suffix(events_path.suffix + ".gz")
+    if not events_path.exists() and not events_gz_path.exists():
+        raise SystemExit(f"No MCP events for {month}")
+    calls: dict[str, list[int]] = {}
+    purposes: Counter[str] = Counter()
+    for event in read_jsonl(events_gz_path if events_gz_path.exists() else events_path):
+        if event.get("operation") == "tool_call":
+            purpose = event.get("purpose")
+            if isinstance(purpose, str) and purpose.strip():
+                purposes[purpose.strip()] += 1
+        if event.get("operation") == "bash":
+            result = event.get("result") or {}
+            succeeded = bool(result.get("ok"))
+            for name in script_names(event.get("commands", "")):
+                counts = calls.setdefault(name, [0, 0])
+                counts[0] += 1
+                counts[1] += not succeeded
+    lines = [f"LocalMCP2 usage for {month}", f"Compressed {compressed} closed monthly logs"]
+    lines.extend(["", "Scripts called", "script\tcalls\terrors\terror rate"])
+    lines.extend(
+        f"{name}\t{total}\t{errors}\t{errors / total:.1%}"
+        for name, (total, errors) in sorted(calls.items(), key=lambda item: (-item[1][0], item[0]))
+    )
+    lines.extend(["", "Common purposes", "calls\tpurpose"])
+    lines.extend(f"{count}\t{purpose}" for purpose, count in purposes.most_common(20))
+    return "\n".join(lines)
+
+
+def report_main(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="mcpserver.py report")
+    parser.add_argument("--month", required=True, help="UTC month in YYYY-MM format")
+    options = parser.parse_args(args)
+    print(report_month(options.month))
+    return 0
 
 
 def mcp_rate(args: list[str]) -> int:
@@ -2220,6 +2367,8 @@ def main() -> None:
     if Path(sys.argv[0]).name == "mcp-rate" or (len(sys.argv) > 1 and sys.argv[1] == "mcp-rate"):
         offset = 1 if Path(sys.argv[0]).name == "mcp-rate" else 2
         raise SystemExit(mcp_rate(sys.argv[offset:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "report":
+        raise SystemExit(report_main(sys.argv[2:]))
     log_startup_record()
     run_args: dict[str, Any] = {"transport": "http", "port": 2428, "path": MCP_PATH}
     if stateless_http_enabled():

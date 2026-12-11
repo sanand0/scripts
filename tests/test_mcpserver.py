@@ -9,8 +9,10 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError
 from mcp.types import (
     BlobResourceContents,
@@ -702,12 +704,14 @@ def test_bash_tool_exposes_and_uses_cwd_and_dynamic_mount_description(tmp_path, 
     async def list_tools():
         async with Client(mcpserver.mcp) as client:
             tools = await client.list_tools()
-            result = await client.call_tool("bash", {"commands": "pwd", "cwd": str(tmp_path)})
+            result = await client.call_tool("bash", {"commands": "pwd", "cwd": str(tmp_path), "purpose": "Check the working directory"})
             return tools, result
 
     tools, result = asyncio.run(list_tools())
     bash_tool = next(tool for tool in tools if tool.name == "bash")
     assert "cwd" in bash_tool.inputSchema["properties"]
+    assert "purpose" in bash_tool.inputSchema["properties"]
+    assert "purpose" not in bash_tool.inputSchema.get("required", [])
     assert f"cwd: {mcpserver.display_path(Path.cwd())} (" in bash_tool.description
     assert "mounted paths (rw = read-write, ro = read-only):" in bash_tool.description
     assert "uv run context.py search QUERY" in bash_tool.description
@@ -722,6 +726,75 @@ def test_bash_tool_exposes_and_uses_cwd_and_dynamic_mount_description(tmp_path, 
     assert result.structured_content["status"] == "success"
     assert result.structured_content["ok"] is True
     assert result.structured_content["output_path"] is None
+    [event] = [
+        json.loads(line)
+        for line in next((tmp_path / "logs").glob("events-*.jsonl")).read_text().splitlines()
+        if json.loads(line).get("operation") == "tool_call"
+    ]
+    assert event["purpose"] == "Check the working directory"
+
+
+def test_isolated_http_transport_registers_tool_and_logs_purpose(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(mcpserver, "LOG_DIR", tmp_path / "logs")
+    app = mcpserver.mcp.http_app(path=mcpserver.MCP_PATH)
+
+    def httpx_client_factory(**kwargs):
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            **kwargs,
+        )
+
+    transport = StreamableHttpTransport(
+        f"http://testserver{mcpserver.MCP_PATH}",
+        headers={"X-Client-ID": "client-test", "X-Conversation-ID": "conversation-test"},
+        httpx_client_factory=httpx_client_factory,
+    )
+
+    async def exercise_tool():
+        async with app.lifespan(app), Client(transport) as client:
+            tools = await client.list_tools()
+            result = await client.call_tool(
+                "bash",
+                {"commands": "printf isolated", "purpose": "Exercise the MCP HTTP path"},
+            )
+            return tools, result
+
+    tools, result = asyncio.run(exercise_tool())
+
+    bash_tool = next(tool for tool in tools if tool.name == "bash")
+    assert "purpose" in bash_tool.inputSchema["properties"]
+    assert result.content[0].text == "isolated"
+    events = [
+        json.loads(line)
+        for line in next((tmp_path / "logs").glob("events-*.jsonl")).read_text().splitlines()
+    ]
+    [call] = [event for event in events if event.get("operation") == "tool_call"]
+    assert call["purpose"] == "Exercise the MCP HTTP path"
+    assert call["http"]["client_id"] == "client-test"
+    assert call["http"]["conversation_id"] == "conversation-test"
+
+
+def test_report_counts_scripts_purposes_and_compresses_closed_logs(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(mcpserver, "LOG_DIR", tmp_path)
+    (tmp_path / "events-2000-01.jsonl").write_text("\n".join([
+        json.dumps({"operation": "bash", "commands": "uv run ~/code/scripts/context.py search", "result": {"ok": False}}),
+        json.dumps({"operation": "tool_call", "purpose": "Find project context"}),
+        json.dumps({"operation": "tool_call", "purpose": "Find project context"}),
+    ]) + "\n")
+    (tmp_path / "events-2000-02.jsonl").write_text(
+        json.dumps({"operation": "tool_call", "purpose": "Current purpose"}) + "\n"
+    )
+
+    report = mcpserver.report_month("2000-01")
+
+    assert "~/code/scripts/context.py\t1\t1\t100.0%" in report
+    assert "2\tFind project context" in report
+    assert "Compressed 2 closed monthly logs" in report
+    assert not (tmp_path / "events-2000-01.jsonl").exists()
+    assert list(mcpserver.read_jsonl(tmp_path / "events-2000-01.jsonl.gz"))[1]["purpose"] == "Find project context"
+    assert mcpserver.script_names("echo README.py") == set()
+    assert mcpserver.script_names("uv run ./context.py --query 'unfinished") == {"./context.py"}
 
 
 def test_tools_warn_and_ignore_unknown_parameters(tmp_path, monkeypatch) -> None:
@@ -754,6 +827,18 @@ def test_tools_warn_and_ignore_unknown_parameters(tmp_path, monkeypatch) -> None
         and log.data["msg"] == "Unknown parameters will be ignored: description"
         for log in logs
     ) == 2
+
+
+def test_every_tool_accepts_optional_purpose() -> None:
+    async def list_tools():
+        async with Client(mcpserver.mcp) as client:
+            return await client.list_tools()
+
+    tools = asyncio.run(list_tools())
+    assert tools
+    for tool in tools:
+        assert "purpose" in tool.inputSchema["properties"], tool.name
+        assert "purpose" not in tool.inputSchema.get("required", []), tool.name
 
 
 def test_build_bash_description_omits_unmounted_paths(tmp_path, monkeypatch) -> None:

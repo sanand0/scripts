@@ -1,0 +1,185 @@
+timezone = "Asia/Singapore"
+device = "graphene"
+
+# A source's expected cadence is measured from the newest event, in days.
+# Missing optional producers remain visible in coverage.
+[sources.browser]
+format = "browser"
+path = "~/Documents/data/browsing-history.db"
+days = 2
+
+[sources.fish]
+format = "jsonl"
+path = "${XDG_DATA_HOME:-~/.local/share}/sanand-scripts/shell/fish-*.jsonl"
+days = 3
+fields = {time = "time", device = "host", tool = "command", target = "cwd", result = "status", duration_ms = "duration_ms"}
+defaults = {action = "exec"}
+
+[sources.fish-history]
+format = "fish-history"
+path = "${XDG_DATA_HOME:-~/.local/share}/fish/fish_history"
+
+[sources.music-history]
+format = "tsv"
+path = "~/Music/music-history.tsv"
+days = 7
+fields = {time = "0", tool = "2", target = "1"}
+defaults = {device = "unknown", action = "play"}
+
+[sources.music-events]
+format = "jsonl"
+path = "~/Music/music-events.jsonl"
+# Playback telemetry depends on the installed Music release and device sync.
+fields = {time = "time|timestamp", device = "device", action = "event|type|action", target = "track|query", result = "status|cause", duration_ms = "duration_ms|ms_from_request|ms_to_ready|ms", job = "request_event_id|search_event_id", source_id = "id"}
+defaults = {tool = "music-tool"}
+
+[sources.swipe]
+format = "jsonl"
+path = "~/Dropbox/Apps/swipe/decisions-*.jsonl"
+days = 7
+fields = {time = "accepted|time", device = "device_name|device", action = "op", target = "card", source_id = "id"}
+defaults = {tool = "Swipe"}
+
+[sources.chats]
+format = "jsonl"
+path = "~/Dropbox/Apps/chats/events-*.jsonl"
+# The authoritative journal arrives from Plutonium through Dropbox.
+fields = {time = "server_time|serverTime|time", device = "device_name|device", action = "field", target = "conv", source_id = "seq|id"}
+defaults = {tool = "Chats", device = "unknown"}
+
+[sources.extension-actions]
+format = "jsonl"
+path = "~/Documents/data/anand-chrome-tools/actions-*.jsonl"
+days = 4
+fields = {time = "timestamp", tool = "name|id", action = "type", target = "url", result = "status", source_id = "eventId"}
+defaults = {device = "unknown"}
+
+[sources.extension-titles]
+format = "jsonl"
+path = "~/Documents/data/anand-chrome-tools/titles.jsonl"
+# A record is written only when a title preference changes.
+fields = {time = "timestamp", target = "url", source_id = "eventId"}
+defaults = {tool = "extension titles", action = "title", device = "unknown"}
+
+[sources.rofi-palette]
+format = "jsonl"
+path = "${XDG_STATE_HOME:-~/.local/state}/sanand-scripts/rofi-commands/usage.jsonl"
+days = 4
+fields = {time = "end|start", target = "action", result = "status", duration_ms = "duration", job = "run", source_id = "run"}
+defaults = {tool = "rofi palette", action = "launch"}
+duration_scale = 1000
+
+[sources.rofi-prompt]
+format = "tsv"
+path = "${XDG_DATA_HOME:-~/.local/share}/sanand-scripts/rofi-prompts-log.tsv"
+days = 4
+fields = {time = "0", target = "1"}
+defaults = {tool = "rofi prompt", action = "pick"}
+
+[sources.rofi-clip]
+format = "tsv"
+path = "${XDG_DATA_HOME:-~/.local/share}/sanand-scripts/rofi-clip-log.tsv"
+days = 4
+fields = {time = "0", target = "1"}
+defaults = {tool = "rofi clip", action = "transform"}
+
+[sources.localmcp]
+format = "jsonl"
+path = "${XDG_DATA_HOME:-~/.local/share}/sanand-scripts/mcpserver/events-*.jsonl*"
+days = 4
+where = {operation = "tool_call"}
+fields = {time = "timestamp", target = "purpose|tool", action = "tool", result = "is_error", duration_ms = "duration_ms", source_id = "request.request_id"}
+defaults = {tool = "LocalMCP2", actor = "agent"}
+
+[sources.desktop-commander]
+format = "jsonl"
+path = "~/.claude-server-commander/tool-history.jsonl"
+days = 4
+fields = {time = "timestamp", action = "toolName", result = "isError|output.isError", duration_ms = "duration"}
+defaults = {tool = "Desktop Commander", actor = "agent"}
+
+[sources.phone]
+format = "jsonl"
+path = "~/Documents/data/phone-*/app_usage--*.jsonl"
+days = 6
+fail_days = 8
+fields = {time = "data.timestamp_ms", device = "data.device", tool = "data.package", action = "data.type", target = "data.class", source_id = "_sync.id"}
+defaults = {device = "phone"}
+
+[sources.codex]
+format = "agentlog"
+path = "~/.codex"
+watch = ["sessions/**/*.jsonl", "archived_sessions/*.jsonl"]
+days = 4
+
+[sources.claude]
+format = "agentlog"
+path = "~/.claude/projects"
+watch = ["**/*.jsonl"]
+days = 4
+
+[sources.copilot]
+format = "agentlog"
+path = "~/.copilot"
+watch = ["session-state/**/events.jsonl", "*.db*"]
+# Session activity depends on when Copilot is used.
+
+[sources.services]
+format = "servicestatus"
+days = 2
+
+[sources.skilluse]
+format = "tsv"
+path = "~/Documents/data/skilluse.tsv"
+days = 3
+time_format = "%d %b %Y"
+where = {"0" = ["codex", "claude", "copilot"]}
+fields = {time = "1", actor = "0", target = "2", job = "3"}
+defaults = {tool = "skilluse", device = "unknown", action = "read"}
+
+[sources.google-tasks]
+format = "jsonl"
+path = "~/Documents/data/google-tasks/*.jsonl"
+days = 2
+fields = {time = "snapshot_at", target = "id", result = "status"}
+defaults = {tool = "Google Tasks", actor = "scheduled", action = "snapshot"}
+
+[sources.meeting-jobs]
+format = "jsonl"
+path = "${SANAND_MEETING_JOBS_DIR:-~/.local/share/sanand-scripts/jobs}/meetings-*.jsonl"
+days = 7
+fields = {time = "end|start", target = "stage", result = "status", job = "job", source_id = "source_id"}
+defaults = {tool = "meetjobs", action = "stage"}
+
+[families."Meeting transcription pipeline"]
+tools = ["meeting", "opus", "call", "meetcall", "callprompt", "transcribe", "timestamp.py", "transcribe_calls.py", "record"]
+
+[families.Music]
+tools = ["music-tool", "play-music", "musictag.py", "phonemusic", "lastsong"]
+urls = ['tools\.s-anand\.net/music|localhost:8000/music']
+phone_app = true
+
+[families.Blog]
+urls = ['s-anand\.net/(blog|calvin|$)']
+
+[families.Chats]
+tools = ["Chats"]
+urls = ['ts\.net(:8443)?/(chats|app)']
+phone_app = true
+
+[families.Swipe]
+tools = ["Swipe"]
+urls = ['ts\.net(:8443)?/swipe']
+phone_app = true
+
+[families."Talks site"]
+urls = ['talks\.s-anand\.net|sanand0\.github\.io/talks']
+
+[families."TDS network games"]
+urls = ['tds-network-games\.sanand\.workers\.dev']
+
+[families."GitHub Pages demos and stories"]
+urls = ['sanand0\.github\.io/(?!talks)']
+
+[families."Slide editor"]
+urls = ['tools\.s-anand\.net/slide|localhost:8000/slide']

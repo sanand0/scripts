@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sanand_observability as obs
 
 spec = importlib.util.spec_from_loader('callprompt_meetcall', SourceFileLoader('callprompt_meetcall', str(Path(__file__).with_name('meetcall'))))
 meetcall = importlib.util.module_from_spec(spec)
@@ -210,10 +212,12 @@ def main(
             return
         call.preflight_write(QUEUE)
         for index, (path, chosen) in enumerate(plans, 1):
-            meetcall.log(f'[{index}/{len(plans)}] {path.name} ← {chosen.name}')
-            prompt = meetcall.context_prompt(chosen.read_text(), 'callprompt')
-            if not (call.DEFAULT_OUTPUT_DIR / f'{path.stem}.md') in call.find_notes_with_transcript_content(call.DEFAULT_OUTPUT_DIR):
-                prepend(QUEUE, command(path, prompt))
+            with obs.meeting_stage(path.stem, 'callprompt', inputs=[str(path), str(chosen)],
+                                   outputs=[str(QUEUE)]):
+                meetcall.log(f'[{index}/{len(plans)}] {path.name} ← {chosen.name}')
+                prompt = meetcall.context_prompt(chosen.read_text(), 'callprompt')
+                if not (call.DEFAULT_OUTPUT_DIR / f'{path.stem}.md') in call.find_notes_with_transcript_content(call.DEFAULT_OUTPUT_DIR):
+                    prepend(QUEUE, command(path, prompt))
         meetcall.log(f'Queue saved: {QUEUE}')
     except subprocess.CalledProcessError as exc:
         raise typer.BadParameter(f'Luna failed: {exc.stderr or exc}') from exc

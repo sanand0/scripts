@@ -10,7 +10,7 @@ fastmcp := "3.4.7"
 verify: test
 
 # Run the complete test suite, failing on the first test module with an error.
-test: test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-call test-meetcall test-callprompt test-transcribe test-translate test-timestamp
+test: test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-usage test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-call test-meetcall test-meetjobs test-callprompt test-transcribe test-translate test-timestamp
 
 # Run the offline subscription usage adapters and widget tests.
 test-ai-usage:
@@ -46,11 +46,11 @@ test-wabackup:
 
 # Run the browsing history tests.
 test-browsing-history:
-    {{ pytest }} --with typer pytest -q tests/test_browsing_history.py
+    {{ pytest }} --with typer pytest -q tests/test_browsing_history.py tests/test_activities.py
 
 # Run the Fish function/script usage tests.
 test-fish-usage:
-    {{ pytest }} pytest -q tests/test_fish_usage.py
+    {{ pytest }} pytest -q tests/test_fish_usage.py tests/test_fish_logging.py
 
 [private]
 playwright-install:
@@ -87,6 +87,10 @@ test-daily-activities:
 # Run the servicestatus journal parsing and persistence tests.
 test-servicestatus:
     {{ pytest }} --with typer pytest -q tests/test_servicestatus.py
+
+# Run the usage archive, Google Tasks snapshot, and music event merge tests.
+test-usage:
+    {{ pytest }} --with typer pytest -q tests/test_usage.py
 
 # Rebuild the local cross-source context index.
 context-rebuild:
@@ -167,6 +171,10 @@ test-translate:
 # Run calendar meeting ingestion contracts without Google or model requests.
 test-meetcall:
     {{ pytest }} --with typer --with dateparser --with google-genai --with python-dotenv --with pyyaml pytest -q tests/test_meetcall.py
+
+# Run meeting job reporting, attempt tracking, and backfill tests.
+test-meetjobs:
+    {{ pytest }} --with typer pytest -q tests/test_meetjobs.py
 
 # Run caption matching and safe transcription queue contracts without model requests.
 test-callprompt:

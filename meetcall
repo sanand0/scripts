@@ -51,6 +51,8 @@ from typing import Annotated
 
 import dateparser
 import typer
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sanand_observability as obs
 
 spec = importlib.util.spec_from_loader('meetcall_call', SourceFileLoader('meetcall_call', str(Path(__file__).with_name('call'))))
 call = importlib.util.module_from_spec(spec)
@@ -514,21 +516,25 @@ def scaffold_note(note: Path, title: str, prompt: str | None = None) -> None:
 
 def process_meeting(event: dict, input_dir: Path, out_dir: Path, dry_run: bool, chat_file: Path | None = None, local_chat: str = '', transcript_file: Path | None = None, local_transcript: str = '', *, keep: bool = False) -> None:
     note = note_path(event, out_dir)
-    if dry_run or os.name != 'posix':
+    if dry_run:
         return transcribe_meeting(event, input_dir, out_dir, note, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
+    with obs.meeting_stage(note.stem, 'meetcall', inputs=[event.get('id', '')],
+                           outputs=[str(note)], calendar_event_id=event.get('id')):
+        if os.name != 'posix':
+            return transcribe_meeting(event, input_dir, out_dir, note, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
 
-    import fcntl
+        import fcntl
 
-    # Lock the destination, so manual and palette jobs can coexist on different notes.
-    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'sanand-scripts/meetcall/locks'
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(note.resolve())).hexdigest()
-    with (cache/key).open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError(f'Already transcribing {note.name} in another terminal.') from None
-        return transcribe_meeting(event, input_dir, out_dir, note, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
+        # Lock the destination, so manual and palette jobs can coexist on different notes.
+        cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'sanand-scripts/meetcall/locks'
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = hashlib.sha256(os.fsencode(note.resolve())).hexdigest()
+        with (cache/key).open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError(f'Already transcribing {note.name} in another terminal.') from None
+            return transcribe_meeting(event, input_dir, out_dir, note, dry_run, chat_file, local_chat, transcript_file, local_transcript, keep=keep)
 
 
 def transcribe_meeting(event: dict, input_dir: Path, out_dir: Path, note: Path, dry_run: bool, chat_file: Path | None, local_chat: str, transcript_file: Path | None, local_transcript: str, *, keep: bool) -> None:

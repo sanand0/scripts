@@ -26,6 +26,33 @@ Ubuntu Desktop 24.04 Setup:
   - Skip Ubuntu Pro
   - Yes, share system data with the Ubuntu team
 
+## Android app usage archive
+
+With the authorized phone connected over USB, save its ADB serial locally and
+enable the user timer. The timer checks every three hours and syncs only
+`app_usage`. A full `phonesync` is still run manually. The archive's existing
+writer lock prevents the two runs from overlapping.
+
+```bash
+install -d -m 700 ~/.config/sanand-scripts
+(umask 077; printf 'ANDROID_SERIAL=%s\n' "$(adb get-serialno)" > ~/.config/sanand-scripts/phonesync.env)
+systemctl --user link ~/code/scripts/services/phonesync-usage.{service,timer}
+systemctl --user enable --now phonesync-usage.timer
+```
+
+For an immediate run on USB attach, create a local
+`/etc/udev/rules.d/80-phonesync-usage.rules` as root. Substitute the same serial
+locally and reload with `sudo udevadm control --reload`. The rule takes effect on
+the next attach. [systemd device units](https://www.freedesktop.org/software/systemd/man/latest/systemd.device.html)
+
+```udev
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{serial}=="LOCAL_SERIAL", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="phonesync-usage.service"
+```
+
+`journalctl --user -u phonesync-usage.service` shows each attempt.
+`servicestatus --name usage` shows phone-event freshness from the daily usage index.
+It warns at six days and shows red at eight.
+
 ## Storage
 
 Where I store and back-up stuff.

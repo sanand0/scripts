@@ -14,6 +14,7 @@ Examples:
 """
 
 from collections import Counter
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -111,6 +112,53 @@ def merge_history(local: Path, phone: Path | None) -> tuple[int, int, bytes]:
     return laptop_added, phone_added, content.encode()
 
 
+def merge_events(local: Path, phone: Path | None) -> tuple[int, int, bytes]:
+    """Merge immutable music events, ordered by instant across devices."""
+    laptop = local.read_text(encoding="utf-8") if local.exists() else ""
+    mobile = run_gio("cat", str(phone), capture=True) if phone else ""
+
+    def events(text: str) -> dict:
+        rows = {}
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"]:
+                raise ValueError("Music event is missing its id")
+            if rows.setdefault(event["id"], event) != event:
+                raise ValueError("Conflicting records use the same music event id")
+        return rows
+
+    left, right = events(laptop), events(mobile)
+    if any(left[id_] != right[id_] for id_ in left.keys() & right.keys()):
+        raise ValueError("Conflicting records use the same music event id")
+
+    def order(row: dict) -> tuple[datetime, str]:
+        seen = datetime.fromisoformat(row.get("time") or row.get("timestamp") or "")
+        if seen.tzinfo is None:
+            raise ValueError("Music event time needs a UTC offset")
+        return seen, row["id"]
+
+    merged = sorted((left | right).values(), key=order)
+    content = "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in merged)
+    return len(left.keys() - right.keys()), len(right.keys() - left.keys()), content.encode()
+
+
+def publish_metadata(local: Path, remote: Path, content: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=local.parent, prefix=f".{local.name}.", delete=False) as temp:
+        temporary = Path(temp.name)
+        temp.write(content)
+    try:
+        temporary.replace(local)
+    finally:
+        temporary.unlink(missing_ok=True)
+    with tempfile.NamedTemporaryFile() as merged_file:
+        merged_file.write(content)
+        merged_file.flush()
+        typer.echo(f"Writing merged {local.name}", err=True)
+        run_gio("copy", "-T", merged_file.name, str(remote))
+
+
 @app.command()
 def path() -> None:
     """Print the mounted phone Music folder path."""
@@ -125,7 +173,7 @@ def path() -> None:
 def sync(
     delete: bool = typer.Option(False, "--delete", help="Delete extra phone MP3s after syncing."),
 ) -> None:
-    """Sync top-level MP3s, M3U playlists, musicdump.csv, and music-history.tsv."""
+    """Sync MP3s, playlists, musicdump.csv, and music history and events."""
     try:
         if not MUSIC.is_dir():
             raise RuntimeError(f"Music folder is unavailable: {MUSIC}")
@@ -196,18 +244,15 @@ def sync(
             local_history,
             folder / local_history.name if local_history.name in remote else None,
         )
-        with tempfile.NamedTemporaryFile(dir=MUSIC, prefix=".music-history.tsv.", delete=False) as temp:
-            local_temp = Path(temp.name)
-            temp.write(merged_bytes)
-        try:
-            local_temp.replace(local_history)
-        finally:
-            local_temp.unlink(missing_ok=True)
-        with tempfile.NamedTemporaryFile() as merged_file:
-            merged_file.write(merged_bytes)
-            merged_file.flush()
-            typer.echo("Writing merged music-history.tsv", err=True)
-            run_gio("copy", "-T", merged_file.name, str(folder / local_history.name))
+        publish_metadata(local_history, folder / local_history.name, merged_bytes)
+
+        local_events = MUSIC / "music-events.jsonl"
+        phone_events = folder / local_events.name if local_events.name in remote else None
+        if local_events.exists() or phone_events:
+            laptop_events, phone_events_added, event_bytes = merge_events(local_events, phone_events)
+            if laptop_events or phone_events_added:
+                publish_metadata(local_events, folder / local_events.name, event_bytes)
+            typer.echo(f"Events merged: {laptop_events} from laptop, {phone_events_added} from phone")
 
         if delete:
             for name in extras:

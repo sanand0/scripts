@@ -212,6 +212,19 @@ copies in `tool-calls-YYYY-MM.jsonl`. Bash and transfer details use
 Months follow each record's UTC timestamp. Logs live under
 `~/.local/share/sanand-scripts/mcpserver/`. Historical Markdown migrated to JSONL
 retains its original text in `legacy_markdown` and filename in `legacy_source`.
+Tool calls accept an optional `purpose` line describing the task in the user's
+terms. It is recorded alongside every `tool_call`, including calls that omit a
+purpose. The server records MCP client name/version, session IDs, and any `X-Client-ID`,
+`X-Conversation-ID`, or `OpenAI-Conversation-ID` headers it receives. The
+current tunnel/plugin may not provide a conversation ID, so those fields can be
+absent.
+
+Run `uv run ~/code/scripts/mcpserver.py report --month YYYY-MM` for script call
+counts and error rates plus the most common purposes. The report compresses
+closed monthly JSONL logs as `.jsonl.gz`; read these with `gzip -cd FILE` or
+`zcat FILE`. The running server writes only the current month's uncompressed
+files.
+
 Restart a running server after updating it to load the new logging behavior.
 
 ### 7. Create the ChatGPT plugin

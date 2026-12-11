@@ -40,6 +40,13 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 import typer
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import sanand_observability as obs
+except ModuleNotFoundError:
+    from contextlib import nullcontext
+
+    obs = None
 
 DEFAULT_INPUT_DIR = Path("/home/sanand/Documents/calls")
 DEFAULT_OUTPUT_DIR = Path("/home/sanand/Dropbox/notes/transcripts")
@@ -1658,17 +1665,20 @@ def main(
     failed_audio: list[str] = []
     for audio_arg, audio_path in zip(audio, resolved):
         try:
-            process_audio(
-                str(audio_path),
-                user_prompt=user_prompt,
-                force=force,
-                patch=patch,
-                model=model,
-                chunk_minutes=chunk_minutes,
-                out_dir=out_dir,
-                system_prompt_file=system_prompt_file,
-                dry_run=dry_run,
-            )
+            stage = obs.meeting_stage(audio_path.stem, "call", inputs=[str(audio_path)],
+                                      outputs=[str(out_dir / f"{audio_path.stem}.md")]) if obs else nullcontext()
+            with stage:
+                process_audio(
+                    str(audio_path),
+                    user_prompt=user_prompt,
+                    force=force,
+                    patch=patch,
+                    model=model,
+                    chunk_minutes=chunk_minutes,
+                    out_dir=out_dir,
+                    system_prompt_file=system_prompt_file,
+                    dry_run=dry_run,
+                )
         except typer.Exit:
             raise
         except Exception as exc:

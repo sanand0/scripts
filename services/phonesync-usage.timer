@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for an ADB-connected phone every three hours
+
+[Timer]
+OnCalendar=*-*-* 00/3:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -14,8 +14,9 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from fish_events import first_logged_at, iter_logged_events
 
 args = [arg for arg in sys.argv[1:] if arg != "--all"]
 if len(args) > 1 or (args and not args[0].isdigit()):
@@ -126,14 +127,25 @@ def invoked_names(words: list[str]) -> Iterator[str]:
 
 
 uses, last, cutoff, command = Counter(), {}, time.time() - days * 86400, ""
-for line in history.open(errors="replace"):
-    if line.startswith("- cmd: "):
-        command = line[7:].rstrip()
-    elif line.startswith("  when: ") and (when := int(line[8:])) >= cutoff:
-        for words in command_groups(command):
-            for name in set(invoked_names(words)):
-                uses[name] += 1
-                last[name] = max(last.get(name, 0), when)
+start = datetime.fromtimestamp(cutoff, UTC).astimezone()
+end = datetime.now().astimezone() + timedelta(seconds=1)
+first_log = first_logged_at(home)
+for event in iter_logged_events(start, end, home):
+    when = int(event["_when"].timestamp())
+    for words in command_groups(event["command"]):
+        for name in set(invoked_names(words)):
+            uses[name] += 1
+            last[name] = max(last.get(name, 0), when)
+
+if history.exists():
+    for line in history.open(errors="replace"):
+        if line.startswith("- cmd: "):
+            command = line[7:].rstrip()
+        elif line.startswith("  when: ") and (when := int(line[8:])) >= cutoff and (first_log is None or when < first_log.timestamp()):
+            for words in command_groups(command):
+                for name in set(invoked_names(words)):
+                    uses[name] += 1
+                    last[name] = max(last.get(name, 0), when)
 print("uses\tlast\tkind\tname")
 for name in sorted(functions | scripts, key=lambda value: (-uses[value], value)):
     stamp = (
