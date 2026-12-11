@@ -11,17 +11,50 @@ usb_attached() {
   return 1
 }
 
+adb_state() {
+  local devices
+  devices="$(timeout 10 adb devices)" || return 1
+  awk -v serial="$ANDROID_SERIAL" '$1 == serial { print $2; exit }' <<< "$devices"
+}
+
 if [[ -z "${ANDROID_SERIAL:-}" ]]; then
-  log 'skip app-usage: configure ANDROID_SERIAL in ~/.config/sanand-scripts/phonesync.env'
+  log 'skip app-usage: ANDROID_SERIAL is unset. Configure it in ~/.config/sanand-scripts/phonesync.env.'
   exit 0
 fi
-if ! state="$(timeout 10 adb -s "$ANDROID_SERIAL" get-state 2>/dev/null)" || [[ "$state" != device ]]; then
-  # udev can start this unit before adbd has finished enumerating the USB device.
-  if ! usb_attached || ! timeout 15 adb -s "$ANDROID_SERIAL" wait-for-usb-device >/dev/null 2>&1; then
-    log 'skip app-usage: phone unavailable or unauthorized'
+
+state="$(adb_state)" || state=probe-failed
+if [[ "$state" != device ]]; then
+  if usb_attached; then
+    # udev can start this unit before adbd has finished enumerating the USB device.
+    if timeout 15 adb -s "$ANDROID_SERIAL" wait-for-usb-device >/dev/null 2>&1; then
+      state=device
+    else
+      state="$(adb_state)" || state=probe-failed
+    fi
+  elif [[ -z "$state" ]]; then
+    log 'idle app-usage: configured phone is not visible over USB. No action while unplugged. If connected, check the data cable, USB debugging, and ANDROID_SERIAL.'
     exit 0
   fi
 fi
+
+case "$state" in
+  device) ;;
+  unauthorized)
+    log 'skip app-usage: ADB authorization required. Unlock the phone and approve the USB debugging prompt.'
+    exit 0 ;;
+  offline)
+    log 'skip app-usage: ADB reports the phone is offline. Unlock it, reconnect USB, and check adb devices.'
+    exit 0 ;;
+  no)
+    log 'skip app-usage: ADB reports insufficient USB permissions. Check the Linux ADB udev rules and reconnect the phone.'
+    exit 0 ;;
+  probe-failed)
+    log 'skip app-usage: ADB device check failed. Run adb devices to diagnose it, then reconnect the phone.'
+    exit 0 ;;
+  *)
+    log 'skip app-usage: the configured phone was visible over USB but ADB did not become ready. Check that USB debugging is enabled, reconnect the phone, and run adb devices.'
+    exit 0 ;;
+esac
 
 log 'start app-usage'
 scripts_dir=$(dirname "$(realpath "$0")")/..

@@ -68,6 +68,7 @@ SKIP_DIRS=(
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
+source "$(dirname "$(realpath "$0")")/network-backoff.sh"
 
 remote_drive=Anand@plutonium:/cygdrive/c
 
@@ -135,38 +136,14 @@ trap 'error="line=$LINENO exit=$? command=$BASH_COMMAND"' ERR
 
 log '🟢' "START mode=$mode targets=C:/$DOCUMENTS_DIR/,C:/$GRAPHENE_ARCHIVE/,C:/code/,C:/r2/,C:/Music/ policy=update-no-delete"
 
-network_metering() {
-  local dev kind connection metered state=unknown
-  while IFS=: read -r dev kind connection; do
-    [[ "$connection" == connected* && ( "$kind" == wifi || "$kind" == ethernet ) ]] || continue
-    metered="$(nmcli -g GENERAL.METERED device show "$dev" 2>/dev/null)" || continue
-    case "$metered" in
-      yes*) state=metered; break ;;
-      no*) state=unmetered ;;
-    esac
-  done < <(nmcli -t -f DEVICE,TYPE,STATE device status)
-  printf '%s\n' "$state"
-}
+log_network_wait() { log '🟠' "$1"; }
 
 # The hourly timer can fire as Graphene wakes, before Wi-Fi reconnects.
-if [[ "${SYNC_DOCUMENTS_ALLOW_METERED:-0}" != 1 ]]; then
-  if ! command -v nmcli >/dev/null; then
-    log '🟠' "SKIP reason=nmcli-unavailable (override: SYNC_DOCUMENTS_ALLOW_METERED=1)"
-    status=skipped; exit 0
-  fi
-  metering="$(network_metering)"
-  if [[ "$metering" == unknown ]]; then
-    log '🟠' "WAIT reason=network-metering-unknown timeout=30s"
-    for (( attempt=0; attempt<6; attempt++ )); do
-      sleep 5
-      metering="$(network_metering)"
-      [[ "$metering" != unknown ]] && break
-    done
-  fi
-  if [[ "$metering" != unmetered ]]; then
-    log '🟠' "SKIP reason=${metering}-network (override: SYNC_DOCUMENTS_ALLOW_METERED=1)"
-    status=skipped; exit 0
-  fi
+if [[ "${SYNC_DOCUMENTS_ALLOW_METERED:-0}" != 1 ]] && ! wait_for_network unmetered log_network_wait; then
+  reason=$network_status
+  [[ "$reason" == nmcli-unavailable ]] || reason="$reason-network"
+  log '🟠' "SKIP reason=$reason (override: SYNC_DOCUMENTS_ALLOW_METERED=1)"
+  status=skipped; exit 0
 fi
 
 # All listed sources must exist; avoid silently incomplete backups.

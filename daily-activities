@@ -153,45 +153,12 @@ expose_service_environment() {
   fi
 }
 
-is_unmetered_connection() {
-  local found=0 device type state metered
-
-  if [[ "${DAILY_ACTIVITIES_ALLOW_METERED:-}" == "1" ]]; then
-    log "metered-network check overridden by DAILY_ACTIVITIES_ALLOW_METERED=1"
-    return 0
-  fi
-
-  if ! command -v nmcli >/dev/null; then
-    log "nmcli not found; treating network as metered/unknown"
-    return 1
-  fi
-
-  while IFS=: read -r device type state; do
-    [[ "$state" == connected* ]] || continue
-    [[ "$type" == "wifi" || "$type" == "ethernet" ]] || continue
-    found=1
-    metered="$(nmcli -g GENERAL.METERED device show "$device" 2>/dev/null | head -n 1)"
-    log "network $device ($type) metered=$metered"
-    case "$metered" in
-      yes*) return 1 ;;
-      no*) return 0 ;;
-    esac
-  done < <(nmcli -t -f DEVICE,TYPE,STATE device status)
-
-  if [[ "$found" -eq 0 ]]; then
-    log "no connected wifi/ethernet device found; treating network as metered/unknown"
-  else
-    log "connected network metered status is unknown"
-  fi
-  return 1
-}
-
 run_unmetered_job() {
   local name="$1"
   shift
 
-  if ! is_unmetered_connection; then
-    log "skip $name: metered or unknown connection"
+  if [[ "${DAILY_ACTIVITIES_ALLOW_METERED:-}" != 1 ]] && ! wait_for_network unmetered log; then
+    log "skip $name: network status $network_status. Connect to unmetered Wi-Fi or Ethernet."
     return 0
   fi
   run_job "$name" "$@"
@@ -262,6 +229,13 @@ elif [[ -n "${DAILY_ACTIVITIES_TEST_JOBS:-}" ]]; then
   run_job "test-fail" false || failures=$((failures + 1))
   run_job "test-ok" true || failures=$((failures + 1))
 else
+  source "$(dirname "$(realpath "$0")")/services/network-backoff.sh" || exit 1
+  if ! wait_for_network link log; then
+    log "network status $network_status at startup. Continuing with scheduled jobs."
+  fi
+  if [[ "${DAILY_ACTIVITIES_ALLOW_METERED:-}" == 1 ]]; then
+    log "metered-network check overridden by DAILY_ACTIVITIES_ALLOW_METERED=1"
+  fi
   run_job "google-tasks-snapshot" "$UV" run --script /home/sanand/code/scripts/googletasks --snapshot || failures=$((failures + 1))
   run_job "file-index" refresh_file_index || failures=$((failures + 1))
   run_job "activities" "$UV" run /home/sanand/code/scripts/activities.py || failures=$((failures + 1))

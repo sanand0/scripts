@@ -47,6 +47,30 @@ def test_active_timer_with_first_run_ahead_is_not_overdue(monkeypatch):
     assert ss.discover()[1]["phonesync-usage.service"] == 3 / 24
 
 
+def test_disconnected_phone_is_journal_only():
+    runs = ss.parse_invocation("phonesync-usage", "phonesync-usage.sh", records(
+        "phonesync-usage: idle app-usage: configured phone is not visible over USB",
+    ))
+    assert runs == []
+    runs = ss.parse_invocation("phonesync-usage", "phonesync-usage.sh", records(
+        "phonesync-usage: skip app-usage: ADB authorization required. Unlock the phone.",
+    ))
+    assert by_job(runs) == {
+        "app-usage": ("warn", "skipped: ADB authorization required. Unlock the phone."),
+    }
+
+
+def test_plutonium_network_wait_does_not_mask_later_error():
+    message = "ERROR NTFS-compatibility Unsafe Windows name: example?.docx"
+    runs = ss.parse_invocation("sync-plutonium", "sync-plutonium.sh", records(
+        "WAIT reason=network-metering-unknown timeout=30s",
+        message,
+        "END status=failed mode=apply",
+        result="failed",
+    ))
+    assert by_job(runs) == {"sync-plutonium.sh": ("fail", message)}
+
+
 def test_wrapper_jobs_are_discovered_without_configuration():
     runs = ss.parse_invocation("daily-activities", "daily-activities", records(
         "2026-11-18T01:30:00+08:00 daily-activities: start brand-new-job: uv run new.py",

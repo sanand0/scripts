@@ -1,5 +1,25 @@
 # services
 
+## Review servicestatus error messages, 11 Dec 2026
+
+<!--
+cd ~/code/scripts/
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+I checked `servicestatus --all --days 10`.
+
+I see this error: `phonesync-usage app-usage skipped: phone unavailable or unauthorized` a few times. What are possible causes for this? Do we need this? I mean, if the phone is not available or authorized, is there a specific reason I should know about it and is there an action I should take because of that?
+
+I also see: `sync-plutonium sync-plutonium.sh WAIT reason=network-metering-unknown timeout=30s`. Why does this happen? What can I do about it?
+
+---
+
+Proceed with your suggestion for phonesync-usage. Make sure the log clearly says what happened and what to do.
+For sync-plutonium and other network checks in daily-activities, let's use exponential backoff: 1s, 2s, 4s, ... 512s to look for a network.
+
+<!-- codex resume 01a2651b-6d29-7e43-8509-5f2d241112a2 -->
+
 ## Sync additional directories, 06 Dec 2026
 
 <!--

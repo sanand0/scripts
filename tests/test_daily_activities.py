@@ -51,3 +51,43 @@ def test_backup_precedes_context_rebuild(name):
 def test_scheduled_summarizers_use_chatgpt_provider_default(content_set):
     line = next(line for line in WRAPPER.splitlines() if f'run_job "summarize-{content_set}"' in line)
     assert f"summarize.py {content_set} --provider chatgpt ||" in line
+
+
+@pytest.mark.parametrize(
+    "recover_after, metering, expected_delays, expected_status",
+    [
+        (0, "no (guessed)", [], "unmetered"),
+        (3, "no", [1, 2, 4], "unmetered"),
+        (0, "yes", [], "metered"),
+        (11, "no", [1, 2, 4, 8, 16, 32, 64, 128, 256, 512], "unknown"),
+    ],
+)
+def test_network_backoff(recover_after, metering, expected_delays, expected_status):
+    result = subprocess.run(
+        ["bash", "-s", "--", str(ROOT / "services/network-backoff.sh"), str(recover_after), metering],
+        input="""
+source "$1"
+sleeps=0
+recover_after=$2
+metering=$3
+nmcli() {
+  ((sleeps >= recover_after)) || return 0
+  if [[ "$*" == *"device status" ]]; then
+    echo 'wlan0:wifi:connected'
+  else
+    echo "$metering"
+  fi
+}
+sleep() { echo "$1"; sleeps=$((sleeps + 1)); }
+log() { :; }
+wait_for_network unmetered log || :
+echo "$network_status"
+if [[ "$network_status" == unknown ]]; then
+  wait_for_network link log || :
+fi
+""",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [*map(str, expected_delays), expected_status]

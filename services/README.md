@@ -27,6 +27,10 @@ standalone services, and can run a health check.
   - `rsync` backup to `hetzner:/home/`, only on an unmetered connection.
   - `rclone bisync` for `~/r2/files`, `~/r2/private`, and `~/r2/redirect`,
     only on an unmetered connection.
+- `phonesync-usage.*` archives Android usage and Music events on USB attach
+  and every three hours while ADB is ready. Read connection diagnostics with
+  `journalctl --user -u phonesync-usage.service`. The `usage phone` row in
+  `servicestatus` tracks freshness.
 - `cli-proxy-api.service` runs the local model gateway via the mise shim.
 - `trending-repo-weekly.*`: updates trending GitHub repos on Sunday mornings.
 - `vlc-history.service`: follows VLC over MPRIS using `playerctl` and appends one
@@ -98,8 +102,12 @@ Logs: `~/.cache/sanand-scripts/sync-plutonium/run.log`
 Logs: `journalctl --user -u sync-plutonium.service`
 Failure logs use the shared `timer-failure-notify@.service`.
 
-Only unmetered connections are used by default (same as daily-activities);
-set `SYNC_DOCUMENTS_ALLOW_METERED=1` for an intentional one-off override.
+Plutonium sync and daily-activities' bandwidth-heavy backups use unmetered
+Wi-Fi or Ethernet by default. When network readiness is unknown, they check
+immediately and retry after 1, 2, 4, …, 512 seconds. Daily-activities shares
+the retry budget across startup and its backup jobs. A known metered link
+skips the unmetered jobs immediately. Set `SYNC_DOCUMENTS_ALLOW_METERED=1`
+for an intentional one-off Plutonium override.
 
 ## VLC Playback History
 
@@ -272,6 +280,8 @@ they follow these log conventions (see `daily-activities` and `sync-plutonium.sh
   `<ISO time> <tag>: failed <job> exit=N ...`, or `<ISO time> <tag>: skip <job>: <reason>`.
   Print the job's own errors between `start` and its result. A successful job
   can emit `warning[<job>]: <message>` to surface a warning.
+- `<ISO time> <tag>: idle <job>: <reason>` records an expected no-op in the
+  journal.
 - Per run (optional): `END status=ok|failed|skipped` and `SKIP reason=<reason>`.
 - Print a specific error line (`ERROR ...`, `error: ...`, an exception) - it is
   what `servicestatus` shows. Network/DNS/metered failures are shown as 🟡.
