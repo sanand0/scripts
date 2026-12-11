@@ -29,6 +29,11 @@ scripts_dir=$(dirname "$(realpath "$0")")/..
 status=$?
 if ((status == 0)); then
   log 'ok app-usage'
+  # Music events use a separate one-way archive; never sync audio in this timer.
+  if ! "${PHONESYNC_UV:-uv}" run --script "$scripts_dir/phonemusic" events --serial "$ANDROID_SERIAL"; then
+    log 'failed music-event archive'
+    status=1
+  fi
 else
   log "failed app-usage exit=$status"
 fi

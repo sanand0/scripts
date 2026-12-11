@@ -28,7 +28,7 @@ defaults = {device = "unknown", action = "play"}
 
 [sources.music-events]
 format = "jsonl"
-path = "~/Music/music-events.jsonl"
+path = ["~/Music/music-events.jsonl", "~/Music/music-events/*.jsonl", "~/Music/music-events/phone/*.jsonl"]
 # Playback telemetry depends on the installed Music release and device sync.
 fields = {time = "time|timestamp", device = "device", action = "event|type|action", target = "track|query", result = "status|cause", duration_ms = "duration_ms|ms_from_request|ms_to_ready|ms", job = "request_event_id|search_event_id", source_id = "id"}
 defaults = {tool = "music-tool"}

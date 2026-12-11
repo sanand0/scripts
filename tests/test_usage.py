@@ -136,3 +136,59 @@ def test_music_event_merge_uses_instants_and_ids(tmp_path, monkeypatch):
     left, right, content = music.merge_events(path, tmp_path / "phone")
     assert (left, right) == (1, 1)
     assert [row["id"] for row in map(json.loads, content.splitlines())] == ["laptop", "phone", "same"]
+
+
+def test_phone_usage_excludes_background_activity():
+    config = tomllib.loads(usage.DEFAULT_CONFIG.read_text())
+    with sqlite3.connect(":memory:") as db:
+        db.executescript(usage.SCHEMA)
+        rows = [
+            {"time": "2026-12-10T01:00:00Z", "tool": "background", "action": "STANDBY_BUCKET_CHANGED"},
+            {"time": "2026-12-10T01:00:01Z", "tool": "foreground", "action": "ACTIVITY_RESUMED"},
+            {"time": "2026-12-11T01:00:00Z", "tool": "foreground", "action": "NOTIFICATION_SEEN"},
+        ]
+        db.executemany(usage.INSERT, usage.normalized(
+            [{**row, "source_id": str(i), "device": "phone"} for i, row in enumerate(rows)],
+            "phone", "fixture", config))
+        tools = list(usage.tool_rows(db, config, 2, date(2026, 12, 11)))
+        assert {row["family"] for row in tools} == {"foreground"}
+        assert all(row["days_used"] == 1 for row in tools)
+        assert db.execute("SELECT count(*) FROM events").fetchone()[0] == 3
+
+
+def test_music_event_phone_archive_is_one_way_and_replayable(tmp_path, monkeypatch):
+    music = load_script("phonemusic")
+    monkeypatch.setattr(music, "MUSIC", tmp_path)
+    name = "2026-12-11-batch.jsonl"
+    empty = "2026-12-11-empty.jsonl"
+    calls = []
+    old = json.dumps({"id": "old", "time": "2026-12-10T01:00:00Z"}) + "\n"
+    new = json.dumps({"id": "new", "time": "2026-12-11T01:00:00Z"}) + "\n"
+
+    def adb(command, **kwargs):
+        from types import SimpleNamespace
+        calls.append(command)
+        if command[3] == "shell":
+            output = "yes\n" if "-f" in command else f"{name}\n{empty}\n"
+        elif command[-1].endswith("music-events.jsonl"):
+            output = old
+        elif command[-1].endswith(name):
+            output = new
+        else:
+            output = ""
+        return SimpleNamespace(stdout=output)
+
+    monkeypatch.setattr(music.subprocess, "run", adb)
+    music.collect_events("device")
+    assert json.loads((tmp_path / "music-events.jsonl").read_text()) == json.loads(old)
+    assert (tmp_path / "music-events" / "phone" / name).read_text() == new
+    assert not (tmp_path / "music-events" / "phone" / empty).exists()
+    calls.clear()
+    music.collect_events("device")
+    assert not any(call[-1].endswith(name) for call in calls)
+    config = tomllib.loads(usage.DEFAULT_CONFIG.read_text())
+    config["sources"] = {"music-events": {**config["sources"]["music-events"],
+        "path": [str(tmp_path / "music-events.jsonl"), str(tmp_path / "music-events/phone/*.jsonl")]}}
+    with sqlite3.connect(":memory:") as db:
+        assert usage.build_index(db, config, False) == 2
+        assert usage.build_index(db, config, False) == 2

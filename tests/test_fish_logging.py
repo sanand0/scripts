@@ -39,7 +39,7 @@ def test_fresh_shell_logs_failures_pipeline_and_redacts_secrets(tmp_path: Path) 
     logger.write_text(LOGGER)
     commands = tmp_path / "commands.fish"
     commands.write_text(
-        f"source {logger}\nfalse\nfalse | true\n"
+        f"source {logger}\ncd {tmp_path}\ncd /\nfalse\nfalse | true\n"
         "API_TOKEN='hidden value' true\nAPI_TOKEN=\"aa\\\"bb\" true\n"
         "secret hidden | true\ntrue | secret hidden\n echo hidden-spaced\nexit 0\n"
     )
@@ -65,6 +65,9 @@ def test_fresh_shell_logs_failures_pipeline_and_redacts_secrets(tmp_path: Path) 
     failed = next(event for event in events if event["command"] == "false")
     pipeline = next(event for event in events if event["command"] == "false | true")
     redacted = [event for event in events if event["command"] == "API_TOKEN=[redacted] true"]
+    changed = next(event for event in events if event["command"] == "cd /")
+    assert changed["cwd"] == str(tmp_path) and changed["cwd_after"] == "/"
+    assert failed["cwd"] == "/"
     assert failed["status"] == 1
     assert pipeline["status"] == 0 and pipeline["pipestatus"] == [1, 0]
     assert len(redacted) == 2

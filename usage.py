@@ -101,8 +101,8 @@ def value_at(row: dict | list, keys: str):
 def files_for(spec: dict) -> dict[str, tuple[Path, str]]:
     if spec["format"] == "servicestatus":
         return {"journal": (HERE / "servicestatus", datetime.now(UTC).date().isoformat())}
-    pattern = expand(spec["path"])
-    paths = sorted(Path(p) for p in glob(pattern))
+    patterns = spec["path"] if isinstance(spec["path"], list) else [spec["path"]]
+    paths = sorted({Path(p) for pattern in patterns for p in glob(expand(pattern))})
     if spec["format"] == "agentlog":
         return {
             str(root): (root, hashlib.sha256(repr([
@@ -362,6 +362,7 @@ def tool_rows(db: sqlite3.Connection, config: dict, days: int, until: date) -> I
     for day, actor, device, tool, target, source in db.execute("""
         SELECT day, actor, device, tool, target, source FROM events
         WHERE day BETWEEN ? AND ? AND source != 'phone-edge'
+          AND (source != 'phone' OR action = 'ACTIVITY_RESUMED')
     """, (first.isoformat(), until.isoformat())):
         family = by_tool.get(tool, tool)
         if source == "browser":

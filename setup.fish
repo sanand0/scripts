@@ -118,6 +118,10 @@ function __sanand_json_string --argument-names value
     printf '"%s"' "$value"
 end
 
+function __sanand_capture_cwd --on-event fish_preexec
+    set -g __sanand_fish_cwd "$PWD"
+end
+
 function __sanand_log_command --on-event fish_postexec
     set -l status_code $status
     set -l pipeline_status $pipestatus
@@ -141,7 +145,8 @@ function __sanand_log_command --on-event fish_postexec
     if set -q CMD_DURATION
         set duration_ms $CMD_DURATION
     end
-    set -l json_cwd (__sanand_json_string "$PWD")
+    set -l json_cwd (__sanand_json_string "$__sanand_fish_cwd")
+    set -l json_cwd_after (__sanand_json_string "$PWD")
     set -l json_command (__sanand_json_string "$command")
     test -d "$directory"; or return
     test -w "$directory"; or return
@@ -154,8 +159,8 @@ function __sanand_log_command --on-event fish_postexec
         umask $old_umask
     end
     begin
-        printf '{"time":"%s","duration_ms":%s,"status":%s,"pipestatus":[%s],"cwd":%s,"command":%s,"host":"%s","session":"%s","terminal":"%s"}\n' \
-            "$time" "$duration_ms" "$status_code" "$pipeline_json" "$json_cwd" "$json_command" \
+        printf '{"time":"%s","duration_ms":%s,"status":%s,"pipestatus":[%s],"cwd":%s,"cwd_after":%s,"command":%s,"host":"%s","session":"%s","terminal":"%s"}\n' \
+            "$time" "$duration_ms" "$status_code" "$pipeline_json" "$json_cwd" "$json_cwd_after" "$json_command" \
             "$__sanand_fish_host" "$__sanand_fish_session" "$terminal" >> "$file"
     end >/dev/null 2>&1
 end

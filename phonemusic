@@ -18,6 +18,7 @@ from datetime import datetime
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -117,6 +118,10 @@ def merge_events(local: Path, phone: Path | None) -> tuple[int, int, bytes]:
     laptop = local.read_text(encoding="utf-8") if local.exists() else ""
     mobile = run_gio("cat", str(phone), capture=True) if phone else ""
 
+    return merge_event_text(laptop, mobile)
+
+
+def merge_event_text(laptop: str, mobile: str) -> tuple[int, int, bytes]:
     def events(text: str) -> dict:
         rows = {}
         for line in text.splitlines():
@@ -144,19 +149,62 @@ def merge_events(local: Path, phone: Path | None) -> tuple[int, int, bytes]:
     return len(left.keys() - right.keys()), len(right.keys() - left.keys()), content.encode()
 
 
-def publish_metadata(local: Path, remote: Path, content: bytes) -> None:
-    with tempfile.NamedTemporaryFile(dir=local.parent, prefix=f".{local.name}.", delete=False) as temp:
+def atomic_write(path: Path, content: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temp:
         temporary = Path(temp.name)
         temp.write(content)
     try:
-        temporary.replace(local)
+        temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def publish_metadata(local: Path, remote: Path, content: bytes) -> None:
+    atomic_write(local, content)
     with tempfile.NamedTemporaryFile() as merged_file:
         merged_file.write(content)
         merged_file.flush()
         typer.echo(f"Writing merged {local.name}", err=True)
         run_gio("copy", "-T", merged_file.name, str(remote))
+
+
+@app.command("events")
+def collect_events(serial: str = typer.Option(..., help="ADB device serial.")) -> None:
+    """Archive phone Music logs without writing to the phone or syncing songs."""
+    def adb(*args: str) -> str:
+        return subprocess.run(
+            ["adb", "-s", serial, *args], check=True, capture_output=True, text=True,
+        ).stdout
+
+    folder = "/sdcard/Music"
+    archive = MUSIC / "music-events" / "phone"
+    archive.mkdir(parents=True, exist_ok=True)
+    # Legacy v1 journal: merge by event ID locally; do not rewrite the phone.
+    if adb("shell", "if", "[", "-f", folder + "/music-events.jsonl", "];", "then", "echo", "yes;", "fi").strip() == "yes":
+        legacy = MUSIC / "music-events.jsonl"
+        local = legacy.read_text() if legacy.exists() else ""
+        remote = adb("exec-out", "cat", folder + "/music-events.jsonl")
+        _, added, merged = merge_event_text(local, remote)
+        if added or not legacy.exists():
+            atomic_write(legacy, merged)
+    # v2 batches are immutable once nonempty, so never transfer them twice.
+    names = adb("shell", "if", "[", "-d", folder + "/music-events", "];", "then", "ls", "-1", folder + "/music-events;", "fi")
+    copied = 0
+    for name in names.splitlines():
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}-[a-zA-Z0-9.-]+\.jsonl", name):
+            continue
+        target = archive / name
+        if target.exists():
+            continue
+        content = adb("exec-out", "cat", folder + "/music-events/" + name)
+        if not content.strip():
+            continue  # A browser may have created the file but not committed it.
+        rows = [json.loads(line) for line in content.splitlines() if line.strip()]
+        if not content.endswith("\n") or any(not row.get("id") for row in rows):
+            raise ValueError("Incomplete Music event batch: " + name)
+        atomic_write(target, content.encode())
+        copied += 1
+    typer.echo(f"Archived {copied} Music event batches")
 
 
 @app.command()
@@ -250,8 +298,9 @@ def sync(
         phone_events = folder / local_events.name if local_events.name in remote else None
         if local_events.exists() or phone_events:
             laptop_events, phone_events_added, event_bytes = merge_events(local_events, phone_events)
-            if laptop_events or phone_events_added:
-                publish_metadata(local_events, folder / local_events.name, event_bytes)
+            if phone_events_added or not local_events.exists():
+                # v1 is now an archive; do not rewrite the phone journal.
+                atomic_write(local_events, event_bytes)
             typer.echo(f"Events merged: {laptop_events} from laptop, {phone_events_added} from phone")
 
         if delete:

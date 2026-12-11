@@ -225,3 +225,11 @@ The earlier context-index temp-file race has since been addressed. The current r
   - Event saves use their own chain and never delay history writes.
   - A real browser verified cold start, skip, natural end and a decode error using disposable audio. On the phone, songs logged 344–456 ms to sound (about 1 s when resuming mid-song) and 0.8–5 s per save at under 10 KB.
   - `phonemusic sync` merges the event journals by ID, and `usage.py build` reads the timing and correlation fields.
+
+# 2026-12-11 — Observability P0 follow-up
+
+- Fish records pre-execution cwd and post-execution cwd_after. Existing interactive shells need to reload setup.fish or restart. Earlier records have only post-execution cwd.
+- usage.py tools counts Android foreground resumes, not background notifications or standby events; raw events are unchanged.
+- Music v2 includes file access in request-to-playing latency. Its per-event local outbox exports immutable batches of at most 100 events every minute and on reconnect/visibility changes. The v1 file is preserved; compare playback latency by app version. phonesync-usage archives the new batches and the old journal one-way via phonemusic events.
+- PWA attribution sensitivity (5/30/60/300 seconds): Music PWA 22/35/41/54 vs tab 2/2/2/3; Swipe PWA 12/17/18/33 vs tab 3/6/7/10; Chats PWA 4/6/7/9 vs tab 42/64/71/86. Direction stable, absolute counts uncertain. Keep inference unchanged for now.
+- Suggested review: 2026-12-21. Check actual v2 phone events, request/file latency, failed or duplicate exports by event ID, outbox size and storage-provider delays, Fish failures and cwd, collector/index freshness, and MCP purposes. Reconstruct actual jobs without reading application code first; identify only evidence gaps that change the reconstructed requirements.
