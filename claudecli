@@ -10,6 +10,7 @@ Examples:
   claudecli --file report.pdf --save ./answer.md "Analyze this"
   cat prompt.md | claudecli --no-submit
   claudecli backup --dry-run -v --format jsonl | jaq .
+  claudecli open "AI Tools"
 """
 from __future__ import annotations
 
@@ -791,6 +792,7 @@ def prompt_command(
     if describe:
         typer.echo(json.dumps(dict(name="claudecli", default_cdp_url=CDP_URL,
             prompt=dict(input=["arguments", "stdin"], flags=["--file", "--no-submit", "--dry-run", "--save", "--cdp-url", "--format"], formats=["text", "json"]),
+            open=dict(arguments=["text"], description="Open the newest saved conversation matching the title."),
             backup=dict(flags=["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format"], formats=["text", "jsonl"]))))
         return
     if format not in {"text", "json"}:
@@ -827,5 +829,9 @@ def prompt_command(
 if __name__ == "__main__":
     if sys.argv[1:2] == ["backup"]:
         backup_app(args=sys.argv[2:], prog_name="claudecli backup")
+    elif sys.argv[1:2] == ["open"]:
+        from conversation_open import open_app
+
+        open_app(MARKDOWN_DIR, "claudecli open", sys.argv[2:])
     else:
         app()

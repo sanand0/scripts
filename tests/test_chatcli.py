@@ -254,3 +254,43 @@ def test_backup_dispatch_uses_local_raw_command(monkeypatch):
         runpy.run_path(str(ROOT / "chatcli"), run_name="__main__")
     assert exit_status.value.code == 0
     assert command == ["uv", "run", "--script", str(ROOT / "backupchatgpt.py"), "raw", "--dry-run", "--format", "jsonl"]
+
+
+@pytest.mark.parametrize(("cli", "archive"), [("chatcli", "chatgpt"), ("claudecli", "claude")])
+def test_open_dispatch_opens_latest_title_match(cli, archive, tmp_path, monkeypatch, capsys):
+    import os
+    import runpy
+    import subprocess
+    from playwright import sync_api
+
+    def unexpected_browser():
+        pytest.fail("Opening an archived conversation must not use the browser automation client")
+
+    monkeypatch.setattr(sync_api, "sync_playwright", unexpected_browser)
+
+    folder = tmp_path / "Documents" / archive
+    folder.mkdir(parents=True)
+    latest = folder / "AI Tools Review.md"
+    latest.write_text('---\ntitle: "AI Tools: Review"\ndate: 2026-12-10T08:00:00Z\n---\n')
+    older = folder / "AI Tools Notes.md"
+    older.write_text("# AI Tools: Notes\n\n- Updated: Dec 9, 2026, 12:50 PM\n")
+    os.utime(older, (latest.stat().st_mtime + 100, latest.stat().st_mtime + 100))
+    (folder / "Other.md").write_text("# Other\n\n- Updated: 2026-12-11T08:00:00Z\n\n## User\nAI Tools:")
+    fallback = folder / "Older export.md"
+    fallback.write_text("## User\nAn older export with no title metadata.")
+    (folder / "AI Tools Directory.md").mkdir()
+    revision = folder / ".revisions"
+    revision.mkdir()
+    (revision / "AI Tools.md").write_text("# AI Tools: Review\n\n- Updated: 2026-12-11T08:00:00Z\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.syspath_prepend(str(ROOT))
+    opened = []
+    monkeypatch.setattr(subprocess, "run", lambda args, *, check: opened.append((args, check)))
+
+    for query, status in [("ai tools:", 0), ("older export", 0), ("missing title", 1), (" ", 2)]:
+        monkeypatch.setattr(sys, "argv", [str(ROOT / cli), "open", query])
+        with pytest.raises(SystemExit) as exit_status:
+            runpy.run_path(str(ROOT / cli), run_name="__main__")
+        assert exit_status.value.code == status, capsys.readouterr()
+
+    assert opened == [(["xdg-open", str(path)], True) for path in (latest, fallback)]

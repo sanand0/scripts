@@ -1,5 +1,17 @@
 # chatcli
 
+## Add open command, 11 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Update `chatcli` and `claudecli` to add an `open` subcommand that opens the latest conversation matching the text using the default file opener.
+For example, `chatcli open "AI Tools"` should open the latest conversation with "AI Tools" in the title, case-insensitive.
+
+<!-- codex resume 01a263e0-6786-77b1-b9d5-ce9a9601723f -->
+
 ## Handle deleted conversations, 11 Dec 2026
 
 <!--
@@ -24,7 +36,7 @@ Proceed, without the `--prune-deleted` option, like you recommended.
 
 ---
 
-Something that's [UNSAVED] and
+Something that's [UNSAVED] and ⚪ can probably be deleted and removed from the list, right?
 
 <!-- claude --resume 94576a50-f2fb-476e-8fdf-22f7166a9ff2 -->
 

@@ -11,6 +11,7 @@ Examples:
   chatcli --file report.pdf --project "Transcripts" "Analyze this file"
   cat prompt.md | chatcli --connector "Google Drive" --format json | jaq .
   chatcli backup --dry-run --verbose --format jsonl | jaq .
+  chatcli open "AI Tools"
   chatcli reconcile-export --format jsonl | jaq .
   chatcli --describe | jaq .
 """
@@ -177,6 +178,7 @@ def describe() -> dict[str, Any]:
         "subcommands": {
             "backup": {"flags": ["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format", "--sync", "--limit", "--reconvert"], "formats": ["text", "jsonl"], "defaults": {"limit": 10}},
             "reconcile-export": {"flags": ["--export-dir", "--markdown-dir", "--format"], "formats": ["text", "jsonl"]},
+            "open": {"arguments": ["text"], "description": "Open the newest saved conversation matching the title."},
         },
         "formats": ["text", "json"],
         "default_format": "text",
@@ -627,6 +629,10 @@ def main(
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["open"]:
+        from conversation_open import open_app
+
+        open_app(Path.home() / "Documents/chatgpt", "chatcli open", sys.argv[2:])
     commands = {"backup": "raw", "reconcile-export": "reconcile-export"}
     if len(sys.argv) > 1 and (command := commands.get(sys.argv[1])):
         script = str(Path(__file__).resolve().with_name("backupchatgpt.py"))

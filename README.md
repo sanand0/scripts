@@ -95,8 +95,10 @@ Here are the setup details for my laptops.
   - `chatcli backup --sync` scans the full local inventory, latest 10 chats at a time.
   - `chatcli backup --reconvert --dry-run` previews safe same-version Markdown reconversion; remove `--dry-run` to apply, archiving old bytes.
   - `chatcli reconcile-export [--export-dir DIR]` lists official export UUIDs missing from the Markdown archive. It scans all shards on disk and reports manifest discrepancies without writing files.
+  - `chatcli open "AI Tools"` opens the latest saved conversation with a case-insensitive title match in the default Markdown app.
 - [claudecli](claudecli) sends prompts and optional files through the signed-in Claude browser at CDP port 9222. Use `--no-submit` to leave a draft or `--save TARGET` to save the reply as Markdown.
   - `claudecli backup --verbose` updates `~/Documents/claude/*.md` from `~/Documents/data/anand-chrome-tools/claude-raw/`. It runs in `daily-activities`.
+  - `claudecli open "AI Tools"` opens the latest saved Claude conversation with a case-insensitive title match.
 - [chatgpt-export](chatgpt-export) exports ChatGPT data dumps avoiding the 3-minute OpenAI server timeout via HTTP ranges in an authenticated Edge tab. Copy the export link from email, then run: `chatgpt-export`. <!-- https://chatgpt.com/c/6aed288f-c17c-83e8-91de-bc294d1654f9 -->
 - [clean_markdown.py](clean_markdown.py) normalizes Markdown list spacing (removes extra blank lines inside lists while preserving paragraph breaks). Supports file, clipboard (`--xclip`), and self-tests (`--test`).
 - [daily-activities](daily-activities) runs daily file refresh and backup jobs under a lock, including `activities.py`, open tab snapshots in `~/Documents/data/open-tabs/`, Google, WhatsApp, ChatGPT, and Claude backups, mail document archiving, summarizers, and unmetered-only rsync/rclone jobs. The `daily-activities` systemd timer runs it daily.
