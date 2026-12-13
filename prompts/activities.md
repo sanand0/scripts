@@ -1,5 +1,35 @@
 # activities
 
+## Capture more activities, 13 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Enhance `~/code/scripts/activities.py` and `daily-activities` to make `~/Documents/activities/` a richer, unified daily account of my activities.
+
+See `~/Documents/chatgpt/Decision Learning Loop.md` and associated files for context.
+
+Reuse `~/Documents/data/usage/usage.sqlite` and other existing sources. Include meaningful episodes of phone and personal app usage, music, reading, browsing, agent sessions, tool failures, task progress and food experiences where data is available.
+
+Group related events rather than dumping raw logs. Highlight unusual activity, repeated attempts, new tools, failures, completion and abandonment. Distinguish my actions from agents' actions and foreground usage from background activity.
+
+Preserve source provenance and report source freshness or coverage gaps. Avoid duplicating existing activity rows. Keep raw logs in their existing locations.
+
+Review the pipeline order so activity summaries use refreshed data. Preserve compatibility with existing TSV consumers. Prefer simple, deterministic summarization without LLM calls.
+
+Test on the last seven days, compare old and new reports, and show me representative improvements, remaining gaps and any misleading interpretations. Commit tested changes (including prompts/activities.md).
+
+<!-- codex resume 01a26d49-1862-7df3-ae5a-38a74fd14b1a -->
+
+### Report conventions
+
+- Keep `Time`, `Type`, and `Activity` as the TSV columns. Group browser records by device, record kind, and host in 30-minute windows with a ten-minute gap. Browser evidence includes automation and offers no reading duration. Usage episodes summarize actions and recorded outcomes. Android resumes indicate foreground activity, and nearby Edge visits suggest possible web-app attribution within the Edge count.
+- Use the local date, source, time window, and first record ID in the report to locate supporting records. `usage.sqlite.events` provides `part` and `source_id` for tracing each group to its raw inputs. Google Tasks entries use explicit completion timestamps found in snapshots up to seven days later. Food entries retain the diary's wording and ratings.
+- Report the last indexed observation for feeds without records on the day. Highlight high resume counts against the prior 14 days when an app has at least five days of observations. A first indexed success measures the index's history. Agent session timestamps mark last logged activity. Launcher exits, workflow stages, and task statuses describe their respective recorded outcomes. Generic meeting job names are omitted because the journal mixes ad hoc jobs and test fixtures.
+- Refresh browser history before building the usage index. Build the usage index before patching or writing activity reports. Standalone previews can reuse the current browser database with `--no-browser-sync`.
+
 ## Include coding agent prompts, 02 Jun 2026
 
 <!--

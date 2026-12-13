@@ -13,7 +13,6 @@ standalone services, and can run a health check.
 - `daily-activities.*`: runs `daily-activities` every day around 1:15am. That
   service's wrapper runs:
   - A local refresh of the full and recent Rofi file indexes.
-  - `activities.py`, which already refreshes/queries `browsing_history.py`.
   - `backupgoogle.py`, only on an unmetered connection.
   - `backupgoogle.py --config-dir /home/sanand/.config/gws-root.node@gmail.com`,
     only on an unmetered connection.
@@ -24,6 +23,7 @@ standalone services, and can run a health check.
   - `summarize.py blog`.
   - `summarize.py transcript`.
   - `chatcli backup` and `claudecli backup`, publishing local ChatGPT and Claude captures before the context rebuild.
+  - Browser history refresh and the usage index build after the task snapshot and skill usage refresh. Then `activities.py --no-browser-sync` reads the refreshed sources. If either refresh fails, the report records the failure and the wrapper still counts the failed job.
   - `rsync` backup to `hetzner:/home/`, only on an unmetered connection.
   - `rclone bisync` for `~/r2/files`, `~/r2/private`, and `~/r2/redirect`,
     only on an unmetered connection.

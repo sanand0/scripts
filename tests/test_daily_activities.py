@@ -47,6 +47,16 @@ def test_backup_precedes_context_rebuild(name):
     assert WRAPPER.index(BACKUP_JOBS[name]) < WRAPPER.index('run_job "context-rebuild"')
 
 
+def test_usage_inputs_refresh_before_report():
+    report = WRAPPER.index('run_job "activities"')
+    build = WRAPPER.index('run_job "usage-build"')
+    assert WRAPPER.index('run_job "browser-refresh"') < build < report
+    assert WRAPPER.index('run_job "google-tasks-snapshot"') < build
+    assert WRAPPER.index('run_job "skilluse-refresh"') < build
+    assert WRAPPER.index(BACKUP_JOBS["wabackup"]) < report
+    assert "--no-browser-sync" in WRAPPER[report:].splitlines()[0]
+
+
 @pytest.mark.parametrize("content_set", ["blog", "transcript"])
 def test_scheduled_summarizers_use_chatgpt_provider_default(content_set):
     line = next(line for line in WRAPPER.splitlines() if f'run_job "summarize-{content_set}"' in line)

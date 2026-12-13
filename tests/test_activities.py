@@ -1,12 +1,57 @@
 from datetime import date, datetime, timezone
 import json
 from pathlib import Path
+import sqlite3
 from unittest.mock import patch
 
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import activities
+import usage
+
+
+def test_usage_evidence_excludes_background_and_uses_completion_date(tmp_path, monkeypatch):
+    db_path = tmp_path / "usage.sqlite"
+    monkeypatch.setenv("USAGE_DB", str(db_path))
+    monkeypatch.setattr(activities, "TASK_SNAPSHOTS", tmp_path)
+    task = {"record": "task", "account": "me", "listId": "list", "id": "task1", "status": "completed",
+            "completed": "2026-12-12T03:00:00Z", "title": "Finish draft"}
+    for day in ("2026-12-13", "2026-12-14"):
+        (tmp_path / f"{day}.jsonl").write_text(json.dumps(task) + "\n")
+    start = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    context = activities.Context(start.date(), start, datetime(2026, 12, 13, tzinfo=timezone.utc), 100, True)
+    with sqlite3.connect(db_path) as db:
+        db.executescript(usage.SCHEMA)
+        db.executemany(usage.INSERT, [
+            ("2026-12-12T01:00:00+00:00", "me", "phone", "org.readera", action, None, None,
+             None, None, "phone", str(index), "archive", "2026-12-12")
+            for index, action in enumerate(("ACTIVITY_RESUMED", "FOREGROUND_SERVICE_START"))
+        ])
+        db.executemany(usage.INSERT, [
+            ("2026-12-12T02:00:00+00:00", "agent", "graphene", "LocalMCP2", "bash", None, result,
+             None, None, "localmcp", str(index), "archive", "2026-12-12")
+            for index, result in enumerate(("ok", "error"))
+        ])
+    rows = activities.collect_usage(context)
+    assert any("ReadEra: foreground activity resumes ×1" in row.activity for row in rows)
+    assert any("errors ×1" in row.activity and "[agent · usage.sqlite/localmcp" in row.activity for row in rows)
+    assert any(row.type == "task" and "marked complete (1): Finish draft" in row.activity for row in rows)
+    assert "chats no indexed evidence yet" in rows[0].activity
+
+
+def test_usage_patch_preserves_prior_episodes_without_index(tmp_path, monkeypatch):
+    monkeypatch.setenv("USAGE_DB", str(tmp_path / "missing.sqlite"))
+    monkeypatch.setattr(activities, "TASK_SNAPSHOTS", tmp_path)
+    start = activities.day_bounds(date(2026, 12, 12))[0]
+    row = activities.Activity(start, "usage", "Prior episode", "usage", "prior")
+    path = tmp_path / "2026-12-12.tsv"
+    activities.write_report(path, start.date(), [row], start)
+    assert activities.patch_reports(tmp_path, ["usage"], start, 100, 7) == 1
+    text = path.read_text()
+    assert "Prior episode" in text
+    assert "usage.sqlite unavailable" in text
+    assert activities.patch_reports(tmp_path, ["usage"], start, 100, 7) == 0
 
 
 def test_browser_activity_appends_non_graphene_device_and_keeps_three_columns(tmp_path):

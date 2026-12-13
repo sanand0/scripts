@@ -22,17 +22,23 @@ import importlib.util
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+import tomllib
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
+from statistics import median
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import typer
 from fish_events import first_logged_at, iter_logged_events
+from usage import DEFAULT_CONFIG as USAGE_CONFIG, DEFAULT_DB as USAGE_DB, read_db
 
 app = typer.Typer(add_completion=False, no_args_is_help=False, help=__doc__)
 
@@ -40,6 +46,8 @@ ROOT = Path(__file__).resolve().parent
 CODE_ROOT = Path("~/code").expanduser()
 OUT_ROOT = Path("~/Documents/activities").expanduser()
 BROWSER_DB = Path("~/Documents/data/browsing-history.db").expanduser()
+FOOD_LOG = Path("~/Dropbox/notes/daily-food.md").expanduser()
+TASK_SNAPSHOTS = Path("~/Documents/data/google-tasks").expanduser()
 WHATSAPP_ROOT = Path("~/Documents/data/whatsapp").expanduser()
 CODEX_SESSIONS = Path("~/.codex/sessions").expanduser()
 PERSONAL_GWS_CONFIG_DIR = Path("~/.config/gws-root.node@gmail.com").expanduser()
@@ -48,7 +56,7 @@ HTML_TAG_RE = re.compile(r"<[^>]+>")
 COMMIT_TIMESTAMP_RE = re.compile(r"^(?:[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{1,2}:\d{2} [AP]M|\d{4}-\d{2}-\d{2})")
 SUBJECT_PREFIX_RE = re.compile(r"^((re|fw|fwd):\s*)+", re.IGNORECASE)
 SELF_EMAILS = {"s.anand@gramener.com", "root.node@gmail.com"}
-DEFAULT_SOURCES = "calendar,email,personal-email,commit,github-commit,browser,code-prompt,shell,whatsapp"
+DEFAULT_SOURCES = "calendar,email,personal-email,commit,github-commit,browser,code-prompt,shell,whatsapp,usage,food"
 BOILERPLATE_MARKERS = (
     "________________________________________________________________________________",
     "microsoft teams meeting",
@@ -97,25 +105,27 @@ SHELL_SIGNAL_RE = re.compile(
     r"rclone\b|rsync\b|scp\b|ssh\b|7zz\b|tar\b|zip\b|unzip\b"
     r")"
 )
-LEISURE_DOMAINS = {
-    "netflix.com",
-    "primevideo.com",
-    "wikipedia.org",
-    "en.wikipedia.org",
-    "twitter.com",
-    "x.com",
-}
-LEISURE_QUERY_RE = re.compile(
-    r"\b(actor|actress|movie|film|netflix|prime video|diplomat|keri russell|sriram raghavan|poornima|honey i blew|star wars)\b",
-    re.IGNORECASE,
-)
 CODE_PROMPT_CACHE: tuple[dt.datetime, dt.datetime, list[Activity]] | None = None
 EMAIL_CACHE: dict[str, tuple[dt.datetime, dt.datetime, list[Activity]]] = {}
 SHELL_CACHE: tuple[dt.datetime, dt.datetime, list[Activity]] | None = None
 REPORT_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.tsv$")
 GWS_NOISE_PREFIXES = ("Using keyring backend:",)
 AGENT_TYPES = {"codex": "codex", "claude": "claude-code", "copilot": "copilot"}
-PATCH_SOURCE_TYPES = {"code-prompt": set(AGENT_TYPES.values()) | {"code-prompt"}}
+PATCH_SOURCE_TYPES = {"code-prompt": set(AGENT_TYPES.values()) | {"code-prompt"}, "usage": {"usage", "usage-coverage", "task"}}
+PHONE_NAMES = {
+    "com.microsoft.emmx": "Edge", "com.whatsapp": "WhatsApp", "com.openai.chatgpt": "ChatGPT",
+    "com.google.android.apps.tasks": "Google Tasks", "org.readera": "ReadEra",
+    "com.devhd.feedly": "Feedly", "de.danoeh.antennapod": "AntennaPod",
+}
+PHONE_SYSTEM = {
+    "com.miui.home", "com.android.systemui", "com.google.android.permissioncontroller",
+    "com.android.permissioncontroller", "com.miui.securitycenter",
+}
+USAGE_SOURCES = (
+    "phone", "phone-edge", "swipe", "chats", "music-events", "music-history", "codex", "claude",
+    "copilot", "localmcp", "desktop-commander", "services", "meeting-jobs", "rofi-palette",
+    "extension-actions", "google-tasks", "browser",
+)
 
 
 @dataclass(frozen=True)
@@ -581,15 +591,13 @@ def browser_description(row: dict[str, Any]) -> tuple[str, str]:
     params = parse_qs(parsed.query)
     if host.endswith("google.com") and parsed.path.startswith("/search") and params.get("q"):
         query = unquote(params["q"][0]).strip()
-        if LEISURE_QUERY_RE.search(query):
-            return f"leisure: search {query}", f"leisure-search:{query.casefold()}"
         return f"search: {query}", f"search:{query.casefold()}"
     if host.endswith("google.com") and parsed.path == "/url":
         target = (params.get("url") or params.get("q") or [""])[0]
         if target:
             target_host = urlparse(target).netloc.replace("www.", "") or host
             label = target_host if title.startswith("http") else title or target_host
-            return f"read: {trim(label, 150)} [{target_host}]", f"{target_host}:{label.casefold()}"
+            return f"page: {trim(label, 150)} [{target_host}]", f"{target_host}:{label.casefold()}"
     if host in {"127.0.0.1:7952", "localhost:7952"}:
         return "local app: preview server (7952)", "local:7952"
     if host in {"localhost:8000", "127.0.0.1:8000"}:
@@ -597,14 +605,29 @@ def browser_description(row: dict[str, Any]) -> tuple[str, str]:
     if host.startswith("localhost") or host.startswith("127.0.0.1"):
         return f"local app: {host}", f"local:{host}"
     title_key = title.casefold()
-    if host in LEISURE_DOMAINS:
-        return f"leisure: {trim(title or host, 150)} [{host}]", f"leisure:{host}:{parsed.path}:{title_key}"
     if host in {"claude.ai", "chatgpt.com"} and title_key in GENERIC_AI_TITLES:
         return f"ai-chat: {title} session [{host}]", f"ai-chat:{host}:{parsed.path}"
     if title and title != raw_url:
-        return f"read: {trim(title, 150)} [{host}]", f"{host}:{parsed.path}:{title.casefold()}"
+        return f"page: {trim(title, 150)} [{host}]", f"{host}:{parsed.path}:{title.casefold()}"
     path = trim(parsed.path, 80)
     return f"visit: {host}{path}", f"{host}:{parsed.path}"
+
+
+def episodes[T](events: list[T], time: Callable[[T], dt.datetime], gap: int, span: int) -> list[list[T]]:
+    """Split chronological observations by gap and maximum span, in minutes."""
+    groups: list[list[T]] = []
+    for event in events:
+        at = time(event)
+        if (not groups or at - time(groups[-1][-1]) > dt.timedelta(minutes=gap)
+                or at - time(groups[-1][0]) >= dt.timedelta(minutes=span)):
+            groups.append([])
+        groups[-1].append(event)
+    return groups
+
+
+def clock_range(start: dt.datetime, end: dt.datetime) -> str:
+    first, last = (at.astimezone(start.tzinfo).strftime("%H:%M:%S") for at in (start, end))
+    return first if first == last else f"{first}–{last}"
 
 
 def collect_browser(ctx: Context) -> list[Activity]:
@@ -617,29 +640,43 @@ def collect_browser(ctx: Context) -> list[Activity]:
             "--until",
             ctx.end.isoformat(),
             "--limit",
-            str(ctx.limit_per_source),
+            str(4 * ctx.limit_per_source),
             "--fields",
-            "timestamp,title,url,activity_source,device",
+            "timestamp,title,url,activity_source,device,record_id,transition_type",
             "--format",
             "json",
         ]
     )
-    activities = []
-    seen: dict[str, dt.datetime] = {}
-    for row in data:
+    buckets = defaultdict(list)
+    seen: dict[tuple[str, str, str], dt.datetime] = {}
+    for row in sorted(data, key=lambda row: row["timestamp"]):
         when = parse_iso(row.get("timestamp", ""))
+        if any(flag in (row.get("transition_type") or "") for flag in ("auto_subframe", "client_redirect", "server_redirect")):
+            continue
         desc, key = browser_description(row)
-        device = row.get("device") or "graphene"
-        if device != "graphene":
-            desc = f"{desc} · {device}"
-            key = f"{device}:{key}"
-        previous = seen.get(key) or seen.get(desc.casefold())
+        device = row.get("device") or "unknown"
+        kind = row.get("activity_source") or "history"
+        identity = (device, kind, key)
+        previous = seen.get(identity)
         if previous and abs((when - previous).total_seconds()) <= 180:
             continue
-        seen[key] = when
-        seen[desc.casefold()] = when
-        activities.append(Activity(when, "browser", desc, "browser", key))
-    return activities
+        seen[identity] = when
+        host = urlparse(row["url"]).hostname or "local"
+        buckets[device, kind, host].append((when.astimezone(ctx.start.tzinfo), desc, row.get("record_id") or key))
+    activities = []
+    for (device, kind, host), visits in buckets.items():
+        for group in episodes(visits, lambda item: item[0], gap=10, span=30):
+            start, desc, first_id = group[0]
+            end = group[-1][0]
+            if len(group) > 1:
+                examples = ", ".join(dict.fromkeys(trim(item[1], 85) for item in group[:3]))
+                desc = f"{host}: {len(group)} {kind} records · {examples}"
+            elif kind == "shortcut":
+                desc = f"shortcut record: {desc}"
+            label = f" · {device}" if device != "graphene" else ""
+            desc = f"{desc}{label} [browsing-history.db: {kind}, {host}, {clock_range(start, end)}; first {first_id}]"
+            activities.append(Activity(start, "browser", desc, "browser", f"{kind}:{first_id}:{start.isoformat()}"))
+    return sorted(activities, key=lambda item: (item.when, item.activity))[-ctx.limit_per_source:]
 
 
 def iter_codex_files(start: dt.datetime, end: dt.datetime) -> list[Path]:
@@ -976,6 +1013,220 @@ def collect_whatsapp(ctx: Context) -> list[Activity]:
     return iter_whatsapp_calls(ctx.start, ctx.end)[: ctx.limit_per_source]
 
 
+def collect_food(ctx: Context) -> list[Activity]:
+    if not FOOD_LOG.is_file():
+        return [Activity(ctx.start, "food", "Food log unavailable [~/Dropbox/notes/daily-food.md]", "food", "food:missing")]
+    for line in FOOD_LOG.read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"- {ctx.day} "):
+            # Keep the author's meal and rating wording. Omit the weight field.
+            entry = re.sub(r"^.*?\b(?:\d+|_+)\.(?:\d+|_+) kg\.\s*", "", line)
+            entry = re.sub(rf"^- {ctx.day} \w+\.\s*", "", entry)
+            return [Activity(ctx.start, "food", f"Food diary (time unrecorded): {entry} [~/Dropbox/notes/daily-food.md · {ctx.day}]",
+                             "food", f"food:{ctx.day}")]
+    return [Activity(ctx.start, "food", "No dated food diary entry [~/Dropbox/notes/daily-food.md]", "food", "food:gap")]
+
+
+def task_completions(ctx: Context) -> list[Activity]:
+    """Use explicit completion times, including completions first seen on a later backup."""
+    completed = {}
+    for path in sorted(TASK_SNAPSHOTS.glob("????-??-??.jsonl")):
+        if not ctx.day <= dt.date.fromisoformat(path.stem) <= ctx.day + dt.timedelta(days=7):
+            continue
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                task = json.loads(line)
+                if task.get("record") != "task" or task.get("status") != "completed" or not task.get("completed"):
+                    continue
+                when = parse_iso(task["completed"])
+                if ctx.start <= when < ctx.end:
+                    key = (task["account"], task["listId"], task["id"], when)
+                    completed.setdefault(key, (when, trim(task["title"], 90), path.name))
+    if not completed:
+        return []
+    entries = sorted(completed.values())
+    titles = ", ".join(title for _, title, _ in entries[:4])
+    more = f" (+{len(entries) - 4} more)" if len(entries) > 4 else ""
+    files = ", ".join(sorted({filename for _, _, filename in entries}))
+    return [Activity(entries[0][0], "task", f"Google Tasks marked complete ({len(entries)}): {titles}{more} "
+                     f"[~/Documents/data/google-tasks/{files} · completed {ctx.day}]", "usage", "tasks:complete")]
+
+
+def counts(values: Iterable[str]) -> str:
+    return ", ".join(f"{value} ×{count}" for value, count in Counter(values).most_common())
+
+
+def usage_episodes(events: list[dict], previous_tools: set[tuple], phone_baselines: dict) -> list[Activity]:
+    groups = defaultdict(list)
+    for event in events:
+        source, tool, action, result = (event[k] for k in ("source", "tool", "action", "result"))
+        if source == "phone" and (action != "ACTIVITY_RESUMED" or tool in PHONE_SYSTEM):
+            continue
+        if source in {"localmcp", "desktop-commander"} and result not in ("error", "true", "1", 1):
+            continue
+        if source == "services" and result != "fail":
+            continue
+        if source == "meeting-jobs" and not re.match(r"^\d{4}-\d{2}-\d{2} ", event["job"] or ""):
+            # The same journal contains test and ad hoc runs under generic job names.
+            continue
+        key = {
+            "codex": event["target"], "claude": event["target"], "copilot": event["target"],
+            "meeting-jobs": event["job"], "services": event["job"], "rofi-palette": event["target"],
+            "localmcp": action, "desktop-commander": action,
+        }.get(source, "")
+        groups[source, event["actor"], event["device"], tool, key or ""].append(event)
+
+    def when(event: dict) -> dt.datetime:
+        return event["when"]
+
+    def priority(item) -> tuple:
+        (source, _actor, _device, tool, key), group = item
+        notable = (tool in {"org.readera", "com.devhd.feedly", "de.danoeh.antennapod"}
+                   or source in {"rofi-palette", "extension-actions"}
+                   and ((source, tool, key) not in previous_tools
+                        or any(r["result"] in {"failed", "cancelled", "interrupted"} for r in group)))
+        return (not notable, -len(group), source, tool, key)
+
+    ranked = sorted(groups.items(), key=priority)
+    output = []
+    used = Counter()
+    for (source, actor, device, tool, key), rows in ranked:
+        cap = {"phone": 9, "codex": 5, "claude": 4, "copilot": 3, "meeting-jobs": 6,
+               "extension-actions": 5, "rofi-palette": 6}.get(source, 8)
+        if used[source] >= cap:
+            continue
+        if source == "phone" and len(rows) < 3 and tool not in PHONE_NAMES:
+            continue
+        if source == "music-events":
+            blocks = episodes(rows, when, 15, 90)
+        elif source == "music-history":
+            blocks = episodes(rows, when, 20, 90)
+        elif source in {"swipe", "chats"}:
+            blocks = episodes(rows, when, 20, 60)
+        else:
+            blocks = [rows]
+        for block in blocks[:cap - used[source]]:
+            n = len(block)
+            label = trim(key or tool, 95)
+            first, last = when(block[0]), when(block[-1])
+            description = ""
+            if source in {"phone", "phone-edge"}:
+                bursts = len(episodes(block, when, 15, 120))
+                observation = ("foreground activity resumes" if source == "phone"
+                               else "possible app resumes within the Edge total (nearby visit match)")
+                period = "period" if bursts == 1 else "periods"
+                description = f"{PHONE_NAMES.get(tool, tool)}: {observation} ×{n} across {bursts} {period}"
+                baseline = phone_baselines.get((device, tool))
+                if source == "phone" and baseline is not None and n >= max(2 * baseline, baseline + 8):
+                    description += f" · above recent observed use (median {baseline:g} on recorded app days)"
+            elif source in AGENT_TYPES:
+                workspace = Path(key).name if key else "workspace unknown"
+                description = f"{tool} agent: {n} session records for {workspace} by last logged activity"
+            elif source in {"swipe", "chats"}:
+                description = f"{tool} actions on {len({r['target'] for r in block if r['target']})} items: {counts(r['action'] for r in block)}"
+            elif source in {"localmcp", "desktop-commander"}:
+                bursts = len(episodes(block, when, 20, 60))
+                description = f"Agent tool failures: {tool} {label} · errors ×{n} across {bursts} periods"
+            elif source == "services":
+                description = f"Scheduled job failures: {tool} / {label} · failures ×{n}"
+            elif source == "meeting-jobs":
+                summary = counts(f"{r['target']} {r['result']}" for r in block if r["result"] != "running")
+                description = f"Meeting workflow {label}: {summary or 'stage starts only'} · {n} stage records"
+            elif source in {"rofi-palette", "extension-actions"}:
+                first_seen = ((source, tool, key) not in previous_tools
+                              and any(r["result"] in {"success", "completed"} for r in block))
+                novelty = " · first indexed success" if first_seen else ""
+                description = f"{label}: {counts(r['result'] or 'outcome unknown' for r in block)}{novelty}"
+            elif source in {"music-events", "music-history"}:
+                notable = {"search", "play-request", "audible-start", "natural-end", "skip", "stall", "seek", "play"}
+                summary = counts(r["action"] for r in block if r["action"] in notable)
+                details = [r for r in block if r["action"] in {"stall", "seek", "skip"} and r["target"]]
+                tracks = Counter(r["target"] for r in details).most_common(2)
+                examples = ", ".join(f"{trim(Path(track).stem, 75)} ({counts(r['action'] for r in details if r['target'] == track)})"
+                                     for track, _ in tracks)
+                if not examples:
+                    names = dict.fromkeys(trim(Path(r["target"]).stem, 75) for r in block
+                                          if r["target"] and r["action"] in {"audible-start", "play", "natural-end"})
+                    examples = ", ".join(list(names)[:3])
+                if not examples:
+                    query = next((r["target"] for r in reversed(block) if r["target"] and r["action"] == "search"), "")
+                    if query:
+                        examples = f"last recorded query: {trim(query, 75)}"
+                if summary:
+                    detail = f" · {examples}" if examples else ""
+                    description = f"Music ({'player telemetry' if source == 'music-events' else 'play history'}): {summary}{detail}"
+            if description:
+                who = {"me": "user signal", "scheduled": "scheduled"}.get(actor, "agent") if source != "meeting-jobs" else "workflow"
+                evidence = (f"usage.sqlite/{source} · {device or 'device unknown'} · {clock_range(first, last)}"
+                            f" · first {block[0]['source_id']}")
+                output.append(Activity(first, "usage", f"{description} [{who} · {evidence}]",
+                                       "usage", f"{source}:{block[0]['part']}:{block[0]['source_id']}"))
+                used[source] += 1
+    return output
+
+
+def collect_usage(ctx: Context) -> list[Activity]:
+    statuses = []
+    rows = task_completions(ctx)
+    if os.getenv("ACTIVITIES_USAGE_REFRESH_FAILED") == "1":
+        statuses.append("usage refresh failed; reading the previous index")
+    if os.getenv("ACTIVITIES_BROWSER_REFRESH_FAILED") == "1":
+        statuses.append("browser refresh failed")
+    db_path = Path(os.environ.get("USAGE_DB") or USAGE_DB).expanduser()
+    if not db_path.is_file():
+        statuses.append("usage.sqlite unavailable")
+    else:
+        config_path = Path(os.environ.get("USAGE_CONFIG") or USAGE_CONFIG).expanduser()
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))["sources"]
+        start, end = (at.astimezone(dt.timezone.utc).isoformat(timespec="microseconds") for at in (ctx.start, ctx.end))
+        with closing(read_db(db_path)) as db:
+            db.row_factory = sqlite3.Row
+            events = [dict(row) for row in db.execute(
+                """SELECT * FROM events WHERE day BETWEEN ? AND ? AND time >= ? AND time < ?
+                ORDER BY time, source, source_id, part""",
+                ((ctx.day - dt.timedelta(days=1)).isoformat(), (ctx.day + dt.timedelta(days=1)).isoformat(), start, end),
+            )]
+            previous_tools = {tuple(row) for row in db.execute(
+                """SELECT DISTINCT source, tool, CASE WHEN source='rofi-palette' THEN coalesce(target, '') ELSE '' END
+                FROM events WHERE source IN ('rofi-palette', 'extension-actions') AND time < ?
+                AND result IN ('success', 'completed')""", (start,),
+            )}
+            prior_resumes = defaultdict(list)
+            for device, app, total in db.execute(
+                """SELECT device, tool, count(*) FROM events
+                WHERE source='phone' AND action='ACTIVITY_RESUMED' AND day >= ? AND day < ?
+                GROUP BY day, device, tool""", ((ctx.day - dt.timedelta(days=14)).isoformat(), ctx.day.isoformat()),
+            ):
+                prior_resumes[device, app].append(total)
+            baselines = {key: median(totals) for key, totals in prior_resumes.items() if len(totals) >= 5}
+            present = Counter(event["source"] for event in events)
+            for source in USAGE_SOURCES:
+                latest = db.execute("SELECT max(time) FROM events WHERE source=? AND time < ?", (source, end)).fetchone()[0]
+                if not latest:
+                    statuses.append(f"{source} no indexed evidence yet")
+                elif not present[source]:
+                    seen = parse_iso(latest).astimezone(ctx.start.tzinfo)
+                    cadence = config.get(source, {}).get("days")
+                    stale = " stale" if cadence and ctx.end - seen >= dt.timedelta(days=cadence) else ""
+                    statuses.append(f"{source}{stale}, last {seen:%d %b %H:%M}")
+        events = [event for event in events if event["source"] in USAGE_SOURCES
+                  and event["source"] not in {"browser", "google-tasks"}]
+        audible = defaultdict(list)
+        for event in events:
+            event["when"] = parse_iso(event["time"]).astimezone(ctx.start.tzinfo)
+            if event["source"] == "music-events" and event["action"] == "audible-start":
+                audible[event["target"]].append(event["when"])
+        events = [event for event in events if not (
+            event["source"] == "music-history" and event["tool"] == "music-tool"
+            and any(abs(event["when"] - at) <= dt.timedelta(seconds=30) for at in audible[event["target"]])
+        )]
+        rows.extend(usage_episodes(events, previous_tools, baselines))
+    coverage = " · ".join(statuses) if statuses else "indexed evidence from every monitored source"
+    return [Activity(ctx.start, "usage-coverage", f"Coverage as of day end: {coverage} [usage.sqlite] · "
+                     "Browser history may include automation; app resumes and playback events show recorded signals.",
+                     "usage", "usage:coverage"),
+            *rows[:ctx.limit_per_source]]
+
+
 COLLECTORS: dict[str, Collector] = {
     "calendar": collect_calendar,
     "email": collect_email,
@@ -986,8 +1237,10 @@ COLLECTORS: dict[str, Collector] = {
     "code-prompt": collect_code_prompts,
     "shell": collect_shell,
     "whatsapp": collect_whatsapp,
+    "usage": collect_usage,
+    "food": collect_food,
 }
-PATCHABLE_SOURCES = {"browser", "calendar", "code-prompt", "email", "personal-email", "shell", "whatsapp"}
+PATCHABLE_SOURCES = {"browser", "calendar", "code-prompt", "email", "personal-email", "shell", "whatsapp", "usage", "food"}
 
 
 def parse_sources(value: str) -> list[str]:
@@ -1150,7 +1403,11 @@ def patch_reports(output_dir: Path, sources: list[str], generated_at: dt.datetim
         old_patch_rows = [row for row in old_rows if row.type in patch_types]
         if not old_patch_rows and not new_rows:
             continue
-        rows = merge_patch_rows(old_rows, new_rows, patch_types)
+        day_patch_types = patch_types
+        if "usage" in sources and not Path(os.environ.get("USAGE_DB") or USAGE_DB).expanduser().is_file():
+            # A missing index is a coverage update, not evidence to erase prior episodes.
+            day_patch_types = patch_types - {"usage"}
+        rows = merge_patch_rows(old_rows, new_rows, day_patch_types)
         old_snapshot = report_snapshot(old_rows)
         new_snapshot = report_snapshot(rows)
         if old_snapshot == new_snapshot:
@@ -1222,7 +1479,7 @@ def main(
     patch_sources: str = typer.Option(
         "auto",
         "--patch-sources",
-        help="Patch sources: auto, all, or comma/space list. Patchable: browser, calendar, code-prompt, email, personal-email, shell, whatsapp.",
+        help=f"Patch sources: auto, all, or comma/space list. Patchable: {', '.join(sorted(PATCHABLE_SOURCES))}.",
     ),
     show_describe: bool = typer.Option(False, "--describe", help="Print machine-readable CLI metadata and exit."),
 ) -> None:
