@@ -3,10 +3,14 @@
 import datetime as dt
 import importlib.machinery
 import importlib.util
+import sqlite3
 import sys
 from pathlib import Path
 
 from typer.testing import CliRunner
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+import usage
 
 loader = importlib.machinery.SourceFileLoader("servicestatus", str(Path(__file__).parents[1] / "servicestatus"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -30,6 +34,42 @@ def records(*lines, result="done", exit_status=None):
 
 def by_job(runs):
     return {r.job: (r.level, r.message) for r in runs}
+
+
+def test_service_index_warns_only_after_refresh_misses_journal_runs(monkeypatch, tmp_path):
+    path = tmp_path / "usage.sqlite"
+    monkeypatch.setenv("USAGE_DB", str(path))
+    monkeypatch.setenv("USAGE_CONFIG", str(Path(usage.__file__).with_name("usage.toml")))
+    indexed = dt.datetime.fromisoformat("2026-12-11T09:05:55+08:00")
+    catchup = dt.datetime.fromisoformat("2026-12-13T09:30:17+08:00")
+    with sqlite3.connect(path) as db:
+        db.executescript(usage.SCHEMA)
+        db.execute("INSERT INTO events (source, time) VALUES ('services', ?)",
+                   (indexed.astimezone(dt.UTC).isoformat(timespec="microseconds"),))
+
+    previous = ss.Run("daily-activities", "usage-build", indexed + dt.timedelta(hours=21), "ok")
+    runs = [
+        ss.Run("servicestatus", "servicestatus", indexed + dt.timedelta(hours=20), "ok"),
+        previous,
+        ss.Run("servicestatus", "servicestatus", catchup - dt.timedelta(minutes=17), "ok"),
+    ]
+
+    def service_rows(now, runs):
+        return [row for row in ss.usage_coverage(now, runs) if row["job"] == "services"]
+
+    assert service_rows(catchup - dt.timedelta(minutes=16), runs) == []
+    refresh = ss.Run("daily-activities", "usage-build", catchup, "ok")
+    now = catchup + dt.timedelta(minutes=1)
+    assert service_rows(now, [*runs, ss.dataclasses.replace(refresh, level="fail")]) == []
+    (row,) = service_rows(now, [*runs, refresh])
+    assert row["level"] == "warn"
+    assert next(ss.text_lines([row], 80, False)).endswith(
+        "journalctl --user -u daily-activities -g 'usage-build|indexing services'"
+    )
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE events SET time=?", (catchup.astimezone(dt.UTC).isoformat(timespec="microseconds"),))
+    (row,) = service_rows(now, [*runs, refresh])
+    assert row["level"] == "ok"
 
 
 def test_active_timer_with_first_run_ahead_is_not_overdue(monkeypatch):

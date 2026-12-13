@@ -356,7 +356,7 @@ def overdue(periods: dict[str, float], now: dt.datetime) -> list[dict]:
     return rows
 
 
-def usage_coverage(now: dt.datetime) -> list[dict]:
+def usage_coverage(now: dt.datetime, runs: list[Run]) -> list[dict]:
     """Surface current source freshness in the normal service table and alert flow."""
     import tomllib
     from contextlib import closing
@@ -381,6 +381,17 @@ def usage_coverage(now: dt.datetime) -> list[dict]:
         since = dt.datetime.fromisoformat(source["newest"]).astimezone(now.tzinfo) if source["newest"] else None
         age = source["age_days"]
         message = source.get("error") or (f"latest event {age:g} days ago" if since else "no indexed events")
+        if source["source"] == "services" and level != "ok":
+            build = max((r for r in runs if (r.service, r.job) == ("daily-activities", "usage-build")),
+                        key=lambda r: r.end, default=None)
+            if build is None or build.level != "ok":
+                continue
+            # The usage index scans the journal at most once per UTC day.
+            scan_day = build.end.astimezone(dt.UTC).date()
+            if not any((since is None or r.end.replace(microsecond=0) > since)
+                       and r.end.astimezone(dt.UTC).date() < scan_day for r in runs):
+                continue
+            message = "Service runs missing from index · journalctl --user -u daily-activities -g 'usage-build|indexing services'"
         if source["source"] == "phone" and state in {"stale", "expired"}:
             message += f" · Android events start expiring in {max(0, 10 - int(age))} days, connect the phone"
         rows.append(dict(level=level, service="usage", job=source["source"], time=source["newest"], message=message,
@@ -407,7 +418,8 @@ def text_lines(rows: list[dict], width: int, use_color: bool):
             tail = tail.removeprefix(f"{row['job']} ")
         if row["failed"] and row["runs"] > 1:
             tail = f"[{row['failed']}/{row['runs']} not ok] {tail}".rstrip()
-        tail = tail[: max(width - len(head) - 4, 20)] if len(head) + 3 + len(tail) > width else tail
+        if (row["service"], row["job"]) != ("usage", "services") and len(head) + 3 + len(tail) > width:
+            tail = tail[: max(width - len(head) - 4, 20)]
         if use_color and tail:
             tail = f"{COLOR[row['level']]}{tail}\x1b[0m"
         yield f"{head}  {tail}".rstrip()
@@ -439,7 +451,7 @@ def main(
     if "sync-plutonium.service" in units:
         rows += every_run(sync_repo_skips(since, now, show_all), since)
     if not until:
-        rows += overdue(periods, now) + usage_coverage(now)
+        rows += overdue(periods, now) + usage_coverage(now, runs)
     rows = [r for r in rows if name.lower() in f"{r['service']} {r['job']}".lower()]
     hidden = [r for r in rows if r["persistent"]]
     rows = [r for r in rows if not r["persistent"]]

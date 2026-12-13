@@ -2,6 +2,23 @@
 
 Prompts for setup.{fish,bash}, setup/*
 
+## Improve serviceusage logs, 13 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+`serviceusage` reported `🟡 Fri 11 Dec 2026, 09:05:55 am SGT  usage  services  latest event 2.01 days ago`.
+What does this mean? What should I do?
+Could the log message explain both, concisely?
+
+---
+
+If this warning did not require an action, did we need this warning? If yes, rather than check usage-build give me the actual command to run. Else revise to warn when required.
+
+<!-- codex resume 01a26d32-3b24-7500-bf7d-012d50a1163b -->
+
 ## Document Android, 12 Dec 2026
 
 <!--
