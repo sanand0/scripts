@@ -1,6 +1,23 @@
 # setup
 
-Prompts for setup.{fish,bash}.
+Prompts for setup.{fish,bash}, setup/*
+
+## Document Android, 12 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+Update my setup/android.md in line with intent and format you can infer from setup/*. My aim is to make the apps and configurations reproducible in my next install while also maintaining an archive of what I've done in the past.
+
+Feel free to use other context about me (see ~/code/skills/anand-laptops/ - and since you're running on graphene, no MCPs required to access stuff) to understand my preferences, when required.
+
+--- <!-- steering -->
+
+~/code/infra/ has a few directories with Android experiments that might be relevant.
+
+<!-- codex resume 01a2689a-1870-7661-9a83-37579b3e39b3 -->
 
 ## Always on top, 04 Dec 2026
 

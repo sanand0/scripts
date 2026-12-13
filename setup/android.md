@@ -1,4 +1,93 @@
-# Android apps
+# Android
+
+Here is the setup for my Android phones.
+
+## Redmi Note 14 Pro 5G, 12 Dec 2026
+
+Model `24090RA29G`, Android 16, Xiaomi HyperOS `3.0.11.0.WOOMIXM`. Apps and system settings checked over USB on graphene.
+
+### Before switching phones
+
+- Keep the old phone available until calls, SMS, WhatsApp history, two-factor codes, and device-bound logins work on the new one. Use Android's cable transfer during first boot when moving between phones. [Android transfer](https://support.google.com/android/answer/13761358)
+- Check Google Authenticator sync or use **Transfer accounts**. Transfer WhatsApp from the old phone or restore its in-app backup. Re-enrol Singpass, banking apps, IBKR Mobile and payment apps as prompted. [Authenticator transfer](https://support.google.com/accounts/answer/1066447)
+- Export anything kept only in an app before switching, such as AntennaPod subscriptions, local notes or files, and SSH client settings. Keep exports, keys and recovery codes in private storage.
+- On graphene, run the archive commands below while the old phone is still connected. Keep each phone's archive under its own device ID. Use the app's migration or export where you need to restore its private data.
+
+### Settings
+
+- Language **English (United Kingdom)** and **24-hour time**.
+- **Dark mode**, **automatic brightness**, screen sleeps after **1 minute**, font scale **0.9×**. Keep **auto-rotate off**.
+- **Gesture navigation** with the gesture indicator hidden. Keep the **Xiaomi System Launcher**.
+- **Edge** for web links, **Google Phone** for calls, **Google Messages** for SMS, and **Google** for autofill. **PixelBoard** for typing, with **Gboard** also enabled.
+- Two SIMs, **Singtel hi!** for Singapore and **Airtel** for India. On 24 Nov, Singtel was the default for voice and data, with Airtel roaming. Check calls, OTP SMS and the data SIM after moving them.
+- Quick Settings starts with **Wi-Fi calling (both SIMs)**, **Wi-Fi**, **mobile data**, **Battery Saver**, **Ultra Battery Saver**, **rotation**, **hotspot**, **mute** and **Do Not Disturb**.
+
+### Apps
+
+Install from Google Play where indicated. Use the built-in copy where the phone already ships the app. Start with account access and SIM apps, then add the rest as needed.
+
+| Use | Google Play |
+| --- | --- |
+| Sign-in and identity | [Google Authenticator](https://play.google.com/store/apps/details?id=com.google.android.apps.authenticator2), [Singpass](https://play.google.com/store/apps/details?id=sg.ndi.sp), [Digi Yatra](https://play.google.com/store/apps/details?id=org.digiyatra.org) |
+| Banking and payments | [OCBC Singapore](https://play.google.com/store/apps/details?id=com.ocbc.mobile), [HSBC India](https://play.google.com/store/apps/details?id=in.hsbc.hsbcindia), [HSBCnet](https://play.google.com/store/apps/details?id=com.hsbc.hsbcnet), [IBKR Mobile](https://play.google.com/store/apps/details?id=atws.app), [Paytm](https://play.google.com/store/apps/details?id=net.one97.paytm), [Google Pay India](https://play.google.com/store/apps/details?id=com.google.android.apps.nbu.paisa.user), [Google Wallet](https://play.google.com/store/apps/details?id=com.google.android.apps.walletnfcrel) |
+| SIMs and local services | [Singtel hi!App](https://play.google.com/store/apps/details?id=com.singtel.hiaccount), [Airtel Thanks](https://play.google.com/store/apps/details?id=com.myairtelapp), [Howden MediHub](https://play.google.com/store/apps/details?id=com.skubbs.medihub), [SP Utilities](https://play.google.com/store/apps/details?id=sg.com.singaporepower.spservices) |
+| Travel and food | [Grab](https://play.google.com/store/apps/details?id=com.grabtaxi.passenger), [Gojek](https://play.google.com/store/apps/details?id=com.gojek.app), [SimplyGo](https://play.google.com/store/apps/details?id=sg.com.transitlink), [Rapido](https://play.google.com/store/apps/details?id=com.rapido.passenger), [FairPrice](https://play.google.com/store/apps/details?id=com.fairprice.mcomapp), [Starbucks Singapore](https://play.google.com/store/apps/details?id=com.starbucks.singapore), [Swiggy](https://play.google.com/store/apps/details?id=in.swiggy.android) |
+| Messaging and work | [WhatsApp](https://play.google.com/store/apps/details?id=com.whatsapp), [Telegram](https://play.google.com/store/apps/details?id=org.telegram.messenger), [Google Chat](https://play.google.com/store/apps/details?id=com.google.android.apps.dynamite), [Teams](https://play.google.com/store/apps/details?id=com.microsoft.teams), [Zoom](https://play.google.com/store/apps/details?id=us.zoom.videomeetings), [Discord](https://play.google.com/store/apps/details?id=com.discord), [GitHub](https://play.google.com/store/apps/details?id=com.github.android) |
+| Browser and files | [Edge](https://play.google.com/store/apps/details?id=com.microsoft.emmx), [Dropbox](https://play.google.com/store/apps/details?id=com.dropbox.android), [Files by Google](https://play.google.com/store/apps/details?id=com.google.android.apps.nbu.files), [LocalSend](https://play.google.com/store/apps/details?id=org.localsend.localsend_app), [Share to Clipboard](https://play.google.com/store/apps/details?id=me.thomasvt.sharetoclipboard), [ShareMe](https://play.google.com/store/apps/details?id=com.xiaomi.midrop) |
+| Google utilities | [Calendar](https://play.google.com/store/apps/details?id=com.google.android.calendar), [Tasks](https://play.google.com/store/apps/details?id=com.google.android.apps.tasks), [Home](https://play.google.com/store/apps/details?id=com.google.android.apps.chromecast.app), [Lens](https://play.google.com/store/apps/details?id=com.google.ar.lens), [Find Hub](https://play.google.com/store/apps/details?id=com.google.android.apps.adm) |
+| AI and remote access | [ChatGPT](https://play.google.com/store/apps/details?id=com.openai.chatgpt), [Claude](https://play.google.com/store/apps/details?id=com.anthropic.claude), [Claude Duet](https://play.google.com/store/apps/details?id=com.anthropic.aibo), [Google AI Edge Gallery](https://play.google.com/store/apps/details?id=com.google.ai.edge.gallery), [Tailscale](https://play.google.com/store/apps/details?id=com.tailscale.ipn), [T3 Code](https://play.google.com/store/apps/details?id=com.t3tools.t3code) |
+| Reading, media and social | [AntennaPod](https://play.google.com/store/apps/details?id=de.danoeh.antennapod), [ReadEra](https://play.google.com/store/apps/details?id=org.readera), [Feedly](https://play.google.com/store/apps/details?id=com.devhd.feedly), [LinkedIn](https://play.google.com/store/apps/details?id=com.linkedin.android), [Instagram](https://play.google.com/store/apps/details?id=com.instagram.android), [X](https://play.google.com/store/apps/details?id=com.twitter.android), [Baba Is You](https://play.google.com/store/apps/details?id=org.hempuli.baba) |
+| Camera and health | [Open Camera](https://play.google.com/store/apps/details?id=net.sourceforge.opencamera), [Sensor Logger](https://play.google.com/store/apps/details?id=com.kelvin.sensorapp), [Google Fit](https://play.google.com/store/apps/details?id=com.google.android.apps.fitness), [Fitdays](https://play.google.com/store/apps/details?id=cn.fitdays.fitdays) |
+
+On the Redmi, Gmail, Contacts, Maps, Drive, Meet, Photos, YouTube, YouTube Music, Gemini, Google Phone, Messages and Gboard are already present. Use the phone's updater for the Xiaomi launcher and built-in utilities.
+
+- Install [F-Droid](https://f-droid.org/docs/Get_F-Droid/), then [Haven](https://f-droid.org/packages/sh.haven.app/), [Twig](https://f-droid.org/packages/com.twig.app/) and [Termux](https://f-droid.org/packages/com.termux/) from its repository.
+- Install the [PixelBoard GitHub release](https://github.com/Akshayykadam/PixelBoard/releases) (`com.akshaykadam.pixelboard`). Under **Languages & input → On-screen keyboard**, enable PixelBoard and select it as the current keyboard. The installed build reports `18.6.3.1002251336-release-arm64-v8a`.
+
+### Connect to graphene and Plutonium
+
+- Sign in to the existing tailnet in Tailscale. In Haven, save `sanand@graphene:22` (Tailscale SSH) and `Anand@plutonium:22` (Windows OpenSSH with the phone's SSH key). Confirm access on the new phone. Plutonium's firewall rule matches the phone's Tailscale IP, so update it if that IP changes. [Linux setup](linux.md) · [Windows Git and SSH](windows.md#git-and-ssh)
+- To reopen the same Fish session on graphene, set Haven's **Session manager** to **None**, enable **Request PTY**, and set **Remote command** to `tmux new-session -A -s mobile`. Graphene's [tmux config](../.tmux.conf) sets Fish as the default shell. [Haven setup notes, 29 Nov 2026](https://chatgpt.com/c/6b0bf51e-02ac-83ec-96e5-f4be2c5982d7)
+- For music, unlock the phone, select **USB → File transfer**, and open it in Files on graphene so GVFS mounts it. With one phone mounted, run the commands below to copy from `~/Music`. [USB file transfer notes](https://github.com/sanand0/infra/blob/main/android-file-transfer/README.md)
+
+```bash
+~/code/scripts/phonemusic path
+~/code/scripts/phonemusic sync
+```
+
+### USB debugging and archive
+
+On HyperOS, tap the OS version repeatedly under **Settings → About phone** to enable Developer options. Under **Additional settings → Developer options**, enable **USB debugging**, leave **Wireless debugging** off, then connect over USB, unlock and authorize graphene. For UI input through ADB, Xiaomi also uses **USB debugging (Security settings)**. **Install via USB** is for APK install experiments. [ADB and Xiaomi USB permissions](linux.md#android-debugging-adb)
+
+```bash
+adb -d get-state                                    # Expect: device
+~/code/scripts/phonesync --dry-run                   # Check the target and archive path
+~/code/scripts/phonesync                             # Regular sync: records + shared-file inventory
+# Before switching: ~/code/scripts/phonesync --files all --attachments
+~/code/scripts/phonesync verify                      # If several archives exist, pass --device DEVICE-ID
+```
+
+Archive data lives under `~/Documents/data/phone-DEVICE-ID/` on graphene. The full sync keeps shell-readable records, package metadata and settings. Shared-file bytes and standalone attachments require the options above. App-private data needs each app's own transfer or export. The [Linux timer and USB attach rule](linux.md#android-app-usage-archive) collect usage separately. When changing phones, put the new serial in the local timer config and attach rule. [Archive format and limits](https://github.com/sanand0/infra/blob/main/phone-sync/README.md)
+
+After setup, open the default browser, send an SMS, test keyboard dictation, check recovered chats and an Authenticator-backed sign-in, and connect from Haven. Compare the new phone's package inventory and update the dated setup notes when the setup changes.
+
+```bash
+adb -d shell pm list packages -3 -i --user 0 | tr -d '\r' | sort
+```
+
+## Notes
+
+### 24 Nov 2026 — SIM app monitoring
+
+USB ADB could read prepaid balance and expiry from Singtel hi!App and bill/roaming details from Airtel Thanks after signing in. The experiment includes runnable scripts. [SIM app monitoring](https://github.com/sanand0/infra/blob/main/usb-debugging/app-monitoring/README.md)
+
+### 13–15 Oct 2026 — USB experiments
+
+Set up ADB on HyperOS and compared direct ADB, mobile-mcp, Android-MCP and Mobilerun. Direct ADB was the quickest option for repeatable commands. The probe APK (`net.sanand.probe`) belongs to these experiments. [USB research](https://github.com/sanand0/infra/blob/main/usb-debugging/research.md) · [Mobilerun comparison](https://github.com/sanand0/infra/blob/main/usb-debugging/mobilerun.md) · [Android-MCP comparison](https://github.com/sanand0/infra/blob/main/usb-debugging/android-mcp.md)
+
+### 2025 — Play Store app ratings
+
+This is my legacy Play library and its original ratings, including apps I tried, evaluated or had bundled on a phone. The snippet records how the list was collected.
 
 ```js
 // On https://play.google.com/apps run this in devtools and deduplicate
