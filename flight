@@ -1,0 +1,662 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = ["typer"]
+# requires-python = ">=3.11"
+# ///
+"""Manage Graphene battery settings and compare recent discharge samples.
+
+Examples:
+    flight
+    flight report | moor
+    flight restore
+"""
+
+import curses
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import time
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Annotated, Literal
+
+import typer
+from sanand_observability import new_run
+
+HOME = Path.home()
+ROOT = Path(os.getenv("XDG_STATE_HOME") or HOME / ".local/state") / "flight"
+STATE = ROOT / "restore.json"
+LOG = ROOT / "samples.jsonl"
+BAT = Path("/sys/class/power_supply/BAT0")
+VITALS = HOME / ".local/share/gnome-shell/extensions/Vitals@CoreCoding.com/schemas"
+TRACKER = "org.freedesktop.Tracker3.Miner.Files"
+# Label, target, read command, write command (value appended)
+CONTROLS = {
+    "profile": (
+        "Power saver",
+        "power-saver",
+        ["powerprofilesctl", "get"],
+        ["powerprofilesctl", "set"],
+    ),
+    "wifi": (
+        "Wi-Fi (disconnects)",
+        "disabled",
+        ["nmcli", "radio", "wifi"],
+        ["nmcli", "radio", "wifi"],
+    ),
+    "dropbox": ("Dropbox sync (quit)", "stopped", [], ["dropbox"]),
+}
+for name, label, schema, key, options in [
+    (
+        "gpu",
+        "Vitals NVIDIA polling",
+        "org.gnome.shell.extensions.vitals",
+        "show-gpu",
+        ["--schemadir", str(VITALS)],
+    ),
+    ("index", "Tracker on battery", TRACKER, "index-on-battery", []),
+    (
+        "initial",
+        "First scan on battery",
+        TRACKER,
+        "index-on-battery-first-time",
+        [],
+    ),
+]:
+    base = ["gsettings", *options]
+    CONTROLS[name] = (
+        label,
+        "false",
+        base + ["get", schema, key],
+        base + ["set", schema, key],
+    )
+for name, label in [
+    ("sync-plutonium", "Hourly repo sync"),
+    ("ai-chat-viewer-index", "Chat indexing"),
+]:
+    unit = name + ".timer"
+    CONTROLS[name] = (
+        label + " timer",
+        "inactive",
+        ["systemctl", "--user", "show", "-p", "ActiveState", "--value", unit],
+        ["systemctl", "--user"],
+    )
+
+
+def run(args):
+    if args == ["dropbox", "start"]:
+        # dropboxd inherits the launcher's stderr and may keep a pipe open indefinitely.
+        try:
+            subprocess.run(
+                args,
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=70,
+            )
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            if read("dropbox") != "running":
+                raise
+        return
+    result = subprocess.run(
+        args,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=12,
+        env=dict(os.environ, LC_ALL="C"),
+    )
+    if result.returncode:
+        raise RuntimeError(
+            result.stderr.strip() or result.stdout.strip() or args[0] + " failed"
+        )
+    return result.stdout.strip()
+
+
+def read(name):
+    if name == "dropbox":
+        try:
+            pid = int((HOME / ".dropbox/dropbox.pid").read_text())
+            command = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except FileNotFoundError:
+            return "stopped"
+        return "running" if b"dropbox" in command.lower() else "stopped"
+    value = run(CONTROLS[name][2])
+    allowed = {
+        "profile": {"balanced", "performance", "power-saver"},
+        "wifi": {"enabled", "disabled"},
+    }
+    valid = allowed.get(
+        name,
+        {"active", "inactive"}
+        if CONTROLS[name][1] == "inactive"
+        else {"true", "false"},
+    )
+    if value not in valid:
+        raise RuntimeError(value or "unknown state")
+    return value
+
+
+def write(name, value):
+    _, target, _, args = CONTROLS[name]
+    if name == "wifi":
+        args = args + ["on" if value == "enabled" else "off"]
+    elif name == "dropbox":
+        args = args + ["start" if value == "running" else "stop"]
+    elif target == "inactive":
+        args = args + ["start" if value == "active" else "stop", name + ".timer"]
+    else:
+        args = args + [value]
+    run(args)
+    for _ in range(20):
+        if read(name) == value:
+            return
+        time.sleep(0.25)
+    raise RuntimeError("change unconfirmed, refresh and retry")
+
+
+def save(saved):
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(saved, indent=2))
+    tmp.replace(STATE)
+
+
+def opposite(name):
+    target = CONTROLS[name][1]
+    return {
+        "power-saver": "balanced",
+        "disabled": "enabled",
+        "stopped": "running",
+        "false": "true",
+        "inactive": "active",
+    }[target]
+
+
+def goal(name, current, saved):
+    target = CONTROLS[name][1]
+    return (
+        saved[name]
+        if name in saved and current != saved[name]
+        else (opposite(name) if current == target else target)
+    )
+
+
+def change(name, saved, trace, restore=False, expected=None):
+    start = time.monotonic()
+    current = read(name)
+    if expected is not None and current != expected:
+        raise RuntimeError("state changed externally, refresh first")
+    if not restore and saved.get(name) == current:
+        del saved[name]
+    desired = saved[name] if restore else goal(name, current, saved)
+    trace.event(
+        "change_start",
+        {"control": name, "before": current, "desired": desired, "restore": restore},
+    )
+    if name in saved:
+        # A profile can have three values. Preserve a third value selected externally.
+        if current != goal(name, saved[name], {}) and current != saved[name]:
+            desired = current
+    else:
+        saved[name] = current
+        save(saved)
+    if current != desired:
+        write(name, desired)
+    if desired == saved[name] or desired == current:
+        del saved[name]
+        save(saved)
+    trace.event(
+        "change_finish",
+        {
+            "control": name,
+            "actual": desired,
+            "duration_ms": round(1000 * (time.monotonic() - start)),
+        },
+    )
+    return desired
+
+
+ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+
+
+def apply(names, saved, trace, restore=False, expected=None):
+    failures = []
+    for name in names:
+        try:
+            change(name, saved, trace, restore, expected)
+        except ERRORS as error:
+            failures.append(f"{name}: {error}")
+            trace.event("change_failed", {"control": name, "error": str(error)})
+    return failures
+
+
+def header(info):
+    watts = info["watts"]
+    if watts:
+        minutes = round(info["wh"] * 60 / watts)
+        return f"{watts:.1f} W   {info['percent']:.1f}%   ~{minutes // 60}h {minutes % 60:02}m left"
+    return f"{info['status']}   {info['percent']:.1f}%   runtime unavailable"
+
+
+def battery():
+    status = (BAT / "status").read_text().strip()
+    watts = (
+        int((BAT / "power_now").read_text()) / 1e6 if status == "Discharging" else None
+    )
+    energy = int((BAT / "energy_now").read_text())
+    full = int((BAT / "energy_full").read_text())
+    return {
+        "status": status,
+        "percent": round(100 * energy / full, 2)
+        if full
+        else int((BAT / "capacity").read_text()),
+        "watts": watts,
+        "wh": energy / 1e6,
+    }
+
+
+def snapshot():
+    ticks = {}
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            line = path.read_text(errors="replace")
+            command, _, fields = line.rpartition(")")
+            fields = fields.split()
+            name = command.split("(", 1)[1]
+            if name.startswith("kworker/"):
+                name = "kworker"
+            ticks[(int(path.parent.name), fields[19], name)] = int(fields[11]) + int(
+                fields[12]
+            )
+        except (OSError, IndexError, ValueError):
+            continue
+    return time.monotonic(), ticks
+
+
+def sample(previous, saved, values, trace):
+    now, ticks = snapshot()
+    elapsed = now - previous[0]
+    totals = Counter()
+    busiest = {}
+    hz = os.sysconf("SC_CLK_TCK")
+    for key, count in ticks.items():
+        pid, _, name = key
+        delta = count - previous[1].get(key, count)
+        if delta <= 0:
+            continue
+        cpu = 100 * delta / hz / elapsed
+        totals[name] += cpu
+        busiest[name] = max(busiest.get(name, (0, 0)), (cpu, pid))
+    related = {"dropbox": 0.0, "index": 0.0}
+    for process, cpu in totals.items():
+        if process.lower().startswith("dropbox"):
+            related["dropbox"] += cpu
+        elif process.startswith(("tracker-miner", "tracker-extract")):
+            related["index"] += cpu
+    row = dict(
+        related={k: round(v, 2) for k, v in related.items()},
+        settings=values.copy(),
+        run_id=trace.run_id,
+        time=int(time.time()),
+        seconds=round(elapsed, 2),
+        **battery(),
+        changes=list(saved),
+        cpu={n: round(v, 2) for n, v in totals.most_common(12)},
+        pid={n: busiest[n][1] for n, _ in totals.most_common(12)},
+    )
+    for field, path in {
+        "nvidia": "/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+        "brightness": "/sys/class/backlight/intel_backlight/brightness",
+    }.items():
+        try:
+            row[field] = Path(path).read_text().strip()
+        except OSError:
+            pass
+    if LOG.exists() and LOG.stat().st_size > 4000000:
+        LOG.replace(LOG.with_suffix(".old"))
+    with LOG.open("a") as stream:
+        stream.write(json.dumps(row) + "\n")
+    return (now, ticks), row
+
+
+def inspect_process(pid):
+    if pid <= 0 or not Path(f"/proc/{pid}/stat").exists():
+        print("PID unavailable. Check the latest sample.")
+        return
+    number = str(pid)
+    subprocess.run(
+        ["ps", "-p", number, "-o", "pid,ppid,etime,rss,comm,unit,uunit"], check=False
+    )
+    try:
+        executable = os.readlink(f"/proc/{pid}/exe")
+        print("Executable", executable, flush=True)
+        if Path(executable).name in {"code", "msedge", "chrome", "chromium"}:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            for arg in args:
+                if arg.startswith((b"--type=", b"--utility-sub-type=")):
+                    print(arg.decode(errors="replace"), flush=True)
+        if shutil.which("dpkg-query"):
+            subprocess.run(
+                ["dpkg-query", "-S", executable], check=False, stderr=subprocess.DEVNULL
+            )
+    except OSError:
+        pass
+    if shutil.which("witr"):
+        try:
+            print(run(["witr", "--pid", number, "--short", "--no-color"]), flush=True)
+        except ERRORS as error:
+            print(error)
+    elif shutil.which("pstree"):
+        subprocess.run(["pstree", "-ps", number], check=False)
+    if shutil.which("pidstat"):
+        subprocess.run(["pidstat", "-u", "-d", "-p", number, "2", "1"], check=False)
+
+
+def summary(rows):
+    discharge = [r["watts"] for r in rows if r["watts"] is not None]
+    if not rows:
+        return ["Waiting for discharge samples"]
+    lines = [
+        f"{len(discharge)} discharge samples | mean {sum(discharge) / len(discharge):.1f} W"
+        if discharge
+        else "On AC"
+    ]
+    cpu = Counter()
+    seconds = sum(row["seconds"] for row in rows)
+    for row in rows:
+        for name, value in row["cpu"].items():
+            cpu[name] += value * row["seconds"] / seconds
+    hints = {
+        "msedge": "Shift+Esc: inspect tabs before going offline",
+        "code": "Help > Open Process Explorer; hide busy previews",
+        "dropbox": "Stop sync after downloads finish",
+        "tracker-miner-f": "Check indexing on battery",
+        "kworker": "Inspect kernel stack during spike",
+        "ffmpeg": "Check for an active recording",
+    }
+    for name, total in cpu.most_common(6):
+        pid = rows[-1]["pid"].get(name, "-")
+        hint = hints.get(name.lower(), "Inspect if unneeded")
+        lines.append(f"{total:5.1f}% {name:15.15} {pid!s:>7}  {hint}")
+    return lines
+
+
+def update(name, saved, trace, restore, expected):
+    failures = apply([name], saved, trace, restore, expected)
+    return states([name]), failures
+
+
+def states(names):
+    result = {}
+    for name in names:
+        try:
+            result[name] = read(name)
+        except ERRORS:
+            result[name] = "?"
+    return result
+
+
+def timer_costs():
+    costs = {}
+    for name, (_, target, *_) in CONTROLS.items():
+        if target != "inactive":
+            continue
+        try:
+            ns = int(
+                run(
+                    [
+                        "systemctl",
+                        "--user",
+                        "show",
+                        "-p",
+                        "CPUUsageNSec",
+                        "--value",
+                        name + ".service",
+                    ]
+                )
+            )
+            if 0 <= ns < 2**64 - 1:
+                costs[name] = round(ns / 1e9, 2)
+        except ERRORS:
+            continue
+    return costs
+
+
+def impact(name, row, costs):
+    if name in costs:
+        return f"{costs[name]:.1f}s CPU/run"
+    if name in row.get("related", {}):
+        return f"{row['related'][name]:.1f}% CPU"
+    return {
+        "profile": "CPU power policy",
+        "wifi": "Radio",
+        "gpu": "GPU " + row.get("nvidia", "?"),
+        "initial": "First scan only",
+        "index": "Sampling",
+        "dropbox": "Sampling",
+    }.get(name, "Future runs")
+
+
+def display(screen, saved, trace, worker):
+    curses.curs_set(0)
+    names = list(CONTROLS)
+    index = 0
+    recent = deque(maxlen=10)
+    previous = snapshot()
+    message = "CPU = related activity, possible saving only. * = changed"
+    values = {}
+    pending = {name: worker.submit(states, [name]) for name in names}
+    costs = {}
+    cost_job = worker.submit(timer_costs)
+    failures = []
+    while True:
+        if cost_job and cost_job.done():
+            costs = cost_job.result()
+            cost_job = None
+            trace.event("timer_cpu_seconds", costs)
+        for name, job in list(pending.items()):
+            if not job.done():
+                continue
+            result = job.result()
+            if isinstance(result, tuple):
+                result, errors = result
+                failures.extend(errors)
+                message = " | ".join(failures) or "Done"
+            values.update(result)
+            del pending[name]
+            if not pending:
+                for item in list(saved):
+                    if values.get(item) == saved[item] and not failures:
+                        trace.event(
+                            "already_restored", {"control": item, "actual": saved[item]}
+                        )
+                        del saved[item]
+                        save(saved)
+                if message in {"Refresh requested", "Restoring all"}:
+                    message = "Done"
+                trace.event("settings", {"values": values.copy()})
+        remaining = (60 if recent else 3) - (time.monotonic() - previous[0])
+        if remaining <= 0:
+            previous, row = sample(
+                previous, saved, values | dict.fromkeys(pending, "pending"), trace
+            )
+            if recent:
+                for process, cpu in row["cpu"].items():
+                    if cpu >= 5 and all(process not in old["cpu"] for old in recent):
+                        trace.event(
+                            "new_busy_process",
+                            {
+                                "process": process,
+                                "cpu": cpu,
+                                "pid": row["pid"][process],
+                            },
+                        )
+            recent.append(row)
+            remaining = 60
+        screen.erase()
+        height, width = screen.getmaxyx()
+
+        def line(y, text, style=0, height=height, width=width):
+            if 0 <= y < height:
+                screen.addnstr(y, 0, text.replace("\n", " "), max(0, width - 2), style)
+
+        line(0, header(battery()) + f"   |   {len(saved)} to restore", curses.A_BOLD)
+        line(1, "    Setting                   Now           Next          Impact")
+        for i, name in enumerate(names):
+            label = CONTROLS[name][0]
+            current = values.get(name, "?")
+            icon = (
+                "🟡"
+                if name in pending
+                else "⚪"
+                if current == "?"
+                else "🔴"
+                if current
+                in {
+                    "inactive",
+                    "disabled",
+                    "false",
+                    "stopped",
+                    "balanced",
+                    "performance",
+                }
+                else "🟢"
+            )
+            target = (
+                goal(name, current, saved)
+                if current != "?" and name not in pending
+                else "..."
+            )
+            line(
+                i + 2,
+                f"{icon}{'*' if name in saved else ' '} {label:25} {current:13} {target:13} {impact(name, recent[-1] if recent else {}, costs)}",
+                curses.A_REVERSE if i == index else 0,
+            )
+        lines = ["CPU (% of one core) / busiest PID in last sample", *summary(recent)]
+        for y, text in enumerate(lines, len(names) + 3):
+            if y < height - 2:
+                line(y, text)
+        line(height - 2, message)
+        line(
+            height - 1,
+            "Up/down  Space toggle  r refresh  a restore all  q quit & keep",
+            curses.A_BOLD,
+        )
+        screen.timeout(
+            max(1, min(200 if pending or cost_job else 60000, int(remaining * 1000)))
+        )
+        key = screen.getch()
+        if key in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k")):
+            index = (index + (1 if key in (curses.KEY_DOWN, ord("j")) else -1)) % len(
+                names
+            )
+        if key not in (ord("q"), ord("r"), ord(" "), ord("a")):
+            continue
+        name = names[index]
+        if pending and (key != ord(" ") or name in pending):
+            message = "Pending: " + ", ".join(sorted(pending))
+            continue
+        if not pending:
+            failures.clear()
+        if key == ord("q"):
+            return
+        if key == ord("r"):
+            pending = {item: worker.submit(states, [item]) for item in names}
+            cost_job = worker.submit(timer_costs)
+            message = "Refresh requested"
+            continue
+        if height < len(names) + 5 or width < 65:
+            message = "Enlarge terminal to 65 x 13 to change settings"
+            continue
+        name = names[index]
+        restore = key == ord("a")
+        selected = list(saved) if restore else [name]
+        if not selected:
+            message = "Nothing to restore"
+            continue
+        message = "Restoring all" if restore else "Changing " + name
+        for item in selected:
+            pending[item] = worker.submit(
+                update, item, saved, trace, restore, None if restore else values[item]
+            )
+
+
+def main(
+    action: Annotated[
+        Literal["tui", "restore", "report", "status", "inspect"], typer.Argument()
+    ] = "tui",
+    pid: Annotated[int | None, typer.Argument()] = None,
+):
+    if action == "inspect":
+        if not pid:
+            raise typer.BadParameter("inspect requires a live PID")
+        return inspect_process(pid)
+    if pid is not None:
+        raise typer.BadParameter("only inspect takes a PID")
+    os.umask(0o077)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if action == "report":
+        rows = deque(maxlen=60)
+        if LOG.exists():
+            for line in LOG.read_text().splitlines():
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        print(*summary(rows), sep="\n")
+        groups = {}
+        for row in rows:
+            if (
+                row["watts"] is not None
+                and row["seconds"] >= 55
+                and "pending" not in row.get("settings", {}).values()
+            ):
+                groups.setdefault(tuple(sorted(row["changes"])), []).append(
+                    row["watts"]
+                )
+        for changes, watts in groups.items():
+            print(
+                f"{sum(watts) / len(watts):.1f} W across {len(watts)} readings with",
+                ", ".join(changes) or "no flight changes",
+            )
+        return
+    with (ROOT / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Quit the other flight session first")
+        saved = json.loads(STATE.read_text()) if STATE.exists() else {}
+        trace = new_run("flight", args={"action": action})
+        exit_code = 1
+        try:
+            session(action, saved, trace)
+            exit_code = 0
+        finally:
+            trace.finish({"pending": list(saved), "exit_code": exit_code})
+
+
+def session(action, saved, trace):
+    if action == "restore":
+        errors = apply(list(saved), saved, trace, True)
+        if errors:
+            raise SystemExit("\n".join(errors))
+        print("Restore complete")
+    elif action == "status":
+        print(battery(), "Pending restore:", saved)
+        for name in CONTROLS:
+            try:
+                print(name, read(name))
+            except ERRORS as error:
+                print(name, error)
+    else:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            curses.wrapper(display, saved, trace, worker)
+
+
+if __name__ == "__main__":
+    main.__doc__ = __doc__
+    typer.run(main)
