@@ -1,0 +1,364 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
+"""Compare Graphene, Plutonium and GitHub; publish clean default branches linearly."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
+    os.environ.pop(key, None)
+os.environ.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+os.environ.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
+
+
+class Blocked(Exception):
+    """An unsafe or unsuccessful Git operation; leave the checkout intact."""
+
+
+def git(path, *args, optional=False):
+    result = subprocess.run(["git", *args], cwd=path, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=180)
+    if result.returncode:
+        if optional:
+            return None
+        detail = (result.stderr or result.stdout).strip().replace("\n", " ")
+        raise Blocked(f"git {args[0]}: {detail[:350]}")
+    return result.stdout.rstrip("\n")
+
+
+def github_url(url):
+    match = re.fullmatch(r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([^/\s]+/[^/\s]+?)(?:\.git)?/?", url or "", re.I)
+    return match[1].lower() if match else None
+
+
+def repo_info(path):
+    """Read the checked-out branch, not other branches or linked worktrees."""
+    if path.is_symlink() or not (path / ".git").is_dir():
+        return None
+    refs = git(path, "for-each-ref", "--format=%(HEAD)%09%(refname:short)%09%(objectname)%09%(upstream:remotename)%09%(upstream:remoteref)", "refs/heads")
+    for line in refs.splitlines():
+        flag, branch, head, remote, ref = line.split("\t")
+        if flag != "*" or not remote or ref != "refs/heads/" + branch:
+            continue
+        url = github_url(git(path, "remote", "get-url", remote, optional=True))
+        if url:
+            return dict(branch=branch, head=head, remote=remote, url=url)
+    return None
+
+
+def preflight(path, info):
+    if repo_info(path) != info:
+        raise Blocked("checkout-changed")
+    for state in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                  "rebase-apply", "sequencer", "BISECT_START", "index.lock", "HEAD.lock"):
+        if (path / ".git" / state).exists():
+            raise Blocked("git-operation-in-progress")
+    if git(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+        raise Blocked("dirty-checkout")
+    if any(line.startswith("S ") or line[:1].islower() for line in git(path, "ls-files", "-v").splitlines()):
+        raise Blocked("skip-worktree-or-assume-unchanged")
+    if {github_url(url) for url in git(path, "remote", "get-url", "--push", "--all", info["remote"]).splitlines()} != {info["url"]}:
+        raise Blocked("different-push-remote")
+
+
+def ancestor(path, old, new):
+    return git(path, "merge-base", "--is-ancestor", old, new, optional=True) is not None
+
+
+def check_ignored(path, old, new):
+    """Block ignored-file collisions and submodule pointer changes before checkout."""
+    if any(line.startswith(":160000 ") or line[8:14] == "160000"
+           for line in git(path, "diff", "--raw", "--no-renames", old, new).splitlines()):
+        raise Blocked("submodule-pointer-change")
+    changed = git(path, "diff", "--name-only", "-z", "--no-renames", old, new).split("\0")
+    ignored = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").split("\0")
+    changed = [x.casefold().rstrip("/") for x in changed if x]
+    for item in ignored:
+        name = item.casefold().rstrip("/")
+        if name and any(name == x or name.startswith(x + "/") or x.startswith(name + "/") for x in changed):
+            raise Blocked(f"ignored-file-collision:{item}")
+
+
+def rebased(path, old, target):
+    """Trial rebase off the live checkout; require the independent three-way tree."""
+    bases = git(path, "merge-base", "--all", old, target, optional=True)
+    if not bases or len(bases.splitlines()) != 1:
+        raise Blocked("no-unique-merge-base")
+    if git(path, "rev-list", "--merges", f"{target}..{old}"):
+        raise Blocked("unpublished-merge-commits")
+    tree = git(path, "merge-tree", "--write-tree", old, target, optional=True)
+    if not tree:
+        raise Blocked("merge-conflict")
+    expected = tree.splitlines()[0]
+    with tempfile.TemporaryDirectory(prefix=".git-sync-", dir=path.parent) as tmp:
+        work = Path(tmp) / "work"
+        relative = os.path.relpath(work, path)
+        git(path, "worktree", "add", "--detach", "--quiet", relative, old)
+        try:
+            try:
+                git(work, "-c", "rerere.enabled=false", "rebase", "--no-autostash",
+                    "--no-update-refs", "--no-rebase-merges", "--no-autosquash",
+                    "--no-fork-point", "--reapply-cherry-picks", "--empty=drop",
+                    "--onto", target, bases)
+            except Blocked as exc:
+                raise Blocked("rebase-conflict: " + str(exc)) from exc
+            candidate = git(work, "rev-parse", "HEAD")
+            if git(work, "rev-parse", "HEAD^{tree}") != expected:
+                raise Blocked("rebase-tree-differs-from-three-way-merge")
+            # Protect the detached candidate from GC until the live checkout moves.
+            git(path, "update-ref", f"refs/git-sync/candidate/{candidate}", candidate)
+            return candidate
+        finally:
+            git(path, "worktree", "remove", "--force", relative)
+
+
+def install_rebase(path, old, candidate, branch):
+    """Move the branch by CAS, not a force-reset; checkout protects ignored files."""
+    git(path, "update-ref", f"refs/git-sync/backup/{old}", old)
+    git(path, "checkout", "--quiet", "--detach", "--no-overwrite-ignore", candidate)
+    try:
+        if git(path, "rev-parse", "HEAD") != candidate:
+            raise Blocked("detached-checkout-changed")
+        git(path, "update-ref", f"refs/heads/{branch}", candidate, old)
+    finally:
+        # An agent may have committed while detached; don't silently strand its tip.
+        head = git(path, "rev-parse", "HEAD")
+        if head != candidate:
+            git(path, "update-ref", f"refs/git-sync/backup/{head}", head)
+        git(path, "checkout", "--quiet", "--no-overwrite-ignore", branch)
+
+
+def reconcile(path, info, target):
+    """Reconcile to a known GitHub tip; never force-push or rewrite published commits."""
+    preflight(path, info)
+    old, remote, branch = (info[k] for k in ("head", "remote", "branch"))
+    ref = f"refs/heads/{branch}"
+    tracking = f"refs/remotes/{remote}/{branch}"
+    prior = git(path, "rev-parse", "--verify", tracking, optional=True)
+    # Empty refmap fetches without changing tracking refs, so remote rewrites remain
+    # detectable on retries. Do not trust a stale API observation.
+    git(path, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=", remote, ref)
+    if git(path, "rev-parse", "FETCH_HEAD") != target:
+        raise Blocked("github-changed-during-sync; retry")
+    if prior and not ancestor(path, prior, target):
+        raise Blocked("github-history-rewritten")
+    preflight(path, info)
+    action = "same"
+    if old != target:
+        if git(path, "rev-list", "--merges", f"{target}..{old}"):
+            raise Blocked("unpublished-merge-commits")
+        if not ancestor(path, old, target) and not info["url"].startswith("sanand0/"):
+            raise Blocked("not-owned-by-sanand0; publication disabled")
+        if ancestor(path, old, target):
+            check_ignored(path, old, target)
+            git(path, "merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
+            action = "fast-forward"
+        elif not ancestor(path, target, old):
+            candidate = rebased(path, old, target)
+            preflight(path, info)
+            check_ignored(path, old, candidate)
+            install_rebase(path, old, candidate, branch)
+            git(path, "update-ref", "-d", f"refs/git-sync/candidate/{candidate}", candidate)
+            action = "rebased"
+    head = git(path, "rev-parse", "HEAD")
+    updated = dict(info, head=head)
+    preflight(path, updated)
+    if not ancestor(path, target, head):
+        raise Blocked("candidate-not-descendant-of-github")
+    # CAS tracking update also detects a concurrent fetch.
+    git(path, "update-ref", tracking, target, prior or "0" * len(target))
+    if head != target:
+        git(path, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", remote, f"{head}:{ref}")
+        action = "pushed" if action == "same" else action + "+pushed"
+    return dict(head=head, action=action)
+
+
+def parallel(fn, items):
+    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(pool.map(fn, items))
+
+
+def worker(root, op, items):
+    root = Path(root)
+    if op == "inventory":
+        names = items or sorted(p.name for p in root.iterdir() if (p / ".git").is_dir())
+        def inspect(name):
+            try:
+                return name, repo_info(root / name)
+            except (Blocked, OSError, subprocess.TimeoutExpired) as exc:
+                return name, {"error": str(exc)}
+        return parallel(inspect, names)
+    def apply(item):
+        name, info, target = item
+        try:
+            if op == "check":
+                preflight(root / name, info)
+                return name, {"ok": True}
+            return name, reconcile(root / name, info, target)
+        except (Blocked, OSError, subprocess.TimeoutExpired) as exc:
+            return name, {"error": str(exc)}
+    return parallel(apply, items)
+
+
+def remote_worker(command, op, items):
+    source = Path(__file__).read_text().rsplit('\nif __name__ == "__main__":', 1)[0]
+    source += "\nprint(json.dumps(worker('.', " + repr(op) + ", " + repr(items) + ")))\n"
+    result = subprocess.run(shlex.split(command) + [
+        'C:/cygwin/bin/bash.exe -lc "cd /cygdrive/c/code && exec python3 -"'
+    ], input=source, capture_output=True, text=True, encoding="utf-8", timeout=600)
+    if result.returncode:
+        raise Blocked("Plutonium SSH: " + result.stderr.strip()[:350])
+    return json.loads(result.stdout)
+
+
+def github_tips(urls):
+    """Batch the live default-branch lookup; no per-repo fetch for equal tips."""
+    gh = ["gh"] if shutil.which("gh") else ["mise", "exec", "--", "gh"]
+    result = {}
+    urls = sorted(set(urls))
+    for start in range(0, len(urls), 50):
+        batch = urls[start:start + 50]
+        fields = []
+        for i, url in enumerate(batch):
+            owner, name = url.split("/")
+            fields.append(f"r{i}:repository(owner:{json.dumps(owner)},name:{json.dumps(name)})"
+                          "{nameWithOwner defaultBranchRef{name target{oid}}}")
+        proc = subprocess.run(gh + ["api", "graphql", "-f", "query={" + " ".join(fields) + "}"],
+                              capture_output=True, text=True, timeout=90)
+        try:
+            data = json.loads(proc.stdout).get("data") or {}
+        except ValueError:
+            raise Blocked("GitHub discovery failed: " + proc.stderr.strip()[:300])
+        if not data:
+            raise Blocked("GitHub discovery returned no repository data: " + proc.stderr.strip()[:300])
+        for i, url in enumerate(batch):
+            repo = data.get(f"r{i}") or {}
+            ref = repo.get("defaultBranchRef")
+            if ref and repo.get("nameWithOwner", "").lower() == url:
+                result[url] = (ref["name"], ref["target"]["oid"])
+    return result
+
+
+def main():
+    import fcntl  # coordinator runs on Graphene; worker runs on Cygwin
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Examples: git sync; git sync --apply; git sync --apply .")
+    parser.add_argument("repos", nargs="*", help="repo names under ~/code, or checkout paths")
+    parser.add_argument("--apply", action="store_true", help="publish and reconcile; default only reports gaps")
+    parser.add_argument("--dry-run", action="store_true", help="explicitly report without applying")
+    parser.add_argument("--ssh-command", default="ssh -T -o BatchMode=yes -o ConnectTimeout=15 plutonium")
+    args = parser.parse_args()
+    if args.apply and args.dry_run:
+        parser.error("choose --apply or --dry-run")
+    root = (Path.home() / "code").resolve()
+    names = []
+    for value in args.repos:
+        path = Path(value).expanduser()
+        path = (root / path if not path.is_absolute() and not path.exists() else path).resolve()
+        if not path.is_relative_to(root) or path == root:
+            parser.error(f"not a checkout under {root}: {value}")
+        names.append(str(path.relative_to(root)))
+    cache = Path.home() / ".cache/sanand-scripts/git-sync"
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / "run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("REPO repo=* status=skipped reason=git-sync-already-running", flush=True)
+            return 1
+        print("GIT scanning both machines", flush=True)
+        with cf.ThreadPoolExecutor(max_workers=2) as pool:
+            future = pool.submit(remote_worker, args.ssh_command, "inventory", names)
+            local = worker(root, "inventory", names)
+            remote = future.result()
+        shared = {}
+        blocked = 0
+        def warn(name, reason):
+            nonlocal blocked
+            blocked += 1
+            print(f"REPO repo={name} status=skipped reason={reason}", flush=True)
+        for name in sorted(local.keys() | remote.keys()):
+            a, b = local.get(name), remote.get(name)
+            if not a or not b or "error" in a or "error" in b or a["url"] != b["url"] or a["branch"] != b["branch"]:
+                if names or (a and "error" in a) or (b and "error" in b):
+                    warn(name, "missing-or-different-checkout")
+                continue
+            shared[name] = (a, b)
+        print(f"GIT checking GitHub default branches for {len(shared)} matched checkouts", flush=True)
+        tips = github_tips(a["url"] for a, b in shared.values())
+        gaps = {}
+        same = excluded = 0
+        for name, (a, b) in shared.items():
+            tip = tips.get(a["url"])
+            if not tip:
+                warn(name, "github-default-unavailable")
+            elif tip[0] != a["branch"]:
+                excluded += 1
+                if names:
+                    warn(name, "not-default-branch")
+            elif a["head"] == b["head"] == tip[1]:
+                same += 1
+            else:
+                print(f"GAP repo={name} graphene={a['head'][:10]} plutonium={b['head'][:10]} github={tip[1][:10]}", flush=True)
+                gaps[name] = (a, b, tip[1])
+        print(f"GIT matched={len(shared)} equal={same} gaps={len(gaps)} nondefault={excluded} unmatched={len(local.keys() | remote.keys())-len(shared)}", flush=True)
+        if not args.apply or not gaps:
+            return int(bool(blocked)) if args.apply else 0
+        # Both checkouts must be safe before publishing either laptop's commits.
+        for side in (0, 1):
+            tasks = [(n, g[side], g[2]) for n, g in gaps.items()]
+            results = worker(root, "check", tasks) if side == 0 else remote_worker(args.ssh_command, "check", tasks)
+            for name, result in results.items():
+                if "error" in result:
+                    warn(name, ("graphene:" if side == 0 else "plutonium:") + result["error"])
+                    gaps.pop(name, None)
+        # Publish Graphene, then Plutonium, then fast-forward Graphene again.
+        # Each phase checks the observed HEAD and GitHub SHA; concurrent pushes retry next run.
+        for side in (0, 1, 0):
+            tasks = [(n, g[side], g[2]) for n, g in gaps.items() if g[side]["head"] != g[2]]
+            if not tasks:
+                continue
+            print(f"GIT reconciling {'graphene' if side == 0 else 'plutonium'} repos={len(tasks)}", flush=True)
+            results = worker(root, "apply", tasks) if side == 0 else remote_worker(args.ssh_command, "apply", tasks)
+            for name, result in results.items():
+                if "error" in result:
+                    warn(name, ("graphene:" if side == 0 else "plutonium:") + result["error"])
+                    gaps.pop(name, None)
+                    continue
+                a, b, _ = gaps[name]
+                (a if side == 0 else b)["head"] = result["head"]
+                gaps[name] = (a, b, result["head"])
+                print(f"SYNC repo={name} machine={'graphene' if side == 0 else 'plutonium'} action={result['action']} head={result['head'][:10]}", flush=True)
+        if not gaps:
+            return int(bool(blocked))
+        with cf.ThreadPoolExecutor(max_workers=2) as pool:
+            future = pool.submit(remote_worker, args.ssh_command, "inventory", list(gaps))
+            verified_local = worker(root, "inventory", list(gaps))
+            verified_remote = future.result()
+        final = github_tips(g[0]["url"] for g in gaps.values())
+        for name, (a, b, target) in gaps.items():
+            if (verified_local.get(name) == a and verified_remote.get(name) == b
+                    and a["head"] == b["head"] == target and final.get(a["url"]) == (a["branch"], target)):
+                print(f"SYNC repo={name} status=ok head={target[:10]}", flush=True)
+            else:
+                warn(name, "changed-during-final-verification; retry")
+        return int(bool(blocked))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"ERROR git-sync: {exc}", flush=True)
+        raise SystemExit(2)

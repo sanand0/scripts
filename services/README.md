@@ -98,6 +98,8 @@ Plutonium files are updated, but never deleted.
 The systemd timer runs hourly after Graphene resumes or the user logs in.
 Concurrent runs are prevented by `flock`.
 
+Shared ordinary GitHub checkouts directly under `~/code` are reconciled in both directions by [git-sync](../git-sync). GitHub's current default branch is the publication history; only clean, matching, tracked checkouts of `sanand0` repositories are published; other GitHub repos can fast-forward but cannot push. Fast-forward or trial-rebase unpublished commits; keep original tips in `refs/git-sync/backup/`. Never force-push, auto-commit, or resolve a conflict by choosing a side. Skipped repos are logged and retried hourly. The existing push-based discovery still creates/adopts new checkouts and handles nested checkouts. Run `git sync` for a read-only gap scan or `git sync --apply .` in a repo; `pullplutonium` is the same single-repo operation. A push may trigger deployment.
+
 Logs: `~/.cache/sanand-scripts/sync-plutonium/run.log`
 Logs: `journalctl --user -u sync-plutonium.service`
 Failure logs use the shared `timer-failure-notify@.service`.

@@ -46,7 +46,7 @@ GRAPHENE_FILES=(
 # The Copilot database is copied as a consistent SQLite snapshot.
 COPILOT_DB=.copilot/session-store.db
 
-# Git checkouts under C:\code\ follow successful pushes from ~/code/.
+# Shared default branches reconcile both ways; new checkouts follow Graphene pushes.
 REPO_PUSH_SINCE=1796028847  # Initial cutoff from commit 04265a4.
 # Apply runs also refresh Plutonium's ~/.twitter-auth from Graphene's X session.
 
@@ -491,6 +491,26 @@ if [[ "$mode" == apply ]]; then
   mv -f -- "$cache/files.json.new" "$cache/files.json"
 fi
 
+# Reconcile shared default branches in both directions, before the legacy
+# push-based discovery below creates/adopts new checkouts.
+git_sync_args=(--apply)
+[[ "$mode" != dry-run ]] || git_sync_args=(--dry-run)
+code=0
+"$(dirname "$(realpath "$0")")/../git-sync" "${git_sync_args[@]}" \
+    --ssh-command "$ssh_cmd Anand@plutonium" 2>&1 |
+  while IFS= read -r line; do
+    marker='🟢'
+    case "$line" in
+      REPO\ *|GAP\ *) marker='🟠' ;;
+      ERROR\ *) marker='🔴' ;;
+    esac
+    log "$marker" "$line"
+  done || code=$?
+# Individual blocked repos are logged and retried next run; don't block backups.
+if (( code >= 2 )); then
+  fail "$code" "group=git bidirectional discovery failed; run git sync"
+fi
+
 # Reflogs distinguish successful local pushes from commits and fetches.
 repo_pulls() {
   local dotgit since repo ref commit remote url push upstream create id
@@ -725,6 +745,12 @@ pull_repo() (
     tracking=yes
   elif [[ "$(repo_url "$url")" != "$(repo_url "$source_url")" ]]; then
     skip_repo different-remote
+    return 0
+  fi
+  # Ordinary tracked GitHub checkouts are handled by git-sync, including
+  # conflicts/dirty trees. Do not bypass its safety decisions. Retain the
+  # older creation/tracking path and nested checkout behavior.
+  if [[ "$tracking" == no && "$repo" != */* && "$(repo_url "$source_url")" == github.com/* ]]; then
     return 0
   fi
   local current=no

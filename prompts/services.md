@@ -700,3 +700,7 @@ If not, modify the scripts minimally to do so. Then run run the full daily wrapp
 Modify backupmeet.py to log in a more intuitive way consistent with the others. Re-run and test.
 
 <!-- codex resume 019e3daa-ae80-7a01-96ed-a47a87791be8 -->
+
+## Bidirectional Git reconciliation, 14 Dec 2026
+
+Agents commit on both Graphene and Plutonium. Discover gaps against live GitHub default branches efficiently. Treat both machines' committed changes equally; preserve published history, rebase only unpublished linear changes, verify the combined tree, retain original commit tips, and never force-push or overwrite dirty/ignored files. Skip conflicts and unrelated branches. Reuse the same reconciliation command in the hourly sync and pullplutonium; keep push-based creation/adoption of new checkouts.
