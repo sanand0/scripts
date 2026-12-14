@@ -827,3 +827,78 @@ def test_swipe_current_decisions(tmp_path):
     context.rebuild_database(db, config)
     assert not rows(db, "SELECT * FROM items WHERE source='swipe'")
     assert context.status_database(db, config)["sources"]["swipe"]["warning"]
+
+
+
+def test_phone_sources_are_searchable_and_keep_observation_semantics(tmp_path):
+    import hashlib
+    from contextlib import closing
+
+    home = tmp_path / "home"
+    root = home / "Documents/data/phone-test"
+    manifest = {"format": 2, "device": {"device_id": "test"}, "sources": {}}
+    stamp = 1796659200000
+
+    def source(name, records):
+        entries = [{"_sync": {"id": str(i), "missing_since": None}, "data": row}
+                   for i, row in enumerate(records)]
+        p = jsonl(root / f"{name}.jsonl", entries)
+        manifest["sources"][name] = {
+            "path": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        }
+
+    source("calls", [{"date": stamp, "type": 3, "name": "Alice Example", "number": "+15551234567", "duration": 0}])
+    source("sms", [{"date": stamp, "type": 1, "address": "BANK", "body": "OTP 123456 do not disclose"}])
+    source("shared_files", [{"path": "/sdcard/Download/The Negotiator.epub", "size": 100, "mtime": stamp, "readable": True},
+                            {"path": "/sdcard/Music/Breathless.mp3", "size": 4194304, "mtime": stamp, "readable": True}])
+    source("app_usage", [{"kind": "summary", "interval": "daily", "begin_ms": stamp,
+                          "lastTimeUsed": stamp + 5000, "package": "com.microsoft.emmx",
+                          "totalTimeUsed": 120000, "appLaunchCount": 3},
+                         {"kind": "summary", "interval": "weekly", "begin_ms": stamp, "package": "com.microsoft.emmx", "totalTimeUsed": 999999}])
+    source("readera", [{"kind": "book", "record": {"data": {"doc_title": "The Negotiator", "doc_authors": "Frederick Forsyth",
+                              "doc_last_read_time": stamp, "doc_position": '{"ratio":0.484,"page":356,"pagesCount":735}'}}}])
+    manifest["sources"]["readera"]["export_mtime"] = stamp // 1000
+    source("antennapod", [{"kind": "playback", "record": {"episode_title": "AI research", "podcast_title": "Example Podcast",
+                                                          "position": 60000, "duration": 180000, "last_played_time": stamp}}])
+    source("settings_system", [{"name": "screen_brightness_mode", "value": "1"},
+                               {"name": "secret_token", "value": "do-not-index"}])
+    write(root / "manifest.json", json.dumps(manifest))
+    jsonl(home / "Music/music-events/phone/2026-12-07-fixture.jsonl",
+          [{"id": "one", "time": "2026-12-07T09:00:00+08:00", "event": "startup", "track": "Test song"}])
+    usage = home / "Documents/data/usage/usage.sqlite"
+    usage.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(usage)) as conn:
+        conn.execute("CREATE TABLE events(time,action,target,duration_ms,source_id,part,source,device)")
+        conn.executemany("INSERT INTO events VALUES(?,?,?,?,?,?,?,?)", [
+            ("2026-12-07T01:00:00+00:00", "startup", "Test song", 10, "one", "journal", "music-events", "phone"),
+            ("2026-12-07T02:00:00+00:00", "audible-start", "Second song", 20, "two", "journal", "music-events", "phone"),
+            ("2026-12-07T03:00:00+00:00", "audible-start", "Laptop song", 20, "three", "journal", "music-events", "laptop"),
+        ])
+        conn.commit()
+    db = tmp_path / "index.sqlite"
+    context.rebuild_database(db, context.SourceConfig.for_home(home))
+    for query, source_name, expected in [
+        ("missed call", "phone_calls", "Alice Example"),
+        ("BANK", "phone_sms", "BANK"),
+        ("The Negotiator", "phone_reading", "48.4%"),
+        ("Breathless", "phone_files", "4194304"),
+        ("Edge browser", "phone_usage", "120000"),
+        ("podcast playback", "phone_podcast", "AI research"),
+        ("screen brightness", "phone_settings", "screen_brightness_mode"),
+        ("startup", "phone_music", "startup"),
+    ]:
+        hits = context.search_database(db, query, sources=[source_name], limit=5)
+        assert hits and expected.casefold() in json.dumps(hits).casefold(), (query, hits)
+        assert all(hit["locator"] for hit in hits)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("select count(*) from items where source='phone_usage'").fetchone()[0] == 1
+        assert conn.execute("select count(*) from items where source='phone_music'").fetchone()[0] == 2
+        text = " ".join(row[0] for row in conn.execute("select body from items"))
+        assert "123456" not in text and "do-not-index" not in text and "+15551234567" not in text
+        assert not conn.execute("select 1 from items where source like 'phone_%' and role='user'").fetchone()
+    # A half-copied source must be reported as unavailable, not indexed.
+    (root / "calls.jsonl").write_text("{}\n", encoding="utf-8")
+    context.rebuild_database(db, context.SourceConfig.for_home(home))
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("select count(*) from items where source='phone_calls'").fetchone()[0] == 0
+        assert "hash" in conn.execute("select warning from source_status where source='phone_calls'").fetchone()[0].lower()

@@ -109,7 +109,7 @@ def compact_json(value: Any) -> str:
 
 def display_path(path: Path, home: Path) -> str:
     try:
-        return f"~/{path.relative_to(home)}"
+        return f"~/{path.relative_to(home).as_posix()}"
     except ValueError:
         return str(path)
 
@@ -628,6 +628,244 @@ def index_swipe(connection: sqlite3.Connection, config: SourceConfig, paths: lis
     return ""
 
 
+
+# The archive is already versioned by phonesync. Index its published snapshots,
+# not directory globs of historical copies left by the update-only laptop mirror.
+PHONE_SOURCES = {
+    "calls": "phone_calls", "sms": "phone_sms", "shared_files": "phone_files",
+    "app_usage": "phone_usage", "readera": "phone_reading", "antennapod": "phone_podcast",
+    "settings_system": "phone_settings", "settings_global": "phone_settings", "settings_secure": "phone_settings",
+}
+PHONE_NAMES = {
+    "com.microsoft.emmx": "Microsoft Edge browser", "com.google.ai.edge.gallery": "Google AI Edge Gallery",
+    "org.readera": "ReadEra ebook reader",
+    "de.danoeh.antennapod": "AntennaPod podcast player", "com.termux": "Termux",
+    "com.whatsapp": "WhatsApp", "com.whatsapp.w4b": "WhatsApp Business",
+    "com.openai.chatgpt": "ChatGPT", "com.google.android.youtube": "YouTube",
+    "org.telegram.messenger": "Telegram", "com.android.chrome": "Chrome browser",
+    "com.google.android.apps.maps": "Google Maps", "com.devhd.feedly": "Feedly",
+}
+# Only operational settings; arbitrary Android settings can contain private IDs.
+PHONE_SETTINGS = {"screen_brightness", "screen_brightness_mode", "screen_off_timeout", "font_scale", "accelerometer_rotation", "peak_refresh_rate", "min_refresh_rate", "user_refresh_rate", "low_power", "adaptive_battery_management_enabled", "wifi_scan_always_enabled", "ble_scan_always_enabled", "private_dns_mode", "adb_enabled", "adb_wifi_enabled", "lock_screen_allow_private_notifications", "lock_screen_show_notifications", "notification_badging", "doze_always_on", "wifi_on", "bluetooth_on", "mobile_data", "auto_time", "auto_time_zone", "haptic_feedback_enabled", "sound_effects_enabled"}
+
+
+def phone_time(value: Any, *, milliseconds: bool = True) -> str:
+    """Convert Android epoch values; zero means unknown, not 1970."""
+    try:
+        value = float(value)
+        if value <= 0:
+            return ""
+        return dt.datetime.fromtimestamp(value / (1000 if milliseconds else 1), dt.UTC).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def phone_party(value: Any) -> str:
+    """Keep alphanumeric sender IDs; mask phone numbers in broad search."""
+    label = str(value or "").strip()
+    if re.fullmatch(r"[+\d\s().-]+", label):
+        digits = re.sub(r"\D", "", label)
+        return "number ending " + digits[-4:] if digits else "unknown"
+    return label or "unknown"
+
+
+def phone_projection(name: str, data: dict, snapshot: str) -> dict | None:
+    """Short searchable facts, never a substitute for the original record."""
+    if name == "calls":
+        kind = {1: "incoming", 2: "outgoing", 3: "missed", 4: "voicemail",
+                5: "rejected", 6: "blocked", 7: "answered externally"}.get(data.get("type"), "unknown")
+        party = phone_party(data.get("name") or data.get("number"))
+        return {"timestamp": phone_time(data.get("date")), "title": f"{kind.title()} call: {party}",
+                    "author": party, "body": f"{kind} phone call; duration {data.get('duration', 'unknown')} seconds; SIM {data.get('simid', 'unknown')}"}
+    if name == "sms":
+        kind = {1: "received", 2: "sent", 3: "draft", 4: "outbox", 5: "failed", 6: "queued"}.get(data.get("type"), "unknown")
+        party = phone_party(data.get("address"))
+        return {"timestamp": phone_time(data.get("date")), "title": f"SMS {kind}: {party}", "author": party,
+                    "body": f"SMS metadata only; {kind}; read flag {data.get('read', 'unknown')}; message body not indexed"}
+    if name == "shared_files":
+        path = str(data.get("path", ""))
+        if not path.startswith("/sdcard/") or not data.get("readable"):
+            return None
+        title = path.rsplit("/", 1)[-1]
+        if title.startswith((".trashed-", ".pending-")):
+            return None
+        # Paths preserve the category (e.g. Download, Music, Recordings).
+        return {"timestamp": phone_time(data.get("mtime")), "title": title,
+                    "body": f"Last observed path: {path}; size {data.get('size')} bytes; timestamp is file modification, not download time; archive snapshot {snapshot}"}
+    if name == "app_usage":
+        # Daily native summaries only: weekly/monthly/yearly totals overlap.
+        if data.get("kind") != "summary" or data.get("interval") != "daily":
+            return None
+        package = str(data.get("package", ""))
+        if not package:
+            return None
+        used = data.get("totalTimeUsed")
+        if not isinstance(used, (int, float)) or used <= 0:
+            return None
+        label = PHONE_NAMES.get(package, package)
+        begin = phone_time(data.get("begin_ms"))
+        return {"timestamp": phone_time(data.get("lastTimeUsed")) or begin,
+                    "title": f"{label}: daily app usage",
+                    "body": f"Package {package}; interval start {begin}; Android totalTimeUsed {used} ms ({used / 60000:.2f} min); appLaunchCount {data.get('appLaunchCount', 'unknown')}; not battery energy"}
+    if name == "readera":
+        if data.get("kind") != "book":
+            return None
+        book = data["record"]["data"]
+        title = book.get("doc_title") or book.get("doc_file_name_title")
+        if not title:
+            return None
+        raw = book.get("doc_position")
+        try:
+            pos = json.loads(raw) if isinstance(raw, str) else raw or {}
+        except ValueError:
+            pos = {}
+        ratio = pos.get("ratio")
+        progress = f"{100 * ratio:.1f}%" if isinstance(ratio, (float, int)) and 0 <= ratio <= 1 else "unknown"
+        deleted = "; deleted in reader" if book.get("doc_delete_time") else ""
+        return {"timestamp": phone_time(book.get("doc_last_read_time") or book.get("doc_activity_time")),
+                    "title": str(title), "author": str(book.get("doc_authors") or ""),
+                    "body": f"ReadEra reading position {progress}; page {pos.get('page', '?')} of {pos.get('pagesCount', '?')}; backup {snapshot}{deleted}"}
+    if name == "antennapod":
+        record = data.get("record", {})
+        if data.get("kind") == "subscription":
+            title = record.get("title")
+            return {"timestamp": snapshot, "title": str(title), "body": f"AntennaPod podcast subscription; backup {snapshot}"} if title else None
+        if data.get("kind") != "playback":
+            return None
+        title = record.get("episode_title")
+        if not title:
+            return None
+        pos = record.get("position")
+        last = record.get("last_played_time") or record.get("lastPlayedTime") or record.get("last_played")
+        completed = record.get("playback_completion_date") or record.get("playbackCompletionDate")
+        if not (pos or last or completed or record.get("played_duration")):
+            return None
+        return {"timestamp": phone_time(last or completed), "title": str(title),
+                    "body": f"AntennaPod podcast playback: {record.get('podcast_title') or 'unknown feed'}; position {pos} ms; duration {record.get('duration')} ms; backup {snapshot}"}
+    if name.startswith("settings_") and data.get("name") in PHONE_SETTINGS:
+        key = data["name"]
+        return {"timestamp": snapshot, "title": key.replace("_", " "),
+                    "body": f"{name}: {key} = {data.get('value')}; archived snapshot {snapshot}, not live"}
+    return None
+
+
+# Structured numeric evidence remains available to analytical queries, without
+# copying arbitrary provider fields or private message contents into the index.
+PHONE_METRICS = {
+    "calls": ("type", "duration", "simid"),
+    "sms": ("type", "read"),
+    "shared_files": ("size", "mtime", "readable"),
+    "app_usage": ("package", "interval", "begin_ms", "lastTimeUsed", "totalTimeUsed", "appLaunchCount"),
+}
+
+
+def index_phone(connection: sqlite3.Connection, config: SourceConfig,
+                source_paths: dict[str, list[Path]], alias_entities: dict[str, set[int]]) -> dict[str, str]:
+    """Fail closed per snapshot; stable device/row IDs and original line locators."""
+    warnings: dict[str, list[str]] = defaultdict(list)
+    for manifest_path in sorted(config.data.glob("phone-*/manifest.json")):
+        root = manifest_path.parent
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            device = str(manifest["device"]["device_id"])
+            if manifest["format"] != 2 or root.name != f"phone-{device}":
+                raise ValueError("invalid phone manifest identity")
+            refs = manifest["sources"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            for target in set(PHONE_SOURCES.values()):
+                warnings[target].append(f"{root.name}: manifest unavailable ({type(exc).__name__})")
+            continue
+        for name, target in PHONE_SOURCES.items():
+            ref = refs.get(name)
+            if not ref:
+                if not name.startswith("settings_"):
+                    warnings[target].append(f"{root.name}: no {name} snapshot")
+                continue
+            connection.execute("SAVEPOINT phone_source")
+            try:
+                path = root / ref["path"]
+                if path.resolve().parent != root.resolve():
+                    raise ValueError("snapshot path outside archive")
+                snapshot = phone_time(ref.get("export_mtime"), milliseconds=False) or file_mtime([path])
+                with path.open("rb") as handle:
+                    if hashlib.file_digest(handle, "sha256").hexdigest() != ref["sha256"]:
+                        raise ValueError("snapshot hash mismatch")
+                    handle.seek(0)
+                    for number, raw in enumerate(handle, 1):
+                        entry = json.loads(raw)
+                        meta, data = entry["_sync"], entry["data"]
+                        # Deleted files aren't current inventory. Historical calls are
+                        # retained events, not current call-log membership.
+                        if meta.get("missing_since") and name not in {"calls", "sms"}:
+                            continue
+                        row = phone_projection(name, data, snapshot)
+                        if not row:
+                            continue
+                        item = add_item(connection, source=target,
+                            native_id=f"{device}:{name}:{meta['id']}",
+                            locator=f"{display_path(path, config.home)}#L{number}",
+                            role="observed", extra=compact_json({"device": device, "archive_source": name,
+                                "snapshot": snapshot, "first_seen": meta.get("first_seen"),
+                                "last_changed": meta.get("last_changed"), "missing_since": meta.get("missing_since"),
+                                "metrics": {k: data[k] for k in PHONE_METRICS.get(name, ()) if k in data}}), **row)
+                        if name == "calls":
+                            link_item(connection, item, alias_entities, "counterparty", data.get("name"))
+                connection.execute("RELEASE phone_source")
+                source_paths[target].append(path)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                connection.execute("ROLLBACK TO phone_source")
+                connection.execute("RELEASE phone_source")
+                warnings[target].append(f"{root.name}/{name}: {exc}")
+    # The legacy journal is merged across devices; never label an unknown
+    # device as a phone. Phone-origin batches have explicit archive provenance.
+    music = config.home / "Music"
+    paths = sorted((music / "music-events/phone").glob("*.jsonl"))
+    paths += [music / "music-events.jsonl"] if (music / "music-events.jsonl").exists() else []
+    seen = set()
+    for path in paths:
+        try:
+            for line, data in json_lines(path):
+                device = str(data.get("device") or "")
+                phone_origin = path.parent.name == "phone" or bool(re.search(r"phone|android|redmi", device, re.IGNORECASE))
+                if not phone_origin or not data.get("id") or data["id"] in seen:
+                    continue
+                seen.add(data["id"])
+                event = str(data.get("event") or data.get("type") or data.get("action") or "event")
+                track = str(data.get("track") or data.get("query") or "")
+                timing = {key: data[key] for key in ("duration_ms", "ms_from_request", "ms_to_ready", "ms") if key in data}
+                add_item(connection, source="phone_music", native_id=str(data["id"]),
+                         timestamp=normalize_timestamp(data.get("time") or data.get("timestamp")),
+                         title=f"Music {event}: {track}", body=f"Music player event {event}; track/query {track}; timing {compact_json(timing)}",
+                         role="observed", locator=f"{display_path(path, config.home)}#L{line}")
+            source_paths["phone_music"].append(path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            warnings["phone_music"].append(f"{path.name}: {type(exc).__name__}")
+    # Reuse the existing usage index when the raw journal is inaccessible
+    # (e.g. a mirrored file with restrictive ACLs). Never infer the device.
+    usage = config.data / "usage/usage.sqlite"
+    if usage.is_file():
+        try:
+            with closing(sqlite3.connect(usage.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                rows = db.execute("""SELECT time,action,target,duration_ms,source_id,part
+                    FROM events WHERE source='music-events' AND lower(device)='phone'
+                    ORDER BY time,source_id""")
+                for stamp, event, track, duration, event_id, part in rows:
+                    if not event_id or event_id in seen:
+                        continue
+                    seen.add(event_id)
+                    add_item(connection, source="phone_music", native_id=str(event_id),
+                        timestamp=normalize_timestamp(stamp), title=f"Music {event}: {track or ''}",
+                        body=f"Music player playback telemetry: {event}; track/query {track or ''}; duration {duration} ms; derived from usage index",
+                        role="observed", locator=f"{display_path(usage, config.home)}#events:{event_id}",
+                        extra=compact_json({"original_path": part, "source_id": event_id, "derived": True}))
+            source_paths["phone_music"].append(usage)
+        except (OSError, sqlite3.Error) as exc:
+            warnings["phone_music"].append(f"usage index: {type(exc).__name__}")
+    if not seen:
+        warnings["phone_music"].append("No verified phone-origin music events available")
+    return {source: "; ".join(messages) for source, messages in warnings.items()}
+
+
 def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at: str) -> None:
     source_paths: dict[str, list[Path]] = defaultdict(list)
     transcript_ids: dict[str, int] = {}
@@ -869,14 +1107,15 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
         source_paths["asset_registry"].append(path)
 
     swipe_warning = index_swipe(connection, config, source_paths["swipe"])
+    phone_warnings = index_phone(connection, config, source_paths, alias_entities)
     collapse_archive_copies(connection, config)
-    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "drive", "asset_registry", "swipe")
+    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "drive", "asset_registry", "swipe") + tuple(sorted(set(PHONE_SOURCES.values()) | {"phone_music"}))
     for source in all_sources:
         paths = source_paths[source]
         row = connection.execute(
             "SELECT count(*),coalesce(max(timestamp),'') FROM items WHERE source=?", (source,)
         ).fetchone()
-        warning = swipe_warning if source == "swipe" else ""
+        warning = swipe_warning if source == "swipe" else phone_warnings.get(source, "")
         if not paths and not warning:
             warning = "source missing or no production input found"
         elif not row[0] and source in {"chatgpt", "claude"}:
@@ -1378,6 +1617,7 @@ def describe() -> dict[str, Any]:
     return {
         "name": "context.py", "database": str(DEFAULT_DB),
         "principle": "Candidate discovery only; deep-read original locators before claims.",
+        "phone_sources": sorted(set(PHONE_SOURCES.values()) | {"phone_music"}),
         "output": {"default": "json", "search_hit_fields": common_hit},
         "commands": {
             "rebuild": {},
