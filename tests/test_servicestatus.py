@@ -330,3 +330,22 @@ def test_mail_archive_password_warning_is_actionable():
         "2026-11-18T01:30:01+08:00 daily-activities: ok mail-archive (1s)",
     ))
     assert by_job(runs) == {"mail-archive": ("warn", "3 PDFs need password/decryption; 2 messages need review. See private run log.")}
+
+
+def test_actionable_sync_repo_skips(monkeypatch, tmp_path):
+    log = tmp_path / "run.log"
+    log.write_text(
+        "🟢 2026-12-14T17:00:00+08:00 START mode=apply\n"
+        "🟡 2026-12-14T17:00:01+08:00 good                      Syncing\n"
+        "🟠 2026-12-14T17:00:02+08:00 scripts                   Graphene: uncommitted changes. git -C ~/code/scripts status\n"
+        "🟠 2026-12-14T17:00:03+08:00 NTFS-safe-name from=~/a  b to=C:/a  b\n"
+        "🔴 2026-12-14T17:00:04+08:00 ERROR GitHub check failed. Run gh auth status\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ss, "SYNC_LOG", log)
+    start = dt.datetime.fromisoformat("2026-12-14T16:59:00+08:00")
+    end = dt.datetime.fromisoformat("2026-12-14T17:01:00+08:00")
+    runs = ss.sync_repo_skips(start, end, False)
+    assert [(r.job, r.message) for r in runs] == [
+        ("scripts", "Graphene: uncommitted changes. git -C ~/code/scripts status")
+    ]

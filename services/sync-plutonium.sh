@@ -499,12 +499,13 @@ code=0
 "$(dirname "$(realpath "$0")")/../git-sync" "${git_sync_args[@]}" \
     --ssh-command "$ssh_cmd Anand@plutonium" 2>&1 |
   while IFS= read -r line; do
-    marker='🟢'
     case "$line" in
-      REPO\ *|GAP\ *) marker='🟠' ;;
-      ERROR\ *) marker='🔴' ;;
+      '🔴 ERROR '*) log '🔴' "${line#* }" ;;
+      '🔴 '*) log '🟠' "${line#* }" ;;
+      '🟢 '*) log '🟢' "${line#* }" ;;
+      '🟡 '*) log '🟡' "${line#* }" ;;
+      *) log '🟢' "$line" ;;
     esac
-    log "$marker" "$line"
   done || code=$?
 # Individual blocked repos are logged and retried next run; don't block backups.
 if (( code >= 2 )); then

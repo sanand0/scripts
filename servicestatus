@@ -56,6 +56,7 @@ JOB_RE = re.compile(r"^[\w.@-]+: (start|ok|failed|skip|idle) ([\w.@-]+)(?::\s*(.
 END_RE = re.compile(r"\bEND status=(\w+)")
 SKIP_RE = re.compile(r"\bSKIP reason=(\S+)")
 REPO_SKIP_RE = re.compile(r"REPO ((repo=.+?) status=skipped reason=\S+)")
+ACTIONABLE_REPO_SKIP_RE = re.compile(r"^(?!NTFS-safe-name |WARN |SKIP |WAIT |REPO )(\S(?:.*?\S)?) {2,}(\S.*)$")
 WINDOWS_NAME_ERROR = "ERROR NTFS-compatibility Unsafe Windows "
 NOISE_RE = re.compile(r"^(\s|[│╭╰┃─━╮╯]|Traceback|File \"|[~^]+$)")
 STRONG_RE = re.compile(
@@ -270,7 +271,8 @@ def sync_repo_skips(since: dt.datetime, until: dt.datetime, show_all: bool) -> l
             stamp, _, message = rest.partition(" ")
             start = marker == "🟢" and message.startswith("START mode=")
             skip = REPO_SKIP_RE.fullmatch(message) if marker == "🟠" else None
-            if not (start or skip):
+            actionable = ACTIONABLE_REPO_SKIP_RE.fullmatch(message) if marker == "🟠" and not skip else None
+            if not (start or skip or actionable):
                 continue
             when = dt.datetime.fromisoformat(stamp).astimezone()
             if when > until:
@@ -279,6 +281,8 @@ def sync_repo_skips(since: dt.datetime, until: dt.datetime, show_all: bool) -> l
                 runs.clear()
             if skip and when >= since:
                 runs.append(Run("sync-plutonium", skip[2], when, "warn", skip[1]))
+            elif actionable and when >= since:
+                runs.append(Run("sync-plutonium", actionable[1], when, "warn", actionable[2]))
     return runs
 
 

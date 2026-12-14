@@ -15,6 +15,9 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import sys
+import threading
+import time
 from pathlib import Path
 
 for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
@@ -47,9 +50,10 @@ def repo_info(path):
     """Read the checked-out branch, not other branches or linked worktrees."""
     if path.is_symlink() or not (path / ".git").is_dir():
         return None
-    refs = git(path, "for-each-ref", "--format=%(HEAD)%09%(refname:short)%09%(objectname)%09%(upstream:remotename)%09%(upstream:remoteref)", "refs/heads")
+    refs = git(path, "for-each-ref", "--format=%(HEAD)%09%(refname)%09%(objectname)%09%(upstream:remotename)%09%(upstream:remoteref)", "refs/heads")
     for line in refs.splitlines():
         flag, branch, head, remote, ref = line.split("\t")
+        branch = branch[len("refs/heads/"):]
         if flag != "*" or not remote or ref != "refs/heads/" + branch:
             continue
         url = github_url(git(path, "remote", "get-url", remote, optional=True))
@@ -185,45 +189,238 @@ def reconcile(path, info, target):
     return dict(head=head, action=action)
 
 
-def parallel(fn, items):
+def parallel(fn, items, on_result=None):
+    results = {}
     with cf.ThreadPoolExecutor(max_workers=8) as pool:
-        return dict(pool.map(fn, items))
+        for future in cf.as_completed([pool.submit(fn, item) for item in items]):
+            name, value = future.result()
+            results[name] = value
+            if on_result:
+                on_result(name, value)
+    return results
 
 
-def worker(root, op, items):
+def missing_details(path):
+    """Inspect only excluded checkouts. Counts compare with cached remote refs."""
+    if path.is_symlink():
+        return {"kind": "symlink"}
+    dotgit = path / ".git"
+    if not dotgit.exists():
+        return {"kind": "occupied" if path.exists() else "absent"}
+    if dotgit.is_file():
+        return {"kind": "worktree"}
+    branch = (git(path, "symbolic-ref", "-q", "HEAD", optional=True) or "").removeprefix("refs/heads/")
+    head = git(path, "rev-parse", "--verify", "HEAD", optional=True) or ""
+    remotes = git(path, "remote").splitlines()
+    remote = git(path, "config", "--get", f"branch.{branch}.remote", optional=True) or ""
+    tracking = git(path, "config", "--get", f"branch.{branch}.merge", optional=True) or ""
+    if not remote:
+        remote = "origin" if "origin" in remotes else remotes[0] if len(remotes) == 1 else ""
+    url = github_url(git(path, "remote", "get-url", remote, optional=True)) if remote else None
+    dirty = git(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+    unique = git(path, "rev-list", "--count", "--branches", "--not", "--remotes")
+    return dict(kind="repo", branch=branch, head=head, url=url or "",
+                remote=remote, tracking=tracking.removeprefix("refs/heads/"),
+                dirty=bool(dirty), unique=int(unique or 0), remote_count=len(remotes))
+
+
+def missing_message(name, a, b, tips, redirects=None):
+    """Explain why a checkout cannot participate in the normal sync."""
+    redirects = redirects or {}
+    machines = ("Graphene", "Plutonium")
+    paths = ("~/code/" + shlex.quote(name), "C:/code/" + shlex.quote(name))
+    present = [i for i, info in enumerate((a, b)) if info["kind"] not in ("absent", "occupied")]
+    if len(present) == 2:
+        if any(x["kind"] != "repo" for x in (a, b)):
+            reasons = [f"{machines[i]}: {x['kind']}" for i, x in enumerate((a, b)) if x["kind"] != "repo"]
+            return "Both: " + "; ".join(reasons) + "; review separately (do not clone over it)."
+        if a["url"] and b["url"] and a["url"] != b["url"]:
+            if redirects.get(a["url"], a["url"]) != redirects.get(b["url"], b["url"]):
+                return "Both: different repositories. Review origins on both; git remote -v"
+        problems = []
+        for i, info in enumerate((a, b)):
+            machine = machines[i]
+            if not info["remote"]:
+                if info.get("remote_count"):
+                    problems.append(f"{machine}: no chosen upstream; git -C {paths[i]} remote -v")
+                else:
+                    problems.append(f"{machine}: no remote; choose a private remote")
+            elif not info["url"]:
+                problems.append(f"{machine}: non-GitHub remote; git -C {paths[i]} remote -v")
+            elif not info["head"]:
+                problems.append(f"{machine}: no commits")
+            elif not info["branch"]:
+                problems.append(f"{machine}: detached HEAD; git -C {paths[i]} status")
+            elif not info["tracking"]:
+                problems.append(f"{machine}: no branch tracking; git -C {paths[i]} branch -vv")
+            elif info["tracking"] != info["branch"]:
+                problems.append(f"{machine}: tracking a different branch; git -C {paths[i]} branch -vv")
+            elif info["url"] in redirects:
+                problems.append(f"{machine}: GitHub moved to {redirects[info['url']]}; review and update fetch URL")
+            elif info["url"] not in tips:
+                problems.append(f"Graphene: check GitHub. gh repo view {shlex.quote(info['url'])} --json defaultBranchRef")
+            elif info["branch"] != tips[info["url"]][0]:
+                problems.append(f"{machine}: on {info['branch']}; review before switching to {tips[info['url']][0]}")
+        if a["branch"] != b["branch"] and not problems:
+            problems.append(f"Different branches: {a['branch']} / {b['branch']}; review before switching")
+        return "Both: " + ("; ".join(dict.fromkeys(problems)) or "checkout settings differ; git branch -vv")
+    if not present:
+        return "Neither: no Git checkout; check the paths."
+    i = present[0]
+    info, other = (a, b) if i == 0 else (b, a)
+    source, target = machines[i], machines[1-i]
+    status = f"git -C {paths[i]} status"
+    prefix = f"{source} only: "
+    if other["kind"] == "occupied":
+        return prefix + f"{target} path occupied; inspect before cloning."
+    if info["kind"] != "repo":
+        action = "copy the parent repo/branch, not this checkout" if info["kind"] == "worktree" else "inspect checkout before copying"
+        return prefix + f"{info['kind']}; {action}."
+    if not info["head"]:
+        return prefix + (f"no commits; uncommitted files. Back up first. {status}" if info["dirty"] else "no commits; review whether needed.")
+    if not info["remote"]:
+        if info.get("remote_count"):
+            return prefix + f"no chosen upstream; git -C {paths[i]} remote -v"
+        work = f"{info['unique']} local commits; " if info["unique"] else ""
+        if info["dirty"]:
+            work += "uncommitted changes; "
+        return prefix + work + f"no remote; back up or choose a private remote. {status}"
+    if not info["url"]:
+        work = "local work; " if info["dirty"] or info["unique"] else ""
+        return prefix + work + f"non-GitHub remote; check access before copying. git -C {paths[i]} remote -v"
+    tip = tips.get(info["url"])
+    issues = []
+    if info["dirty"]:
+        issues.append("uncommitted changes")
+    if info["unique"]:
+        issues.append(f"{info['unique']} local commit{'s' if info['unique'] != 1 else ''} not in cached remote refs")
+    if not info["branch"]:
+        issues.append("detached HEAD")
+    elif not info["tracking"]:
+        issues.append("no branch tracking")
+    elif info["branch"] != info["tracking"]:
+        issues.append("tracking a different branch")
+    if info["url"] in redirects:
+        issues.append(f"GitHub moved to {redirects[info['url']]}; update source fetch URL")
+    elif not tip:
+        issues.append("GitHub repo unavailable")
+    elif info["branch"] != tip[0]:
+        issues.append(f"on {info['branch'] or 'detached HEAD'}, not {tip[0]}")
+    elif info["head"] != tip[1]:
+        issues.append("HEAD differs from GitHub")
+    if issues:
+        if not tip and info["url"] not in redirects:
+            return prefix + "; ".join(issues) + f"; Graphene: gh repo view {shlex.quote(info['url'])} --json defaultBranchRef"
+        return prefix + "; ".join(issues) + f"; review before copying. {status}"
+    return prefix + f"{target}: git clone -- git@github.com:{info['url']}.git {paths[1-i]}"
+
+
+def missing_report(root, command, local, remote, width):
+    names = sorted(local.keys() | remote.keys())
+    matched = {}
+    for name in names:
+        a, b = local.get(name), remote.get(name)
+        if a and b and "error" not in a and "error" not in b and a["url"] == b["url"] and a["branch"] == b["branch"]:
+            matched[name] = a
+    say(f"Checking {len(matched)} shared repos against GitHub...")
+    redirects = {}
+    tips = github_tips((a["url"] for a in matched.values()), redirects)
+    eligible = {name for name, a in matched.items() if a["url"] in tips and tips[a["url"]][0] == a["branch"]}
+    excluded = [name for name in names if name not in eligible]
+    if not excluded:
+        say("0 outside sync scope")
+        return 0
+    say(f"Inspecting {len(excluded)} excluded checkouts...")
+    scan = ScanProgress("Inspecting")
+    try:
+        with cf.ThreadPoolExecutor(max_workers=2) as pool:
+            future = pool.submit(remote_worker, command, "details", excluded, scan.callback("Plutonium"))
+            left = worker(root, "details", excluded, scan.callback("Graphene"))
+            scan.finish("Graphene", len(left))
+            right = future.result()
+            scan.finish("Plutonium", len(right))
+    finally:
+        scan.close()
+    urls = {info["url"] for info in [*left.values(), *right.values()] if info.get("url")}
+    say(f"Checking GitHub access for {len(urls - tips.keys() - redirects.keys())} excluded repositories...")
+    tips.update(github_tips(urls - tips.keys() - redirects.keys(), redirects))
+    for name in excluded:
+        a, b = left[name], right[name]
+        row("🟡", name, missing_message(name, a, b, tips, redirects), width)
+    say(f"{len(excluded)} outside sync scope · {len(eligible)} shared (git sync)")
+    return 0
+
+
+def worker(root, op, items, on_result=None):
     root = Path(root)
     if op == "inventory":
-        names = items or sorted(p.name for p in root.iterdir() if (p / ".git").is_dir())
+        names = items or sorted(p.name for p in root.iterdir() if (p / ".git").exists() and not p.name.startswith(".git-sync-"))
         def inspect(name):
             try:
                 return name, repo_info(root / name)
             except (Blocked, OSError, subprocess.TimeoutExpired) as exc:
                 return name, {"error": str(exc)}
-        return parallel(inspect, names)
+        return parallel(inspect, names, on_result)
+    if op == "details":
+        def inspect_details(name):
+            try:
+                return name, missing_details(root / name)
+            except (Blocked, OSError, subprocess.TimeoutExpired):
+                return name, {"kind": "unreadable"}
+        return parallel(inspect_details, items, on_result)
     def apply(item):
         name, info, target = item
         try:
             if op == "check":
-                preflight(root / name, info)
+                path = root / name
+                preflight(path, info)
+                # If the live tip is already present locally, detect a known
+                # publication blocker without fetching or attempting a push.
+                if (not info["url"].startswith("sanand0/")
+                        and git(path, "cat-file", "-e", target + "^{commit}", optional=True) is not None
+                        and not ancestor(path, info["head"], target)):
+                    raise Blocked("not-owned-by-sanand0; publication disabled")
                 return name, {"ok": True}
             return name, reconcile(root / name, info, target)
         except (Blocked, OSError, subprocess.TimeoutExpired) as exc:
             return name, {"error": str(exc)}
-    return parallel(apply, items)
+    return parallel(apply, items, on_result)
 
 
-def remote_worker(command, op, items):
+def remote_worker(command, op, items, on_result=None):
+    """Stream JSON lines from Plutonium; retain the SSH timeout and stderr."""
     source = Path(__file__).read_text().rsplit('\nif __name__ == "__main__":', 1)[0]
-    source += "\nprint(json.dumps(worker('.', " + repr(op) + ", " + repr(items) + ")))\n"
-    result = subprocess.run(shlex.split(command) + [
-        'C:/cygwin/bin/bash.exe -lc "cd /cygdrive/c/code && exec python3 -"'
-    ], input=source, capture_output=True, text=True, encoding="utf-8", timeout=600)
-    if result.returncode:
-        raise Blocked("Plutonium SSH: " + result.stderr.strip()[:350])
-    return json.loads(result.stdout)
+    source += "\nworker('.', " + repr(op) + ", " + repr(items) + ", lambda n,v: print(json.dumps([n,v]), flush=True))\n"
+    with tempfile.TemporaryFile() as err, cf.ThreadPoolExecutor(max_workers=1) as pool:
+        proc = subprocess.Popen(shlex.split(command) + [
+            'C:/cygwin/bin/bash.exe -lc "cd /cygdrive/c/code && exec python3 -"'
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, encoding="utf-8")
+
+        def read():
+            results = {}
+            for line in proc.stdout:
+                name, value = json.loads(line)
+                results[name] = value
+                if on_result:
+                    on_result(name, value)
+            return results
+
+        future = pool.submit(read)
+        try:
+            proc.stdin.write(source)
+            proc.stdin.close()
+            if proc.wait(timeout=600):
+                err.seek(0)
+                raise Blocked("Plutonium SSH: " + err.read().decode(errors="replace")[:350])
+            return future.result()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
 
 
-def github_tips(urls):
+def github_tips(urls, redirects=None):
     """Batch the live default-branch lookup; no per-repo fetch for equal tips."""
     gh = ["gh"] if shutil.which("gh") else ["mise", "exec", "--", "gh"]
     result = {}
@@ -246,26 +443,156 @@ def github_tips(urls):
         for i, url in enumerate(batch):
             repo = data.get(f"r{i}") or {}
             ref = repo.get("defaultBranchRef")
-            if ref and repo.get("nameWithOwner", "").lower() == url:
+            canonical = repo.get("nameWithOwner", "").lower()
+            if ref and canonical == url:
                 result[url] = (ref["name"], ref["target"]["oid"])
+            elif ref and canonical and redirects is not None:
+                redirects[url] = canonical
     return result
+
+
+_output_lock = threading.Lock()
+
+
+def say(message):
+    with _output_lock:
+        print(message, flush=True)
+
+
+def row(marker, name, message, width):
+    if len(name) > width and sys.stdout.isatty():
+        # Keep log records on one line when piped to servicestatus.
+        say(f"{marker} {name}\n{' ' * (width + 5)}{message}")
+    else:
+        say(f"{marker} {name:<{width}}  {message}")
+
+
+def retry(name):
+    return f"git sync --apply {shlex.quote(name)}"
+
+
+def recommend(name, reason, side="", repo=""):
+    """Translate Git diagnostics into safe next steps; never echo remote URLs."""
+    prefix = side.capitalize() + ": " if side else ""
+    if reason == "github-default-unavailable":
+        command = f"gh repo view {shlex.quote(repo)} --json defaultBranchRef" if repo else "gh auth status"
+        return f"Graphene: GitHub repo unavailable. {command}"
+    path = ("C:/code/" if side == "plutonium" else "~/code/") + shlex.quote(name)
+    status = f"git -C {path} status"
+    history = f"git -C {path} log --oneline --graph --all -20"
+    if reason.startswith("ignored-file-collision:"):
+        return prefix + f"Back up or move {reason.split(':', 1)[1]}, then retry."
+    messages = {
+        "dirty-checkout": f"uncommitted changes. {status}",
+        "git-operation-in-progress": f"finish the Git operation. {status}",
+        "checkout-changed": f"checkout changed. {status}",
+        "detached-checkout-changed": f"checkout changed. {status}",
+        "skip-worktree-or-assume-unchanged": f"check hidden tracked changes. git -C {path} ls-files -v",
+        "different-push-remote": f"check where pushes go. git -C {path} remote -v",
+        "github-history-rewritten": f"GitHub history was rewritten; review before syncing. {history}",
+        "no-unique-merge-base": f"unrelated or complex history; review. {history}",
+        "unpublished-merge-commits": f"review unpublished merge commits. {history}",
+        "merge-conflict": f"review conflicting commits. {history}",
+        "rebase-conflict": f"review conflicting commits. {history}",
+        "rebase-tree-differs-from-three-way-merge": f"review changes; automatic rebase would alter the result. {history}",
+        "candidate-not-descendant-of-github": f"review branch history. {history}",
+        "submodule-pointer-change": f"review submodule changes. git -C {path} submodule status",
+        "not-owned-by-sanand0; publication disabled": f"review local commits; automatic publishing disabled. {history}",
+        "missing-or-different-checkout": "Check both machines have the same repo and default branch.",
+        "check-checkout": f"check checkout and branch. {status}",
+        "not-default-branch": "Both: review local work before switching to the default branch.",
+        "github-changed-during-sync; retry": f"Changed during sync. {retry(name)}",
+        "changed-during-final-verification; retry": f"Changed during sync. {retry(name)}",
+    }
+    if reason in messages:
+        return prefix + messages[reason] if side else messages[reason]
+    if reason.startswith("rebase-conflict:"):
+        return prefix + messages["rebase-conflict"]
+    if reason.startswith("git "):
+        operation = reason.split(":", 1)[0]
+        if operation == "git push":
+            return prefix + f"push failed. Check GitHub access or branch rules; {retry(name)}"
+        if operation == "git fetch":
+            return prefix + f"fetch failed. Check GitHub access; {retry(name)}"
+        if operation == "git update-ref":
+            return prefix + f"branch changed. {status}"
+        return prefix + f"{operation} failed. {status}"
+    if "timed out" in reason.lower():
+        return prefix + f"timed out. {retry(name)}"
+    return prefix + f"could not check checkout. {status}"
+
+
+class ScanProgress:
+    """One transient line on a real terminal; occasional durable lines in logs."""
+
+    def __init__(self, label="Scanning"):
+        self.label = label
+        self.tty = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+        self.counts = {"Graphene": 0, "Plutonium": 0}
+        self.last = dict.fromkeys(self.counts, time.monotonic())
+        self.visible = False
+        if self.tty:
+            self._show()
+
+    def _show(self):
+        # Stay inside one terminal row, even in a narrow split pane.
+        width = max(0, shutil.get_terminal_size().columns - 1)
+        message = f"{self.label}: Graphene {self.counts['Graphene']} | Plutonium {self.counts['Plutonium']} repos"
+        print("\r\x1b[2K" + message[:width], end="", flush=True)
+        self.visible = True
+
+    def callback(self, machine):
+        def update(name, value):
+            with _output_lock:
+                self.counts[machine] += 1
+                now = time.monotonic()
+                if self.counts[machine] % 25 == 0 and now - self.last[machine] >= 1:
+                    if self.tty:
+                        self._show()
+                    else:
+                        print(f"{self.label} {machine}: {self.counts[machine]} repos", flush=True)
+                    self.last[machine] = now
+        return update
+
+    def finish(self, machine, count):
+        with _output_lock:
+            self.counts[machine] = count
+            if self.tty:
+                self._show()
+            else:
+                print(f"{machine}: {count} repos {'scanned' if self.label == 'Scanning' else 'inspected'}", flush=True)
+
+    def close(self):
+        with _output_lock:
+            if self.visible:
+                print(flush=True)
+                self.visible = False
+
+
+def resolve_repo(root, value):
+    path = Path(value).expanduser()
+    if not path.is_absolute() and value not in (".", "..") and not value.startswith(("./", "../")):
+        # A bare name means ~/code/name, even if CWD contains a same-named folder.
+        if len(path.parts) == 1 or not path.exists():
+            path = root / path
+    return path.resolve()
 
 
 def main():
     import fcntl  # coordinator runs on Graphene; worker runs on Cygwin
-    parser = argparse.ArgumentParser(description=__doc__, epilog="Examples: git sync; git sync --apply; git sync --apply .")
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Examples: git sync; git sync --apply; git sync --apply .; git sync --missing")
     parser.add_argument("repos", nargs="*", help="repo names under ~/code, or checkout paths")
     parser.add_argument("--apply", action="store_true", help="publish and reconcile; default only reports gaps")
+    parser.add_argument("--missing", action="store_true", help="explain checkouts outside normal sync scope; read-only")
     parser.add_argument("--dry-run", action="store_true", help="explicitly report without applying")
     parser.add_argument("--ssh-command", default="ssh -T -o BatchMode=yes -o ConnectTimeout=15 plutonium")
     args = parser.parse_args()
-    if args.apply and args.dry_run:
-        parser.error("choose --apply or --dry-run")
+    if args.apply and (args.dry_run or args.missing):
+        parser.error("choose --apply, --dry-run or --missing")
     root = (Path.home() / "code").resolve()
     names = []
     for value in args.repos:
-        path = Path(value).expanduser()
-        path = (root / path if not path.is_absolute() and not path.exists() else path).resolve()
+        path = resolve_repo(root, value)
         if not path.is_relative_to(root) or path == root:
             parser.error(f"not a checkout under {root}: {value}")
         names.append(str(path.relative_to(root)))
@@ -275,84 +602,131 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("REPO repo=* status=skipped reason=git-sync-already-running", flush=True)
+            say("🔴 ERROR Another sync is running. Retry: git sync")
             return 1
-        print("GIT scanning both machines", flush=True)
-        with cf.ThreadPoolExecutor(max_workers=2) as pool:
-            future = pool.submit(remote_worker, args.ssh_command, "inventory", names)
-            local = worker(root, "inventory", names)
-            remote = future.result()
+        scan = ScanProgress()
+        try:
+            with cf.ThreadPoolExecutor(max_workers=2) as pool:
+                future = pool.submit(remote_worker, args.ssh_command, "inventory", names, scan.callback("Plutonium"))
+                local = worker(root, "inventory", names, scan.callback("Graphene"))
+                scan.finish("Graphene", len(local))
+                remote = future.result()
+                scan.finish("Plutonium", len(remote))
+        finally:
+            scan.close()
         shared = {}
-        blocked = 0
-        def warn(name, reason):
-            nonlocal blocked
-            blocked += 1
-            print(f"REPO repo={name} status=skipped reason={reason}", flush=True)
-        for name in sorted(local.keys() | remote.keys()):
+        blocked = set()
+        all_names = sorted(local.keys() | remote.keys())
+        width = 20
+        if args.missing:
+            return missing_report(root, args.ssh_command, local, remote, width)
+
+        def warn(name, reason, side="", repo=""):
+            blocked.add(name)
+            row("🔴", name, recommend(name, reason, side, repo), width)
+
+        def report(marker, name, message):
+            row(marker, name, message, width)
+
+        for name in all_names:
             a, b = local.get(name), remote.get(name)
             if not a or not b or "error" in a or "error" in b or a["url"] != b["url"] or a["branch"] != b["branch"]:
                 if names or (a and "error" in a) or (b and "error" in b):
-                    warn(name, "missing-or-different-checkout")
+                    if a and b and "error" not in a and "error" not in b:
+                        warn(name, "missing-or-different-checkout")
+                    else:
+                        for side, info in (("graphene", a), ("plutonium", b)):
+                            if not info or "error" in info:
+                                warn(name, "check-checkout", side)
                 continue
             shared[name] = (a, b)
-        print(f"GIT checking GitHub default branches for {len(shared)} matched checkouts", flush=True)
-        tips = github_tips(a["url"] for a, b in shared.values())
+        say(f"Checking {len(shared)} shared repos against GitHub...")
         gaps = {}
-        same = excluded = 0
-        for name, (a, b) in shared.items():
-            tip = tips.get(a["url"])
-            if not tip:
-                warn(name, "github-default-unavailable")
-            elif tip[0] != a["branch"]:
-                excluded += 1
-                if names:
-                    warn(name, "not-default-branch")
-            elif a["head"] == b["head"] == tip[1]:
-                same += 1
-            else:
-                print(f"GAP repo={name} graphene={a['head'][:10]} plutonium={b['head'][:10]} github={tip[1][:10]}", flush=True)
-                gaps[name] = (a, b, tip[1])
-        print(f"GIT matched={len(shared)} equal={same} gaps={len(gaps)} nondefault={excluded} unmatched={len(local.keys() | remote.keys())-len(shared)}", flush=True)
+        same = 0
+        outside_names = set(all_names) - shared.keys()
+        shared_names = sorted(shared)
+        for start in range(0, len(shared_names), 50):
+            batch = shared_names[start:start + 50]
+            tips = github_tips(shared[n][0]["url"] for n in batch)
+            candidates = {}
+            for name in batch:
+                a, b = shared[name]
+                tip = tips.get(a["url"])
+                if not tip:
+                    outside_names.add(name)
+                    warn(name, "github-default-unavailable", "graphene", a["url"])
+                elif tip[0] != a["branch"]:
+                    outside_names.add(name)
+                    if names:
+                        warn(name, "not-default-branch")
+                elif a["head"] == b["head"] == tip[1]:
+                    same += 1
+                    if names:
+                        report("🟢", name, "In sync")
+                else:
+                    candidates[name] = (a, b, tip[1])
+            # Report obvious blockers even on a read-only scan, without fetching.
+            # Check each batch before displaying its actionable rows.
+            if candidates:
+                tasks = [[(n, g[side], g[2]) for n, g in candidates.items()] for side in (0, 1)]
+                with cf.ThreadPoolExecutor(max_workers=2) as pool:
+                    future = pool.submit(remote_worker, args.ssh_command, "check", tasks[1])
+                    checks = [worker(root, "check", tasks[0]), future.result()]
+                for name, value in candidates.items():
+                    errors = [(side, checks[side][name]["error"]) for side in (0, 1) if "error" in checks[side][name]]
+                    if errors:
+                        for side, error in errors:
+                            warn(name, error, ("graphene", "plutonium")[side])
+                    else:
+                        gaps[name] = value
+                        report("🟡", name, "Ready to sync" if args.apply else retry(name))
+        outside = len(outside_names)
+        say(f"{same} in sync · {len(gaps)} to sync · {len(blocked - outside_names)} need attention · {outside} outside scope (git sync --missing)")
         if not args.apply or not gaps:
             return int(bool(blocked)) if args.apply else 0
-        # Both checkouts must be safe before publishing either laptop's commits.
-        for side in (0, 1):
-            tasks = [(n, g[side], g[2]) for n, g in gaps.items()]
-            results = worker(root, "check", tasks) if side == 0 else remote_worker(args.ssh_command, "check", tasks)
-            for name, result in results.items():
-                if "error" in result:
-                    warn(name, ("graphene:" if side == 0 else "plutonium:") + result["error"])
-                    gaps.pop(name, None)
+
         # Publish Graphene, then Plutonium, then fast-forward Graphene again.
         # Each phase checks the observed HEAD and GitHub SHA; concurrent pushes retry next run.
+        actions = {"same": "In sync", "fast-forward": "Updated", "pushed": "Pushed",
+                   "rebased": "Rebased", "rebased+pushed": "Rebased and pushed"}
         for side in (0, 1, 0):
             tasks = [(n, g[side], g[2]) for n, g in gaps.items() if g[side]["head"] != g[2]]
             if not tasks:
                 continue
-            print(f"GIT reconciling {'graphene' if side == 0 else 'plutonium'} repos={len(tasks)}", flush=True)
-            results = worker(root, "apply", tasks) if side == 0 else remote_worker(args.ssh_command, "apply", tasks)
-            for name, result in results.items():
+            machine = ("Graphene", "Plutonium")[side]
+            say(f"Syncing {len(tasks)} repos on {machine}...")
+
+            def applied(name, result):
                 if "error" in result:
-                    warn(name, ("graphene:" if side == 0 else "plutonium:") + result["error"])
+                    warn(name, result["error"], machine.lower())
                     gaps.pop(name, None)
-                    continue
+                    return
                 a, b, _ = gaps[name]
                 (a if side == 0 else b)["head"] = result["head"]
                 gaps[name] = (a, b, result["head"])
-                print(f"SYNC repo={name} machine={'graphene' if side == 0 else 'plutonium'} action={result['action']} head={result['head'][:10]}", flush=True)
+                report("🟢", name, f"{machine}: {actions[result['action']]}")
+
+            if side == 0:
+                worker(root, "apply", tasks, applied)
+            else:
+                remote_worker(args.ssh_command, "apply", tasks, applied)
         if not gaps:
             return int(bool(blocked))
+        say(f"Verifying {len(gaps)} repos...")
         with cf.ThreadPoolExecutor(max_workers=2) as pool:
             future = pool.submit(remote_worker, args.ssh_command, "inventory", list(gaps))
             verified_local = worker(root, "inventory", list(gaps))
             verified_remote = future.result()
         final = github_tips(g[0]["url"] for g in gaps.values())
+        synced = 0
         for name, (a, b, target) in gaps.items():
             if (verified_local.get(name) == a and verified_remote.get(name) == b
                     and a["head"] == b["head"] == target and final.get(a["url"]) == (a["branch"], target)):
-                print(f"SYNC repo={name} status=ok head={target[:10]}", flush=True)
+                report("🟢", name, "In sync")
+                synced += 1
             else:
                 warn(name, "changed-during-final-verification; retry")
+        say(f"{synced} synced · {len(blocked - outside_names)} need attention · {outside} outside scope (git sync --missing)")
         return int(bool(blocked))
 
 
@@ -360,5 +734,12 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(f"ERROR git-sync: {exc}", flush=True)
+        reason = str(exc)
+        if reason.startswith("GitHub discovery"):
+            message = "Graphene: GitHub check failed. Run gh auth status; check network."
+        elif reason.startswith("Plutonium SSH") or isinstance(exc, subprocess.TimeoutExpired):
+            message = "Graphene: connection failed. Check ssh plutonium hostname and GitHub access."
+        else:
+            message = "Graphene: scan failed. Check Git and SSH, then retry: git sync"
+        say("🔴 ERROR " + message)
         raise SystemExit(2)
