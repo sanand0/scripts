@@ -186,6 +186,7 @@ MOUNTED_PATHS = [
     ("~/code/README.md", "code repos"),
     ("~/r2/files/podcast", "podcasts written for myself"),
     ("~/Documents/activities/", "daily activity logs"),
+    ("~/Documents/data/phone-*/", "Android archives; manifest.json selects current snapshots"),
 ]
 
 
@@ -1179,7 +1180,8 @@ they are bounded, structured, and correctly marked read-only vs mutating. Use `b
 transformations, specialized CLIs, or anything these tools cannot express cleanly.
 
 Use `uv run context.py search QUERY` for cross-source personal context
-(or `entity`, `recent`, `open-loops`, `thread`, `style`, `assets`) to find candidates.
+(`status` lists sources; `--source` filters searches),
+or `entity`, `recent`, `open-loops`, `thread`, `style`, `assets`.
 Deep-read returned locators before using important claims as evidence;
 fall back to direct source scans when needed.
 
