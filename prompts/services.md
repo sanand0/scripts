@@ -1,5 +1,16 @@
 # services
 
+## Fix sync, 14 Dec 2026
+
+<!--
+cd ~/code/scripts/
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+sync-plutonium.sh fails with a "Unsafe Windows name or case collision:" but does not show the full filename. Make sure it does. If there are multiple filenames that are not NTFS-compatible, list all. Ideally, provide the closest matching rename suggestion for each.
+
+<!-- codex resume 01a27297-7502-7cd3-a16c-121761c80672 -->
+
 ## Review servicestatus error messages, 11 Dec 2026
 
 <!--

@@ -174,6 +174,7 @@ if ! python3 - "$work" "$cache" "$force_full" "$started" \
     "${validate_sources[@]}" >"$work/check.log" 2>&1 <<'PY_VALIDATE'
 import fnmatch, json, os, re, stat, sys
 from collections import Counter
+from itertools import count
 from pathlib import Path
 
 work, cache = map(Path, sys.argv[1:3])
@@ -210,25 +211,68 @@ def remember(group, relative, info):
     )
 
 
+invalid_char = re.compile(r'[<>:"\\|?*\x00-\x1f\udc80-\udcff]')
+devices = {"CON", "PRN", "AUX", "NUL", *(
+    port + digit for port in ("COM", "LPT") for digit in "123456789¹²³"
+)}
+
+
+def reserved(name):
+    return name.partition(".")[0].rstrip(" ").upper() in devices
+
+
+def windows_safe(name):
+    return not (name.startswith(" ") or name.endswith((" ", ".")) or invalid_char.search(name) or reserved(name))
+
+
+def suggest_name(name, occupied):
+    safe = invalid_char.sub(lambda m: "-" if m[0] == ":" else "_", name).lstrip(" ").rstrip(" .") or "_"
+    if reserved(safe):
+        safe = "_" + safe
+    stem, ext = os.path.splitext(safe)
+    for number in count(1):
+        suffix = "" if number == 1 else f"-{number}"
+        while len(os.fsencode(stem + suffix + ext)) > 255:
+            if len(stem) > 1:
+                stem = stem[:-1]
+            else:
+                ext = ext[:-1].rstrip(" .")
+        candidate = stem + suffix + ext
+        if candidate.casefold() not in occupied:
+            occupied.add(candidate.casefold())
+            return candidate
+
+
+def report_names(parent, names, occupied):
+    for name in sorted(names):
+        path = parent / name
+        suggestion = path.with_name(suggest_name(name, occupied))
+        issues.append(f"Unsafe Windows name or case collision: {str(path)!r} -> {str(suggestion)!r}")
+
+
+issues = []
+symlink_error = None
 renames = []
 for original in map(Path, roots):
     group = groups.get(original)
     root = original.resolve()
     prefix = original.relative_to(home) if group and group != "documents" else Path()
+    if not windows_safe(original.name):
+        report_names(original.parent, [original.name], {p.name.casefold() for p in original.parent.iterdir()})
     if root.is_file():
-        if any(c in root.name for c in '<>:"\\|?*'):
-            sys.exit(f"Unsafe Windows filename: {root}")
         if group:
             remember(group, prefix, root.stat())
         continue
     if group and group != "documents":
         remember(group, prefix, root.stat())
     for base, dirs, names_in_dir in os.walk(root, followlinks=False):
+        all_dirs = dirs[:]
         dirs[:] = [d for d in dirs
                    if not any(fnmatch.fnmatchcase(d, pattern) for pattern in skip_dirs)]
         names = dirs + names_in_dir
         relative_base = prefix / Path(base).relative_to(root)
         folded = Counter(n.casefold() for n in names)
+        unsafe_names, mapped_names = [], set()
         for name in names:
             path = Path(base, name)
             try:
@@ -236,34 +280,45 @@ for original in map(Path, roots):
             except FileNotFoundError:
                 continue
             renamed = None
-            stem = name.rstrip(" .").split(".")[0].upper()
-            reserved = stem in {"CON", "PRN", "AUX", "NUL"} or bool(re.fullmatch(r"(COM|LPT)[1-9]", stem))
-            forbidden = any(c in name for c in '<>:"\\|?*')
-            trailing = name.endswith((" ", "."))
             collision = folded[name.casefold()] > 1
-            if (forbidden or trailing or reserved or collision):
-                # Only rename ordinary Documents files with colons, not directories.
+            if collision or not windows_safe(name):
+                # Only map Documents file names with colons, not directory names.
                 safe = name.replace(":", "%3A")
-                if (root == documents and name in names_in_dir and ":" in name
-                    and not any(c in name for c in '<>"\\|?*')
-                    and not trailing and not reserved and not collision
-                    and "\n" not in name and "\r" not in name
-                    and safe.casefold() not in folded):
+                if (root == documents and safe != name and name in names_in_dir
+                    and not collision and not reserved(name) and windows_safe(safe)
+                    and len(os.fsencode(safe)) <= 255
+                    and safe.casefold() not in folded and safe.casefold() not in mapped_names):
                     rel = path.relative_to(documents)
                     renamed = rel.with_name(safe)
+                    mapped_names.add(safe.casefold())
                     renames.append((rel, renamed, path))
                 else:
-                    sys.exit(f"Unsafe Windows name or case collision: {path}")
+                    unsafe_names.append(name)
+                    continue
             if stat.S_ISLNK(info.st_mode):
-                target = path.resolve(strict=True)
+                try:
+                    target = path.resolve(strict=True)
+                except (OSError, RuntimeError) as exc:
+                    symlink_error = symlink_error or f"Unsafe symlink target: {str(path)!r}: {exc}"
+                    continue
                 if not target.is_relative_to(root) or not target.is_file():
-                    sys.exit(f"Unsafe symlink target: {path} -> {target}")
+                    symlink_error = symlink_error or f"Unsafe symlink target: {str(path)!r} -> {str(target)!r}"
+                    continue
                 info = target.stat()
             if group:
                 if renamed is not None:
                     remember("documents-renamed", renamed, info)
                 else:
                     remember(group, relative_base / name, info)
+        if unsafe_names:
+            occupied = set(folded) | mapped_names | {d.casefold() for d in all_dirs}
+            report_names(Path(base), unsafe_names, occupied)
+
+if symlink_error:
+    issues.append(symlink_error)
+if issues:
+    print("\n".join(issues), file=sys.stderr)
+    sys.exit(2)
 
 exclude = work / "documents-excludes"
 rename_log = work / "documents-renames.tsv"
@@ -300,7 +355,10 @@ if not full:
 }, separators=(",", ":")))
 PY_VALIDATE
 then
-  fail 2 "NTFS-compatibility $(head -c 500 "$work/check.log")"
+  while IFS= read -r detail; do
+    log '🔴' "ERROR NTFS-compatibility $detail"
+  done <"$work/check.log"
+  fail 2 "NTFS-compatibility check failed"
 fi
 while IFS=$'\t' read -r src dst; do
   log '🟠' "NTFS-safe-name from=~/$DOCUMENTS_DIR/$src to=C:/$DOCUMENTS_DIR/$dst"

@@ -111,6 +111,25 @@ def test_plutonium_network_wait_does_not_mask_later_error():
     assert by_job(runs) == {"sync-plutonium.sh": ("fail", message)}
 
 
+def test_plutonium_windows_paths_are_all_shown_at_narrow_terminal_width():
+    prefix = "ERROR NTFS-compatibility Unsafe Windows name or case collision: "
+    folder = "/home/sanand/Documents/" + "deeply nested/" * 15
+    details = [
+        f"{prefix}{folder + 'Pricing '!r} -> {folder + 'Pricing'!r}",
+        f"{prefix}{folder + 'metered?.txt'!r} -> {folder + 'metered_.txt'!r}",
+    ]
+    runs = ss.parse_invocation("sync-plutonium", "sync-plutonium.sh", records(
+        *details,
+        "ERROR NTFS-compatibility check failed",
+        "END status=failed mode=apply",
+        result="failed",
+    ))
+    assert by_job(runs) == {"sync-plutonium.sh": ("fail", "\n".join(details))}
+    lines = list(ss.text_lines(ss.every_run(runs, T0), 80, False))
+    assert len(lines) == len(details)
+    assert all(line.endswith(detail) for line, detail in zip(lines, details))
+
+
 def test_wrapper_jobs_are_discovered_without_configuration():
     runs = ss.parse_invocation("daily-activities", "daily-activities", records(
         "2026-11-18T01:30:00+08:00 daily-activities: start brand-new-job: uv run new.py",
