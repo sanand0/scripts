@@ -829,6 +829,24 @@ def test_swipe_current_decisions(tmp_path):
     assert context.status_database(db, config)["sources"]["swipe"]["warning"]
 
 
+def test_feedly_read_and_pending_sources(tmp_path):
+    config = context.SourceConfig.for_home(tmp_path / "home")
+    base = {"id": "a", "title": "Cobalt article", "body": "A novel verification workflow",
+            "url": "https://example.com", "feed": "Example", "author": "Author",
+            "published": "2026-12-10T00:00:00+00:00", "observed_at": "2026-12-14T00:00:00+00:00"}
+    root = config.data / "feedly"
+    jsonl(root / "read-2026-12.jsonl", [{**base, "status": "read", "action_at": "2026-12-12T01:00:00+00:00"}])
+    jsonl(root / "pending.jsonl", [{**base, "id": "b", "status": "pending", "action_at": ""}])
+    db = tmp_path / "index.sqlite"
+    context.rebuild_database(db, config)
+    with sqlite3.connect(db) as conn:
+        got = conn.execute("SELECT timestamp,summary,locator FROM items WHERE source='feedly' ORDER BY timestamp").fetchall()
+    assert len(got) == 2
+    assert got[0][0].startswith("2026-12-10") and "pending" in got[0][1]
+    assert got[1][0].startswith("2026-12-12") and "read" in got[1][1]
+    assert got[1][2].endswith("read-2026-12.jsonl#L1")
+
+
 
 def test_phone_sources_are_searchable_and_keep_observation_semantics(tmp_path):
     import hashlib

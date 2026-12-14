@@ -1,0 +1,489 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer>=0.12", "httpx>=0.28", "playwright>=1.50", "python-dotenv>=1", "secretstorage>=3.3"]
+# ///
+"""Back up Feedly read actions, unread articles, read-later and subscriptions.
+
+Uses official API credentials or an access token cached in the OS keyring.
+Falls back to Edge only when authentication is required. No Feedly read-state writes.
+Read-action timestamps are not proof of reading; bulk/automatic reads may be absent.
+
+Examples:
+  feedlysync
+  feedlysync --no-browser --dry-run
+  feedlysync --format json
+  feedlysync --full-history
+  jaq -s 'length' ~/Documents/data/feedly/pending.jsonl
+"""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
+from enum import Enum
+
+import httpx
+import typer
+from dotenv import load_dotenv
+
+import sanand_observability as obs
+
+app = typer.Typer(add_completion=False, help=__doc__)
+ROOT = Path("~/Documents/data/feedly").expanduser()
+CDP = "http://localhost:9222"
+API = "api.feedly.com"
+DAY_MS = 86_400_000
+BASE = f"https://{API}/v3"
+TOKEN_HELP = "Set FEEDLY_TOKEN or FEEDLY_REFRESH_TOKEN in scripts/.env (Pro: https://feedly.com/v3/auth/dev), then run feedlysync --auth api."
+BROWSER_HELP = "Open Edge with CDP on localhost:9222, log in at https://feedly.com, then rerun feedlysync."
+
+
+class Auth(str, Enum):
+    auto = "auto"
+    api = "api"
+    browser = "browser"
+
+
+class Format(str, Enum):
+    text = "text"
+    json = "json"
+
+
+class SyncError(RuntimeError):
+    pass
+
+
+class AuthError(SyncError):
+    pass
+
+
+def iso(value):
+    return dt.datetime.fromtimestamp(value / 1000, dt.UTC).isoformat() if value else ""
+
+
+def log(message, level=""):
+    icon = {"ok": "🟢 ", "warn": "🟡 ", "fail": "🔴 "}.get(level, "")
+    print(f"{icon}{message}", file=sys.stderr, flush=True)
+
+
+def text(value):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", value or ""))).strip()
+
+
+def article(item, status, observed):
+    origin = item.get("origin") or {}
+    links = item.get("canonical") or item.get("alternate") or []
+    body = item.get("content") or item.get("summary") or {}
+    return {
+        "id": item["id"], "status": status, "title": text(item.get("title")),
+        "url": links[0].get("href", "") if links else "",
+        "feed": origin.get("title") or "", "feed_id": origin.get("streamId") or "",
+        "author": item.get("author") or "", "published": iso(item.get("published")),
+        "action_at": iso(item.get("actionTimestamp")), "observed_at": observed,
+        "body": text(body.get("content")), "unread": item.get("unread"),
+    }
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.is_file() else []
+
+
+def atomic(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_text() == value:
+        return
+    temporary = None
+    try:
+        with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(value)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def jsonl(path, items):
+    atomic(path, "".join(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in items))
+
+
+def history_key(item):
+    return item["id"], item["action_at"]
+
+
+def save_history(root, incoming):
+    groups = defaultdict(list)
+    for row in incoming:
+        if row["action_at"]:
+            groups[row["action_at"][:7]].append(row)
+    added = 0
+    for month, items in groups.items():
+        path = root / f"read-{month}.jsonl"
+        old = {history_key(row): row for row in rows(path)}
+        fresh = {history_key(row): row for row in items if history_key(row) not in old}
+        if fresh:
+            old.update(fresh)
+            added += len(fresh)
+            jsonl(path, sorted(old.values(), key=lambda row: (row["action_at"], row["id"])))
+    return added
+
+
+def history_count(root):
+    total = 0
+    for path in root.glob("read-????-??.jsonl"):
+        with path.open("rb") as handle:
+            total += sum(bool(line.strip()) for line in handle)
+    return total
+
+
+def update_snapshot(path, current):
+    """Preserve unchanged observations and avoid rewriting identical snapshots."""
+    old = {row["id"]: row for row in rows(path)}
+    new = {row["id"]: row for row in current}
+    for key in old.keys() & new.keys():
+        before, after = old[key], new[key]
+        if all(before.get(k) == v for k, v in after.items() if k != "observed_at"):
+            new[key] = before
+    jsonl(path, sorted(new.values(), key=lambda row: row["id"]))
+    return len(new.keys() - old.keys()), len(old.keys() - new.keys())
+
+
+def checked(response, method="api"):
+    status = response.status_code
+    if status in (401, 403):
+        raise AuthError(f"Feedly authentication rejected (HTTP {status}). " + (BROWSER_HELP if method.startswith("browser") else TOKEN_HELP))
+    if status == 429:
+        raise SyncError("Feedly request limit reached (HTTP 429). Wait for the quota reset, then rerun feedlysync.")
+    if not response.is_success:
+        raise SyncError(f"Feedly HTTP {status}. Check https://feedly.com and rerun feedlysync.")
+    return response.json()
+
+
+def get_json(client, path, method="api", **kwargs):
+    """Retry a transient GET once; never retry authentication or rate-limit errors."""
+    for attempt in range(2):
+        try:
+            response = client.get(path, **kwargs)
+        except httpx.TransportError:
+            if attempt:
+                raise
+        else:
+            if attempt or response.status_code not in (502, 503, 504):
+                return checked(response, method)
+        log(f"Transient Feedly error fetching {path}; retrying once", "warn")
+        time.sleep(1)
+
+
+class TokenCache:
+    """Store only access tokens in the unlocked OS keyring, never in files/logs."""
+    def __init__(self, account):
+        self.account = account or "unbound"
+        self.collection = None
+        try:
+            import secretstorage
+            collection = secretstorage.get_default_collection(secretstorage.dbus_init())
+            if not collection.is_locked():
+                self.collection = collection
+        except Exception:
+            pass
+        if self.collection is None:
+            log("OS keyring unavailable or locked; unlock your login keyring to enable credential caching.", "warn")
+
+    def attributes(self, kind):
+        return {"application": "feedlysync", "account": self.account, "kind": kind}
+
+    def get(self, kind):
+        if self.collection is not None:
+            try:
+                return next((item.get_secret().decode() for item in self.collection.search_items(self.attributes(kind))
+                             if not item.is_locked()), "")
+            except Exception:
+                log("Could not read the OS keyring; unlock it and rerun feedlysync.", "warn")
+        return ""
+
+    def put(self, kind, token):
+        if self.collection is not None:
+            try:
+                self.collection.create_item("Feedly sync access token", self.attributes(kind), token.encode(), replace=True)
+                log("Access token cached in OS keyring", "ok")
+            except Exception:
+                log("Could not cache access token; unlock the OS keyring before the next sync.", "warn")
+
+    def discard(self, kind):
+        if self.collection is not None:
+            try:
+                for item in self.collection.search_items(self.attributes(kind)):
+                    if not item.is_locked():
+                        item.delete()
+            except Exception:
+                log("Could not remove rejected access token from OS keyring.", "warn")
+
+
+def browser_token(cdp):
+    """Use Edge's normal login flow, closing the temporary tab before data retrieval."""
+    from playwright.sync_api import sync_playwright
+    log("Authentication required; opening a temporary Feedly tab")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(cdp, timeout=10000)
+        context = next((c for c in browser.contexts if any(urlsplit(p.url).hostname == "feedly.com" for p in c.pages)), None)
+        if context is None:
+            if len(browser.contexts) != 1:
+                raise SyncError("Open Feedly in the desired Edge profile and rerun feedlysync.")
+            context = browser.contexts[0]
+        page = context.new_page()
+        def guard(route):
+            req = route.request
+            url = urlsplit(req.url)
+            if url.hostname in {"feedly.com", API} and req.method not in {"GET", "HEAD", "OPTIONS"} and url.path != "/v3/auth/token":
+                route.abort()
+            else:
+                route.continue_()
+        page.route("**/*", guard)
+        try:
+            with page.expect_response(lambda r: r.request.method == "GET" and urlsplit(r.url).hostname == API
+                                      and urlsplit(r.url).path == "/v3/profile" and r.ok, timeout=20000) as first:
+                page.goto("https://feedly.com/i/my/me", wait_until="domcontentloaded", timeout=20000)
+            scheme, _, token = first.value.request.all_headers().get("authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                raise SyncError(BROWSER_HELP)
+            return token
+        finally:
+            page.close()
+
+
+def authenticate(client, expected, auth, no_browser, cdp, cache):
+    """Try configured credentials or cached tokens; only auth failures trigger renewal."""
+    token = os.getenv("FEEDLY_TOKEN", "").strip()
+    refresh = os.getenv("FEEDLY_REFRESH_TOKEN", "").strip()
+
+    def profile_for(value, method):
+        client.headers["Authorization"] = f"Bearer {value}"
+        profile = get_json(client, "profile", method)
+        if not profile.get("id"):
+            raise SyncError("Feedly profile has no account ID. Check the API and retry.")
+        if expected and profile["id"] != expected:
+            raise SyncError("Feedly account changed; refusing to mix archives. Log in with the original account or choose a separate --root.")
+        return profile
+
+    def cached(kind, method):
+        value = cache.get(kind)
+        if not value:
+            return None
+        log("Checking cached access token")
+        try:
+            return profile_for(value, method)
+        except AuthError:
+            cache.discard(kind)
+            log("Cached access token expired or revoked", "warn")
+            return None
+
+    if auth != Auth.browser and refresh:
+        # Separate credentials from different configured refresh tokens.
+        kind = "api-" + hashlib.sha256(refresh.encode()).hexdigest()[:24]
+        profile = cached(kind, "api")
+        if profile is not None:
+            return profile, "api-cache"
+        log("Refreshing official Feedly API access token")
+        client.headers.pop("Authorization", None)
+        value = checked(client.post("auth/token", json={
+            "grant_type": "refresh_token", "client_id": "feedlydev",
+            "client_secret": "feedlydev", "refresh_token": refresh,
+        }))["access_token"]
+        profile = profile_for(value, "api")
+        cache.account = profile["id"]
+        cache.put(kind, value)
+        return profile, "api"
+    if auth != Auth.browser and token:
+        log("Checking configured Feedly API token")
+        return profile_for(token, "api"), "api"
+    if auth == Auth.api:
+        raise SyncError(f"No Feedly API credential configured. {TOKEN_HELP}")
+    if auth != Auth.browser:
+        profile = cached("browser", "browser")
+        if profile is not None:
+            return profile, "browser-cache"
+    if no_browser:
+        raise SyncError("No valid cached access token. Run feedlysync --auth browser once while Edge is logged in, then retry --no-browser.")
+    value = browser_token(cdp)
+    profile = profile_for(value, "browser")
+    cache.account = profile["id"]
+    cache.put("browser", value)
+    return profile, "browser"
+
+
+def read_stream(client, account, suffix, status, observed, cutoff, max_pages, trace, method):
+    label = {"read": "Reading history", "pending": "Unread articles", "saved": "Read later"}[status]
+    log(f"Fetching {label.lower()}")
+    # Most daily reading windows fit in a small page; only subsequent pages
+    # need the maximum page size (articles may contain long bodies).
+    query = {"streamId": f"user/{account}{suffix}", "count": 50 if cutoff else 250, "ranked": "newest"}
+    if status == "pending":
+        query["unreadOnly"] = "true"
+    seen_tokens, found = set(), {}
+    previous_time = None
+    inspected = 0
+    for number in range(1, max_pages + 1):
+        data = get_json(client, "streams/contents", method, params=query)
+        items = data["items"]
+        inspected += len(items)
+        for item in items:
+            if status == "read":
+                action = item.get("actionTimestamp")
+                if not action:
+                    raise SyncError("Recently read item lacks actionTimestamp. Rerun feedlysync; if repeated, inspect the Feedly API.")
+                if previous_time is not None and action > previous_time:
+                    raise SyncError("Feedly returned out-of-order read actions. Archive unchanged; rerun feedlysync.")
+                previous_time = action
+                if cutoff and action < cutoff:
+                    continue
+            row = article(item, status, observed)
+            if status == "pending" and row["unread"] is not True:
+                raise SyncError("Unread stream returned a non-unread item. Rerun feedlysync; if repeated, inspect the Feedly API.")
+            found[history_key(row) if status == "read" else row["id"]] = row
+        token = data.get("continuation")
+        trace.event("stream_page", {"stream": status, "page": number, "items": len(items), "more": bool(token)})
+        if number % 10 == 0:
+            log(f"  {label}: {len(found):,} fetched ({number} page{"s" if number != 1 else ""})")
+        if not token or (cutoff and previous_time is not None and previous_time < cutoff):
+            matched = f"{len(found):,} in window, {inspected:,} inspected" if cutoff else f"{len(found):,} fetched"
+            log(f"{label}: {matched} ({number} page{'s' if number != 1 else ''})", "ok")
+            return list(found.values()), True
+        if token in seen_tokens:
+            raise SyncError("Repeated Feedly continuation. Rerun feedlysync; if repeated, inspect the Feedly API.")
+        seen_tokens.add(token)
+        query.update(continuation=token, count=250)
+    log(f"{label}: {len(found):,} fetched; page limit reached", "warn")
+    return list(found.values()), False
+
+
+def capture(previous, full_history, max_pages, trace, cdp, auth, no_browser):
+    observed = dt.datetime.now(dt.UTC).isoformat()
+    # A completed observation covers the newest pages even when an initial
+    # backfill was intentionally capped. A two-day overlap handles late arrivals.
+    latest = previous.get("observed_at")
+    cutoff = int(dt.datetime.fromisoformat(latest).timestamp() * 1000) - 2 * DAY_MS if latest and not full_history else 0
+    expected = previous.get("account", "")
+    with httpx.Client(base_url=BASE + "/", timeout=30, follow_redirects=False) as client:
+        profile, method = authenticate(client, expected, auth, no_browser, cdp, TokenCache(expected))
+        account = profile["id"]
+        log(f"Authenticated ({method}, {profile.get('plan', 'unknown')} plan)", "ok")
+        log("Fetching subscriptions and unread counts")
+        collections = get_json(client, "collections", method)
+        counts = get_json(client, "markers/counts", method)
+        if not isinstance(collections, list) or not isinstance(counts.get("unreadcounts"), list):
+            raise SyncError("Unexpected Feedly collections/counts response. Rerun feedlysync; if repeated, inspect the API.")
+        feeds = len({f["id"] for c in collections for f in c.get("feeds", [])})
+        log(f"{feeds} feeds in {len(collections)} collections", "ok")
+        log(f"History: incremental since {iso(cutoff)[:10]}" if cutoff else "History: full backfill")
+        history, complete = read_stream(client, account, "/tag/global.read", "read", observed, cutoff, max_pages, trace, method)
+        pending, pending_complete = read_stream(client, account, "/category/global.all", "pending", observed, 0, max_pages, trace, method)
+        saved, saved_complete = read_stream(client, account, "/tag/global.saved", "saved", observed, 0, max_pages, trace, method)
+        if not pending_complete or not saved_complete:
+            raise SyncError("Incomplete pending/read-later snapshot. Rerun feedlysync --max-pages N with a higher limit.")
+        if cutoff and not complete:
+            raise SyncError("Incomplete incremental history; archive unchanged. Rerun feedlysync --max-pages N with a higher limit.")
+        total = next((r["count"] for r in counts["unreadcounts"] if r["id"].endswith("/category/global.all")), None)
+        if total is not None and total != len(pending):
+            # Counts may change while paging. Recheck before reporting disagreement.
+            counts = get_json(client, "markers/counts", method)
+            total = next((r["count"] for r in counts["unreadcounts"] if r["id"].endswith("/category/global.all")), None)
+            if not pending and total:
+                raise SyncError(f"Unread stream is empty but Feedly reports {total} unread; archive unchanged. Rerun feedlysync.")
+        return collections, counts, history, pending, saved, {
+            "account": account, "plan": profile.get("plan"), "auth": method, "observed_at": observed,
+            "feeds": feeds, "collections": len(collections), "read_fetched": len(history),
+            "history_scan_complete": complete, "history_incremental": bool(cutoff),
+            "pending": len(pending), "pending_count_reported": total, "saved": len(saved),
+        }
+
+
+@app.command()
+def sync(
+    root: Path = ROOT,
+    cdp: str = CDP,
+    auth: Auth = Auth.auto,
+    no_browser: bool = typer.Option(False, "--no-browser", help="Require a cached or configured credential; never use CDP."),
+    format: Format = Format.text,
+    dry_run: bool = False,
+    full_history: bool = False,
+    max_pages: int = typer.Option(100, min=1),
+):
+    """Fetch and merge the archive. --dry-run leaves archive data unchanged (may cache a token)."""
+    started = time.monotonic()
+    load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
+    trace = obs.new_run("feedlysync", args={"dry_run": dry_run, "full_history": full_history, "max_pages": max_pages, "auth": auth.value, "no_browser": no_browser})
+    try:
+        lock = trace.cache_dir / "sync.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with lock.open("w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            meta_path = root / "snapshot.json"
+            previous = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+            if no_browser and auth == Auth.browser:
+                raise SyncError("--no-browser conflicts with --auth browser.")
+            if not previous.get("account") and any(root.glob("read-????-??.jsonl")):
+                raise SyncError("Archive has no account metadata; restore snapshot.json from backup before syncing.")
+            # Recover an interrupted first sync, but do not repeat a capped backfill every day.
+            full_history = full_history or not previous.get("observed_at")
+            collections, counts, history, pending, saved, meta = capture(previous, full_history, max_pages, trace, cdp, auth, no_browser)
+            meta["history_backfill_complete"] = (previous.get("history_backfill_complete", False)
+                or (not meta["history_incremental"] and meta["history_scan_complete"]))
+            if not dry_run:
+                log(f"Saving archive to {root}")
+                root.mkdir(parents=True, exist_ok=True)
+                # Bind the archive to the verified account before any article writes.
+                if not previous.get("account"):
+                    atomic(meta_path, json.dumps({"account": meta["account"]}) + "\n")
+                meta["read_added"] = save_history(root, history)
+                meta["read_total"] = history_count(root)
+                for name, current in (("pending", pending), ("saved", saved)):
+                    meta[f"{name}_added"], meta[f"{name}_removed"] = update_snapshot(root / f"{name}.jsonl", current)
+                for name, value in (("collections", collections), ("counts", counts), ("snapshot", meta)):
+                    atomic(root / f"{name}.json", json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+            if not meta["history_scan_complete"]:
+                log("History truncated; run feedlysync --full-history --max-pages N for deeper backfill", "warn")
+            if meta["pending_count_reported"] != meta["pending"]:
+                log(f"Unread count differs: Feedly reports {meta['pending_count_reported']}, fetched {meta['pending']}. Rerun feedlysync to reconcile.", "warn")
+            trace.finish({"status": "ok", **meta})
+            seconds = time.monotonic() - started
+            read_summary = f"{meta['read_fetched']:,} read actions matched" if dry_run else f"{meta['read_added']:,} new read actions ({meta['read_total']:,} archived)"
+            changes = "" if dry_run else f" (+{meta['pending_added']}/−{meta['pending_removed']})"
+            summary = f"{'Dry run' if dry_run else 'Synced'}: {read_summary} · {meta['pending']} unread{changes} · {meta['saved']} saved · {seconds:.1f}s"
+            if format == Format.json:
+                log(summary, "ok")
+                print(json.dumps(meta, ensure_ascii=False))
+            else:
+                print(f"🟢 {summary}", flush=True)
+    except Exception as error:
+        # Browser errors can include URLs/headers. Log type only, never credentials.
+        trace.event("sync_failed", {"error_type": type(error).__name__})
+        trace.finish({"status": "error"})
+        if isinstance(error, SyncError):
+            message = str(error)
+        elif isinstance(error, BlockingIOError):
+            message = "Another sync is running. Let it finish, then rerun feedlysync."
+        elif isinstance(error, httpx.RequestError):
+            message = "Feedly network request failed. Check network access to api.feedly.com and rerun feedlysync."
+        elif type(error).__module__.startswith("playwright"):
+            message = BROWSER_HELP
+        else:
+            message = f"{type(error).__name__}. Check the archive permissions and schema; rerun feedlysync --dry-run. Logs: {trace.events_path}"
+        log(message, "fail")
+        raise typer.Exit(1) from None
+
+
+if __name__ == "__main__":
+    app()

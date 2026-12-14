@@ -140,3 +140,19 @@ def test_shell_logs_skip_legacy_history_after_logging_begins(tmp_path):
     ):
         activities.SHELL_CACHE = None
         activities.preload_shell_commands(context.start, context.end)
+
+
+def test_feedly_actions_use_action_timestamp_and_ignore_pending(tmp_path, monkeypatch):
+    monkeypatch.setattr(activities, "FEEDLY_ROOT", tmp_path)
+    read = {"id": "a", "status": "read", "action_at": "2026-12-11T23:30:00+00:00",
+            "title": "A useful article", "feed": "Example", "url": "https://example.com"}
+    (tmp_path / "read-2026-12.jsonl").write_text(json.dumps(read) + "\n")
+    (tmp_path / "pending.jsonl").write_text(json.dumps({**read, "id": "b", "status": "pending"}) + "\n")
+    from datetime import timedelta
+    tz = timezone(timedelta(hours=8))
+    start = datetime(2026, 12, 12, tzinfo=tz)
+    ctx = activities.Context(start.date(), start, start + timedelta(days=1), 20, True)
+    result = activities.collect_feedly(ctx)
+    assert len(result) == 1
+    assert "Marked read: A useful article" in result[0].activity
+    assert result[0].when == datetime(2026, 12, 12, 7, 30, tzinfo=tz)

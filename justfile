@@ -10,7 +10,7 @@ fastmcp := "3.4.7"
 verify: test
 
 # Run the complete test suite, failing on the first test module with an error.
-test: test-drivegit test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-usage test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-call test-meetcall test-meetjobs test-callprompt test-transcribe test-translate test-timestamp
+test: test-drivegit test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-feedlysync test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-usage test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-call test-meetcall test-meetjobs test-callprompt test-transcribe test-translate test-timestamp
 
 # Test drivegit against a disposable local rclone remote.
 test-drivegit:
@@ -47,6 +47,10 @@ test-backup-whatsapp:
 # Run the wacli backup preservation, incremental, and media retry tests.
 test-wabackup:
     {{ pytest }} --with typer pytest -q tests/test_wabackup.py
+
+# Run offline Feedly auth, pagination, and archive tests.
+test-feedlysync:
+    {{ pytest }} --with typer --with httpx --with python-dotenv pytest -q tests/test_feedlysync.py
 
 # Run the browsing history tests.
 test-browsing-history:

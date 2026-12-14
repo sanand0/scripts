@@ -1106,10 +1106,24 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
                 )
         source_paths["asset_registry"].append(path)
 
+    feedly = config.data / "feedly"
+    for path in sorted(feedly.glob("read-????-??.jsonl")) + [feedly / "pending.jsonl", feedly / "saved.jsonl"]:
+        if not path.is_file():
+            continue
+        source_paths["feedly"].append(path)
+        for line, row in json_lines(path):
+            status = row["status"]
+            timestamp = row["action_at"] if status == "read" else row["published"]
+            add_item(connection, source="feedly", native_id=f"{status}:{row['id']}:{row['action_at'] if status == 'read' else ''}",
+                     timestamp=normalize_timestamp(timestamp), title=row["title"], body=row["body"],
+                     summary=f"Feedly {status}: {row['feed']} · {row['url']}",
+                     author=row["author"], locator=f"{display_path(path, config.home)}#L{line}",
+                     extra=compact_json({"status": status, "url": row["url"], "feed": row["feed"],
+                                         "observed_at": row["observed_at"], "action_at": row["action_at"]}))
     swipe_warning = index_swipe(connection, config, source_paths["swipe"])
     phone_warnings = index_phone(connection, config, source_paths, alias_entities)
     collapse_archive_copies(connection, config)
-    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "drive", "asset_registry", "swipe") + tuple(sorted(set(PHONE_SOURCES.values()) | {"phone_music"}))
+    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "drive", "asset_registry", "swipe", "feedly") + tuple(sorted(set(PHONE_SOURCES.values()) | {"phone_music"}))
     for source in all_sources:
         paths = source_paths[source]
         row = connection.execute(

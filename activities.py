@@ -48,6 +48,7 @@ OUT_ROOT = Path("~/Documents/activities").expanduser()
 BROWSER_DB = Path("~/Documents/data/browsing-history.db").expanduser()
 FOOD_LOG = Path("~/Dropbox/notes/daily-food.md").expanduser()
 TASK_SNAPSHOTS = Path("~/Documents/data/google-tasks").expanduser()
+FEEDLY_ROOT = Path("~/Documents/data/feedly").expanduser()
 WHATSAPP_ROOT = Path("~/Documents/data/whatsapp").expanduser()
 CODEX_SESSIONS = Path("~/.codex/sessions").expanduser()
 PERSONAL_GWS_CONFIG_DIR = Path("~/.config/gws-root.node@gmail.com").expanduser()
@@ -56,7 +57,7 @@ HTML_TAG_RE = re.compile(r"<[^>]+>")
 COMMIT_TIMESTAMP_RE = re.compile(r"^(?:[A-Z][a-z]{2} \d{1,2}, \d{4}, \d{1,2}:\d{2} [AP]M|\d{4}-\d{2}-\d{2})")
 SUBJECT_PREFIX_RE = re.compile(r"^((re|fw|fwd):\s*)+", re.IGNORECASE)
 SELF_EMAILS = {"s.anand@gramener.com", "root.node@gmail.com"}
-DEFAULT_SOURCES = "calendar,email,personal-email,commit,github-commit,browser,code-prompt,shell,whatsapp,usage,food"
+DEFAULT_SOURCES = "calendar,email,personal-email,commit,github-commit,browser,code-prompt,shell,whatsapp,usage,food,feedly"
 BOILERPLATE_MARKERS = (
     "________________________________________________________________________________",
     "microsoft teams meeting",
@@ -1013,6 +1014,25 @@ def collect_whatsapp(ctx: Context) -> list[Activity]:
     return iter_whatsapp_calls(ctx.start, ctx.end)[: ctx.limit_per_source]
 
 
+def collect_feedly(ctx: Context) -> list[Activity]:
+    """Only explicit Feedly read actions, never inferred from pending or publication."""
+    months = {ctx.start.astimezone(dt.UTC).strftime("%Y-%m"), ctx.end.astimezone(dt.UTC).strftime("%Y-%m")}
+    result = []
+    for month in sorted(months):
+        path = FEEDLY_ROOT / f"read-{month}.jsonl"
+        if not path.is_file():
+            continue
+        with path.open(encoding="utf-8") as handle:
+            for number, line in enumerate(handle, 1):
+                row = json.loads(line)
+                when = parse_iso(row["action_at"])
+                if ctx.start <= when < ctx.end:
+                    result.append(Activity(when, "feedly",
+                        f"Marked read: {trim(row['title'], 200)} · {trim(row['feed'], 80)} [{row['url']} · {path.name}#L{number}]",
+                        "feedly", f"{row['id']}:{row['action_at']}"))
+    return sorted(result, key=lambda item: item.when)[:ctx.limit_per_source]
+
+
 def collect_food(ctx: Context) -> list[Activity]:
     if not FOOD_LOG.is_file():
         return [Activity(ctx.start, "food", "Food log unavailable [~/Dropbox/notes/daily-food.md]", "food", "food:missing")]
@@ -1239,8 +1259,9 @@ COLLECTORS: dict[str, Collector] = {
     "whatsapp": collect_whatsapp,
     "usage": collect_usage,
     "food": collect_food,
+    "feedly": collect_feedly,
 }
-PATCHABLE_SOURCES = {"browser", "calendar", "code-prompt", "email", "personal-email", "shell", "whatsapp", "usage", "food"}
+PATCHABLE_SOURCES = {"browser", "calendar", "code-prompt", "email", "personal-email", "shell", "whatsapp", "usage", "food", "feedly"}
 
 
 def parse_sources(value: str) -> list[str]:
@@ -1407,6 +1428,8 @@ def patch_reports(output_dir: Path, sources: list[str], generated_at: dt.datetim
         if "usage" in sources and not Path(os.environ.get("USAGE_DB") or USAGE_DB).expanduser().is_file():
             # A missing index is a coverage update, not evidence to erase prior episodes.
             day_patch_types = patch_types - {"usage"}
+        if "feedly" in sources and not FEEDLY_ROOT.is_dir():
+            day_patch_types = day_patch_types - {"feedly"}
         rows = merge_patch_rows(old_rows, new_rows, day_patch_types)
         old_snapshot = report_snapshot(old_rows)
         new_snapshot = report_snapshot(rows)
