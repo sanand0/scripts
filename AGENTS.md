@@ -35,16 +35,28 @@ Frequently used in practice — build these well:
 ## Output
 
 - Stream results as they arrive. Target: first row <1s even with 10k+ inputs. Page-stream paginated APIs.
-- stdout is machine-parseable: TSV by default, JSONL with `--format jsonl`. Status, progress, and warnings go to stderr.
+- stdout is machine-parseable: TSV by default, JSONL with `--format jsonl`. Human-facing logs default to text on stderr.
 - Include a 3–4 line `Examples:` block in `--help`, with at least one piped-to-`xclip`/`moor`/`jaq` example.
 - Markdown output for human artefacts (transcripts, session logs); TSV/JSONL for tabular.
 - Keep README.md compact: one short bullet per script, linking to the script and stating what it does and the most useful command(s). Match neighboring entries.
+
+## Logging
+
+- Tell me WHAT happened and WHAT to do in the fewest simple words. Prefer an exact copy-paste recovery command. Fix recurring problems at source.
+- Prefix outcome rows with 🟢 OK, 🟡 needs attention, 🔴 failed/blocked. Don't warn about expected skips, harmless inactivity, or anything not worth acting on. Never mark incomplete work OK.
+- Log before slow actions (>5s), flush, and stream results as they arrive. For transient progress (`[3/10]` = starting item 3), overwrite the same line on a terminal; otherwise use sparse newline-delimited updates. Keep actual results/errors visible.
+- One line per item where possible; align names left and numbers right. Use recognizable names, plain text, human-readable dates/units, and a header or legend rather than repeated labels. Never truncate actionable paths or commands.
+- Show useful counts, changes, remaining work and elapsed time; distinguish partial success, retries and failures. Suppress routine skips and subprocess noise in unattended runs; offer `--verbose` where useful.
+- Make service errors concise enough for `servicestatus`. Show OK rows manually; allow hiding them in automatic alerts.
+- For recurring, costly or brittle jobs, retain agent-friendly diagnostics: `~/.cache/sanand-scripts/<tool>/YYYY-MM-runs.jsonl` and atomic `latest.json`. Record sanitized args, run ID, versions, stage timings, counts, anomalies and outcomes as relevant. Reuse `sanand_observability.py`; keep logs bounded, private and discoverable in help.
+
+Review actual logs on success, failure and non-TTY runs.
 
 ## Performance and idempotence
 
 - Cache aggressively: 1h TTL for live data, 7d for slow-changing reference data. `--refresh` forces, `--no-cache` bypasses.
 - Re-runs must be cheap: skip if output already exists and matches source (mtime, size, checksum, or marker section). Plan for re-runs against expanding date ranges.
-- `tqdm` (or equivalent) on any loop processing >50 items.
+- `tqdm` (or equivalent) on any loop processing >50 items, following the terminal/non-TTY logging convention above.
 
 ## Things to push back on
 
@@ -60,7 +72,6 @@ The author over-specifies on first ask and refactors later. When the prompt incl
 - Extract a shared module (`sanand_scripts/`) once two scripts share an idiom: `day_start`, `Account.verify`, `Cache`, `format_columns`, `parse_search_pattern`, `auto_format`. Several scripts reimplement these.
 - `--config FILE` or env-var defaults for parameters typed identically every run (e.g. `discourse.py --host … --category-id 34`).
 - `--state FILE` for resumable batch jobs, since interrupts on long runs are common.
-- A run-log (`~/.cache/sanand-scripts/<tool>/run.jsonl` with args, duration, exit code) — feeds future "what did I run last week" questions.
 - Golden-file tests under `tests/` for tools producing reproducible output. The author skips these; they pay back by the third refactor.
 
 ## Workflow signals to recognise
