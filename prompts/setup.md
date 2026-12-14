@@ -2,6 +2,32 @@
 
 Prompts for setup.{fish,bash}, setup/*
 
+## Termux background SSH and battery, 12–14 Dec 2026
+
+<!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->
+
+Does keeping Termux running consume much battery? Can you give me a comparable?
+
+---
+
+So what apps consume my battery in the last few hours?
+
+---
+
+I have connected my phone to graphene via USB and USB debugging is enabled. Make these changes for me and let me know where I need to do something.
+
+---
+
+I have unplugged the phone and locked it. I will test SSH from graphene after some time.
+
+Even if I exit the Termux shell, will I be able to SSH into it?
+
+Does this consume more battery? How much? Give it to me in intuitive terms, e.g. minutes of battery life, comparable app usage, etc. Let me know how I can reduce this on demand, that is, how can I turn off and turn back on the SSH-ability with ease, ideally, just one click somewhere, if I want to get on a flight and maximize battery life?
+
+What changes, if any, are required in ~/code/scripts/setup/? Document those. Keep changes minimal - I mean, the documentation as well as the actual changes made should be minimal - so feel free to redo things if you feel they can be more lightweight in terms of resources, lines of code, lines of docs, etc.
+
+What I'd like is to revise the history of ~/code/scripts/ so that the prompts used in this session, as well as the link (https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4) are included in the relevant ~/code/scripts/prompts/ files as documentation. Update accordingly.
+
 ## Improve serviceusage logs, 13 Dec 2026
 
 <!--

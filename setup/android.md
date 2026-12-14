@@ -58,7 +58,11 @@ On the Redmi, Gmail, Contacts, Maps, Drive, Meet, Photos, YouTube, YouTube Music
 ### Wireless music and file archive (Termux)
 
 The existing scripts can use SSH over Tailscale instead of USB. This does not
-require wireless debugging. Configure the phone's SSH alias (for example
+require wireless debugging. Use `~/code/infra/termux/setup-termux.sh` to configure the supervised `tailnet-sshd` service.
+On Xiaomi, set Termux Power to **No restrictions**, enable **Background autostart** for Termux and Termux:Boot, and lock Termux in Recents (LockScreenClean otherwise killed it).
+Add a Termux:Widget home-screen shortcut for `SSH toggle` (created by setup); it starts/stops SSH and preserves the choice across reboots.
+No permanent wake lock. If SSH is unreachable despite being enabled, open Termux and run `~/.termux/boot/start-sshd`.
+See [Termux setup and experiments](https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4). Configure the phone's SSH alias (for example
 `termux-phone`) in `~/.ssh/config` with the correct Tailscale address,
 username, port, key and strict host verification. On the phone, display its
 host-key fingerprint using:

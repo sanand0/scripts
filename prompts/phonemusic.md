@@ -1,5 +1,11 @@
 # phonemusic
 
+## Wireless music sync, 12–14 Dec 2026
+
+<!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->
+
+See [the shared wireless sync prompts](phonesync.md#wireless-sync-1214-dec-2026) for the original P0/P1 requests, which cover `phonemusic sync` and `phonesync` together. Preserve music history and the existing USB workflow; test the wireless sync.
+
 ## Include m3u, 26 Nov 2026
 
 <!--

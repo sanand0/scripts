@@ -1,5 +1,22 @@
 # services
 
+## Wireless phone archive timer, 14 Dec 2026
+
+<!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->
+
+See [the P1 request](phonesync.md#wireless-sync-1214-dec-2026): extend the existing three-hour phone archive timer, collect music events without syncing the full library, and measure battery consumption.
+
+---
+
+From graphene:
+
+```text
+❯ ssh termux-phone 'date; uptime'
+ssh: connect to host 100.120.219.30 port 8022: Connection refused
+```
+
+See [setup](setup.md#termux-background-ssh-and-battery-1214-dec-2026) for the subsequent recovery and on/off control prompts.
+
 ## Fix sync, 14 Dec 2026
 
 <!--

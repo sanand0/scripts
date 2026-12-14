@@ -1,5 +1,31 @@
 # Phone sync
 
+## Wireless sync, 12–14 Dec 2026
+
+<!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->
+
+How much of what `~/code/scripts/phonesync` and `~/code/scripts/phonemusic sync` can be done wirelessly via termux? If I run a command on graphene, can it sync everything? If not, would it work if we built a lightweight native app running on my phone and had it ssh into graphene and update the content? Without wireless debugging, what's the lightest way of being able to sync any time?
+
+---
+
+OK, implement and test the P0 features and test. Once that works, and you've seen what's possible, guide me on next steps.
+
+---
+
+The fingerprint matches. Complete the live wireless sync. Implement the P1 recommendations. Guide me on the next steps - beyond what you have in P2 / P3.
+
+---
+
+Can you find the position of books I have read in ReadEra? How about Foliate on graphene? Can you sync the position of The Negotiator, the book I am reading?
+
+Can you check the listening positions and stats on AntennaPod? Can you edits feeds?
+
+Can you review my settings and tell me what is suboptimal?
+
+Let me know what's possible now and what's possible after installing stuff.
+
+See also [phonemusic](phonemusic.md), [context](context.md), [services](services.md), and [setup](setup.md).
+
 ## Add apps
 
 <!--

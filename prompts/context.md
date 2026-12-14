@@ -1,5 +1,19 @@
 # context.py
 
+## Index phone data, 14 Dec 2026
+
+<!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->
+
+Proceed with P4 - integrate phone data into context.py. Before you begin, go through my past conversations, find real chats where phone data would have made a clear difference, and draft context.py queries based on (but not limited to) that. After you integrate, check against the questions you drafted and iterate as required.
+
+Also, go through my skills in ~/code/skills/ and the tool descriptions for LocalMCP2 and propose minimal high-impact changes (only where required and helpful) for me to review.
+
+---
+
+I'm using graphene - same as LocalMCP2 - as the master, and there are a bunch of other changes there as well. Could you carefully ensure that the changes from this session are made on graphene's ~/code/scripts/ and committed, and the same changes are synced (git push + pull) into Plutonium? Keep in mind that another process is working on the same directory, so be careful to avoid conflicts.
+
+Also, let me know the different commands I can run on the CLI to test out different behaviours.
+
 ## Fix parser issues, 26 Nov 2026
 
 <!--
