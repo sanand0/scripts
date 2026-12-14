@@ -2,6 +2,8 @@
 
 # https://mise.jdx.dev/getting-started.html
 # Install mise via `curl https://mise.run | sh`
+# SSH may start without ~/.local/bin on PATH.
+fish_add_path --path ~/.local/bin
 mise activate fish --shims | source
 
 # Skip fish greeting
