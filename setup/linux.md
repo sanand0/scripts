@@ -432,7 +432,7 @@ tailscale drive share anand /home/sanand
 
 # Install Antigravity CLI (agy)
 curl -fsSL https://antigravity.google/cli/install.sh | bash
-# Then, I manually deleted the ~/.local/bin additions to $PATH in ~/.profile and ~/.config/fish/setup.fish
+# setup.fish adds ~/.local/bin before activating mise; no separate Fish PATH edit is needed.
 
 # NVIDIA Container Toolkit - GPU support in Docker
 curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-key™️ring.gpg
@@ -928,6 +928,7 @@ Other deprecations:
 Notes:
 
 - Use `fish_trace=1 fish` to debug fish startup or fish scripts.
+- If SSH reports missing mise, mcfly or direnv, ensure setup.fish adds ~/.local/bin to PATH before mise activation. Do not reinstall the tools if already installed. Test with `env PATH=/usr/bin:/bin fish -lic "command -v mise mcfly direnv"`.
 
 ## Keyboard shortcuts
 
