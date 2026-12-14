@@ -55,6 +55,73 @@ On the Redmi, Gmail, Contacts, Maps, Drive, Meet, Photos, YouTube, YouTube Music
 ~/code/scripts/phonemusic sync
 ```
 
+### Wireless music and file archive (Termux)
+
+The existing scripts can use SSH over Tailscale instead of USB. This does not
+require wireless debugging. Configure the phone's SSH alias (for example
+`termux-phone`) in `~/.ssh/config` with the correct Tailscale address,
+username, port, key and strict host verification. On the phone, display its
+host-key fingerprint using:
+
+```sh
+ssh-keygen -lf "$PREFIX/etc/ssh/ssh_host_ed25519_key.pub"
+```
+
+Compare against the fingerprint presented by Graphene before trusting the
+key. Keep the verified key in persistent `~/.ssh/known_hosts`, not in
+`/tmp`. Bind the trusted SSH alias to the existing ADB archive explicitly in
+`~/.config/sanand-scripts/phone-ssh.json`:
+
+```json
+{"host":"termux-phone","device":"EXISTING-ARCHIVE-DEVICE-ID"}
+```
+
+```sh
+phonemusic sync --transport ssh --dry-run       # checksum comparison, no writes
+phonemusic sync --transport ssh                 # MP3s, playlists, metadata, history/events
+phonesync --transport ssh --dry-run             # describe supported and skipped sources
+phonesync --transport ssh                      # inventory + available ReadEra/AntennaPod exports
+phonesync --transport ssh --files documents    # include document/download/recording bytes
+phonesync --transport ssh --files all          # include all accessible shared file bytes
+phonesync verify                                # verify retained archive offline
+```
+
+With no explicit transport, phonemusic prefers mounted USB and phonesync
+prefers authorized ADB. When no ADB connection exists, phonesync selects the
+configured SSH phone unless an ADB serial or custom data directory is set;
+use explicit SSH mode for a custom directory. ADB-only providers and app
+usage are not updated or marked missing. Explicitly requesting an unsupported
+source or provider attachments exits 2. The wireless inventory never
+marks unobserved shared-file rows missing, since Termux sees less than ADB.
+App exports must first be created by ReadEra or AntennaPod in their designated
+PhoneSync folders. An unavailable export is reported; explicitly selecting
+that source exits 2. See the run report for inaccessible paths and skipped
+sources.
+
+- In ReadEra, create a library backup in `Documents/PhoneSync/ReadEra`
+  after a reading session when you want a fresh position. Automatic local
+  backups have not been verified; Premium cloud sync is not the same as a
+  shared local backup.
+- In AntennaPod, use Settings → Import/Export → Database export to
+  `Documents/PhoneSync/AntennaPod`, then enable Automatic database export
+  and select the same folder. See [backup documentation](https://antennapod.org/documentation/general/backup).
+  The timer picks up new exports automatically, but cannot create them on
+  behalf of these apps through Termux.
+- Run `phonesync --transport ssh --sources readera,antennapod --files none`
+  to ingest exports immediately.
+
+Wireless music sync uses rsync checksums (reads both copies, transfers changed
+files only), retains extra tracks unless `--delete` is explicitly supplied,
+and merges legacy history with a compare-before-replace check. Close active
+music playback/log writers for the initial reconciliation. Immutable v2
+event batches are archived locally, never rewritten on the phone.
+No Android permissions or private app databases are bypassed.
+
+Regression tests for the maintained scripts:
+`uv run --no-project --with typer -m unittest discover -s tests -p test_phone_wireless.py -v`
+from `~/code/scripts`. They use an isolated fixture and real tar/rsync with
+a test SSH bridge; they do not connect to a real phone.
+
 ### USB debugging and archive
 
 On HyperOS, tap the OS version repeatedly under **Settings → About phone** to enable Developer options. Under **Additional settings → Developer options**, enable **USB debugging**, leave **Wireless debugging** off, then connect over USB, unlock and authorize graphene. For UI input through ADB, Xiaomi also uses **USB debugging (Security settings)**. **Install via USB** is for APK install experiments. [ADB and Xiaomi USB permissions](linux.md#android-debugging-adb)

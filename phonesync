@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = []
 # ///
-"""Incremental Android archive via ADB; no root, installed APK, or cloud service.
+"""Incremental Android archive via ADB or Termux SSH; no root or cloud service.
 
 Run phonesync daily. JSON results go to stdout; progress goes to stderr.
 Use --describe for the CLI contract and README.md for archive semantics.
@@ -699,6 +699,102 @@ class ADB:
         self.run(self.helper_args("read", uri), output=output)
 
 
+class SSHFiles:
+    """Read shared files using a preconfigured, strictly verified SSH host."""
+
+    def __init__(self, host: str, timeout: int, identity: dict):
+        if not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*", host):
+            raise SyncError("Invalid SSH host alias")
+        self.prefix = [
+            "ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", host,
+        ]
+        self.timeout = timeout
+        self._identity = identity
+        self.shell("test", "-r", "/sdcard")
+
+    def command(self, command: str) -> list[str]:
+        return self.prefix + ["bash -c " + shlex.quote(command)]
+
+    def run(self, args: list[str], *, output: Any = subprocess.PIPE) -> bytes:
+        if args[:2] != ["shell", "-T"] or len(args) != 3:
+            raise SyncError("SSH transport supports only file shell commands")
+        p = subprocess.run(
+            self.command(args[2]), stdout=output, stderr=subprocess.PIPE,
+            timeout=self.timeout, check=False,
+        )
+        if p.returncode:
+            raise SyncError(f"SSH failed ({p.returncode}): {p.stderr.decode(errors='replace')[-2000:]}")
+        return p.stdout or b""
+
+    def shell(self, *args: str) -> str:
+        return self.run(["shell", "-T", shlex.join(args)]).decode().strip()
+
+    def identity(self) -> dict:
+        return self._identity
+
+    def deployed(self):
+        return contextlib.nullcontext()
+
+    def rows(self, *args: str) -> Iterator[dict]:
+        if args != ("files", "/sdcard"):
+            raise SyncError("SSH transport supports shared-file inventory only")
+        # Termux sees a narrower filesystem than ADB. Never reconcile missing rows.
+        code = """import json, os, stat
+skipped = []
+count = 0
+def error(exc):
+    skipped.append(str(exc))
+for root, dirs, files in os.walk('/sdcard', onerror=error, followlinks=False):
+    for name in files:
+        path = os.path.join(root, name)
+        try:
+            st = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            print(json.dumps({'row': {'path': path, 'size': st.st_size, 'mtime_ms': st.st_mtime_ns // 1000000, 'readable': os.access(path, os.R_OK)}}))
+            count += 1
+        except OSError as exc:
+            error(exc)
+print(json.dumps({'done': True, 'count': count, 'skipped': skipped[:1000], 'skipped_count': len(skipped), 'skipped_truncated': len(skipped) > 1000, 'truncated': False}))
+"""
+        with tempfile.TemporaryFile() as output:
+            self.run(["shell", "-T", shlex.join(("python", "-c", code))], output=output)
+            output.seek(0)
+            self.last_summary = {}
+            yield from decode_rows(output, self.last_summary)
+
+
+def ssh_transport(args: argparse.Namespace):
+    """Use explicit device binding; do not infer phone identity from SSH username."""
+    config = Path.home() / ".config/sanand-scripts/phone-ssh.json"
+    mode = getattr(args, "transport", "adb")
+    if mode == "adb" or (mode == "auto" and (args.serial or args.data_dir)):
+        return None
+    if mode == "auto":
+        if not config.is_file():
+            return None
+        if shutil.which("adb"):
+            p = subprocess.run(["adb", "devices"], check=False, capture_output=True, text=True, timeout=10)
+            if p.returncode or any(
+                line.split()[1:] == ["device"] for line in p.stdout.splitlines()[1:]
+            ):
+                return None
+    if not config.is_file():
+        raise SyncError(f"Configure the trusted SSH host and archive device in {config}")
+    binding = json.loads(config.read_text())
+    if not isinstance(binding, dict) or not all(isinstance(binding.get(k), str) for k in ("host", "device")):
+        raise SyncError(f"Invalid SSH phone binding in {config}")
+    device = binding["device"]
+    if args.device and args.device != device:
+        raise SyncError("--device does not match the SSH phone binding")
+    # Check the bound archive even when testing a separate --data-dir.
+    identity = Archive(default_root(device)).manifest.get("device")
+    if not identity or identity["device_id"] != device:
+        raise SyncError("SSH phone binding has no matching existing ADB archive")
+    return SSHFiles(binding["host"], args.timeout, identity)
+
+
 APP_EXPORTS = {
     "antennapod": (("/sdcard/Documents/PhoneSync/AntennaPod",), "*.db"),
     "readera": (
@@ -1027,7 +1123,7 @@ def sync_files(
         command = shlex.join(["tar", "-c", "-f", "-", "--", *expected])
         with tempfile.TemporaryFile() as errors:
             process = subprocess.Popen(
-                adb.prefix + ["shell", "-T", command],
+                adb.command(command) if isinstance(adb, SSHFiles) else adb.prefix + ["shell", "-T", command],
                 stdout=subprocess.PIPE,
                 stderr=errors,
             )
@@ -1871,25 +1967,37 @@ excluded. Files are owner-only by default. runs/ contains sync reports.
 def execute_sync(
     args: argparse.Namespace, providers: dict, sources: list[str]
 ) -> tuple[dict, int]:
-    adb = ADB(args.serial, args.timeout)
+    adb = ssh_transport(args) or ADB(args.serial, args.timeout)
+    wireless = isinstance(adb, SSHFiles)
     identity = adb.identity()
     root = args.data_dir or default_root(identity["device_id"])
     provider_sources = [name for name in sources if name in providers]
+    unsupported = [name for name in sources if name not in APP_EXPORTS] if wireless else []
+    if wireless:
+        unsupported += ["packages", "properties"]
+        sources = [name for name in sources if name in APP_EXPORTS]
+        provider_sources = []
     if args.dry_run:
         return {
             "dry_run": True,
             "directory": str(root),
             "device": identity,
             "sources": sources,
+            "transport": "ssh" if wireless else "adb",
+            "unsupported_sources": unsupported,
             "files": args.files,
-            "attachments": args.attachments,
+            "attachments": args.attachments and not wireless,
+            "attachments_require_adb": bool(wireless and args.attachments),
             "legacy_migration": str(args.legacy_db)
-            if args.legacy_db.is_file() and not (root / "manifest.json").exists()
+            if not wireless and args.legacy_db.is_file() and not (root / "manifest.json").exists()
             else None,
             "note": "No archive writes or phone helper deployment",
         }, 0
     if args.command == "probe":
-        result = {"device": identity, "sources": {}}
+        result = {"device": identity, "sources": {
+            name: {"status": "blocked", "error": "Requires ADB; not available over SSH"}
+            for name in unsupported
+        }}
         with adb.deployed() if provider_sources else contextlib.nullcontext():
             for name in sources:
                 log(f"Probing {name}")
@@ -1923,7 +2031,7 @@ def execute_sync(
         migration = None
         current = Archive(root)
         marker = current.manifest.get("migration", {})
-        if args.legacy_db.is_file() and (
+        if not wireless and args.legacy_db.is_file() and (
             not (root / "manifest.json").exists()
             or marker.get("legacy_path") == str(args.legacy_db)
         ):
@@ -1951,7 +2059,19 @@ def execute_sync(
             "device": identity,
             "sources": {},
             "errors": [],
+            "transport": "ssh" if wireless else "adb",
         }
+        if wireless:
+            report["scope"] = "Termux-readable shared files and app exports; ADB-only sources retained"
+        for name in unsupported:
+            report["sources"][name] = {"status": "skipped", "error": "Requires ADB; not available over SSH"}
+        if wireless and args.sources:
+            report["errors"].extend(
+                {"source": name, "error": "Requires ADB"}
+                for name in unsupported if name not in ("packages", "properties")
+            )
+        if wireless and args.attachments:
+            report["errors"].append({"source": "attachments", "error": "Requires ADB"})
         if migration:
             report["migration"] = migration
         with adb.deployed():
@@ -1965,7 +2085,7 @@ def execute_sync(
                 except (SyncError, subprocess.TimeoutExpired) as exc:
                     report["sources"][name] = {"status": "blocked", "error": str(exc)}
                     report["errors"].append({"source": name, "error": str(exc)})
-            for name in ("packages", "properties"):
+            for name in (() if wireless else ("packages", "properties")):
                 log(f"Syncing {name}")
                 try:
                     if name == "properties":
@@ -1994,7 +2114,7 @@ def execute_sync(
                 except (SyncError, subprocess.TimeoutExpired) as exc:
                     report["sources"][name] = {"status": "blocked", "error": str(exc)}
                     report["errors"].append({"source": name, "error": str(exc)})
-            if args.attachments:
+            if args.attachments and not wireless:
                 log("Syncing MMS attachments and full-resolution contact photos")
                 report["attachments"] = sync_attachments(
                     adb,
@@ -2015,7 +2135,7 @@ def execute_sync(
                     for row in rows:
                         row["mtime"] = row.pop("mtime_ms")
                     report["sources"]["shared_files"] = archive.update_source(
-                        "shared_files", "path", rows, run, reconcile=not skipped
+                        "shared_files", "path", rows, run, reconcile=not skipped and not wireless
                     ) | {"status": "ok"}
                     report["files"] = sync_files(
                         adb,
@@ -2172,6 +2292,7 @@ def describe() -> dict:
         "options": {
             "--data-dir": "Default ~/Documents/data/phone-DEVICE-ID/, or PHONESYNC_DIR",
             "--serial": "ADB transport serial, or ANDROID_SERIAL; require explicit choice for multiple phones",
+            "--transport": "auto (prefer ADB), adb, ssh (shared files and app exports only; requires phone-ssh.json)",
             "--sources": "Comma-separated provider and device source names; default all; omitted sources are not reconciled",
             "--files": "inventory (default), all, documents (Documents/Download/Recordings), none",
             "--attachments": "Copy binary MMS parts and full-resolution contact photos (opt-in)",
@@ -2242,6 +2363,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--inline-blobs", action="store_true")
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    parser.add_argument("--transport", choices=["auto", "adb", "ssh"], default="auto")
     parser.add_argument("--sources")
     parser.add_argument(
         "--files",

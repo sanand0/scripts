@@ -29,9 +29,13 @@ Ubuntu Desktop 24.04 Setup:
 ## Android app usage archive
 
 With the authorized phone connected over USB, save its ADB serial locally and
-enable the user timer. The timer checks every three hours and syncs only
-`app_usage`. A full `phonesync` is still run manually. The archive's existing
-writer lock prevents the two runs from overlapping.
+enable the user timer. The timer checks every three hours and syncs
+`app_usage` and music event journals over authorized USB/ADB. If the phone
+is unplugged and the trusted [Termux SSH binding](android.md#wireless-music-and-file-archive-termux)
+is configured, it instead archives shared-file inventory, available app
+exports, and music event journals. It never transfers full music or shared
+file contents on a timer. A full `phonesync` is still run manually.
+The archive's existing writer lock prevents overlapping archive runs.
 
 ```bash
 install -d -m 700 ~/.config/sanand-scripts
@@ -50,6 +54,16 @@ ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{serial}=="LOCA
 ```
 
 `journalctl --user -u phonesync-usage.service` shows each attempt.
+For an immediate scheduled-style sync, run
+`systemctl --user start phonesync-usage.service`. Wireless runs append
+before/after battery readings (including charge counter in µAh, charging
+state, temperature and current) to
+`~/.local/state/sanand-scripts/phone-battery.jsonl`.
+Use `~/code/scripts/services/phonesync-usage.sh --battery-only LABEL`
+to log a single measurement without synchronizing files and
+`~/code/scripts/services/phonesync-usage.sh --battery-report` to summarize
+unplugged intervals. Compare intervals with similar use; before/after drain is total phone consumption,
+not a causal estimate of Termux's incremental battery cost.
 `servicestatus --name usage` shows phone-event freshness from the daily usage index.
 It warns at six days and shows red at eight.
 

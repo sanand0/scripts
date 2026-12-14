@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for an ADB-connected phone every three hours
+Description=Sync the reachable Android phone every three hours
 
 [Timer]
 OnCalendar=*-*-* 00/3:00:00

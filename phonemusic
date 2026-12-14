@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["typer"]
 # ///
-"""Sync MP3s, M3U playlists, and music metadata to a mounted Android phone.
+"""Sync MP3s, M3U playlists, and music metadata to an Android phone via USB or SSH.
 
 Examples:
   phonemusic sync
@@ -13,15 +13,16 @@ Examples:
   phonemusic --describe | jaq .
 """
 
-from collections import Counter
-from datetime import datetime
 import hashlib
 import json
 import os
 import re
-from pathlib import Path
+import shlex
 import subprocess
 import tempfile
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
 
 import typer
 
@@ -99,8 +100,15 @@ def save_checkpoint(path: Path, status: str, fingerprint: dict[str, int]) -> Non
 
 
 def merge_history(local: Path, phone: Path | None) -> tuple[int, int, bytes]:
-    laptop_rows = local.read_text(encoding="utf-8").splitlines()
-    phone_rows = run_gio("cat", str(phone), capture=True).splitlines() if phone else []
+    return merge_history_text(
+        local.read_text(encoding="utf-8"),
+        run_gio("cat", str(phone), capture=True) if phone else "",
+    )
+
+
+def merge_history_text(local: str, phone: str) -> tuple[int, int, bytes]:
+    laptop_rows = local.splitlines()
+    phone_rows = phone.splitlines()
     # Use the maximum multiplicity from either copy: repeated events in one file
     # survive, while rows already synced to both sides are not doubled.
     laptop_counts = Counter(laptop_rows)
@@ -169,8 +177,19 @@ def publish_metadata(local: Path, remote: Path, content: bytes) -> None:
 
 
 @app.command("events")
-def collect_events(serial: str = typer.Option(..., help="ADB device serial.")) -> None:
+def collect_events(
+    serial: str | None = typer.Option(None, help="ADB device serial."),
+    transport: str = typer.Option("adb", help="adb or ssh."),
+) -> None:
     """Archive phone Music logs without writing to the phone or syncing songs."""
+    if transport == "ssh":
+        host = ssh_host()
+        if not host:
+            raise typer.BadParameter("Configure the trusted phone SSH alias first")
+        collect_ssh_events(host)
+        return
+    if transport != "adb" or not serial:
+        raise typer.BadParameter("Choose --transport ssh or supply an ADB --serial")
     def adb(*args: str) -> str:
         return subprocess.run(
             ["adb", "-s", serial, *args], check=True, capture_output=True, text=True,
@@ -217,14 +236,162 @@ def path() -> None:
         raise typer.Exit(1) from exc
 
 
+def ssh_host() -> str | None:
+    config = Path.home() / ".config/sanand-scripts/phone-ssh.json"
+    if not config.is_file():
+        return None
+    binding = json.loads(config.read_text())
+    host = binding.get("host") if isinstance(binding, dict) else None
+    if not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*", host):
+        raise ValueError("Invalid SSH host alias")
+    return host
+
+
+def ssh_music(host: str, folder: str):
+    """Strict SSH commands for music sync and the read-only event collector."""
+    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+           "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2"]
+    def remote(*args: str, data: bytes | None = None) -> bytes:
+        command = "bash -c " + shlex.quote(shlex.join(args))
+        return subprocess.run(ssh + [host, command], input=data, capture_output=True,
+                              check=True, timeout=60).stdout
+
+    def read(name: str) -> bytes:
+        return remote("python", "-c",
+                      "import pathlib,sys; p=pathlib.Path(sys.argv[1]); sys.stdout.buffer.write(p.read_bytes() if p.exists() else b'')",
+                      f"{folder}/{name}")
+
+    return ssh, remote, read
+
+
+def archive_ssh_events(remote, read, folder: str, dry_run: bool, legacy_exists: bool) -> None:
+    """Collect immutable event batches and merge the legacy journal locally."""
+    local_events = MUSIC / "music-events.jsonl"
+    if local_events.exists() or legacy_exists:
+        laptop = local_events.read_text() if local_events.exists() else ""
+        local_count, phone_count, content = merge_event_text(laptop, read(local_events.name).decode())
+        typer.echo(f"Events merged: {local_count} from laptop, {phone_count} from phone")
+        if not dry_run and (phone_count or not local_events.exists()):
+            atomic_write(local_events, content)
+    archive = MUSIC / "music-events" / "phone"
+    batches = json.loads(remote("python", "-c", """import os,json,sys
+print(json.dumps(os.listdir(sys.argv[1]) if os.path.isdir(sys.argv[1]) else []))
+""", folder + "/music-events"))
+    copied = 0
+    for name in batches:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}-[a-zA-Z0-9.-]+\.jsonl", name):
+            continue
+        target = archive / name
+        if target.exists():
+            continue
+        content = read("music-events/" + name)
+        if not content.strip():
+            continue
+        rows = [json.loads(line) for line in content.splitlines() if line.strip()]
+        if not content.endswith(b"\n") or any(not row.get("id") for row in rows):
+            raise ValueError("Incomplete Music event batch: " + name)
+        if not dry_run:
+            archive.mkdir(parents=True, exist_ok=True)
+            atomic_write(target, content)
+        copied += 1
+    typer.echo(f"{'Would archive' if dry_run else 'Archived'} {copied} Music event batches")
+
+
+def collect_ssh_events(host: str, folder: str = "/sdcard/Music") -> None:
+    _, remote, read = ssh_music(host, folder)
+    legacy_exists = json.loads(remote("python", "-c",
+        "import json,os,sys; print(json.dumps(os.path.isfile(sys.argv[1])))",
+        folder + "/music-events.jsonl"))
+    archive_ssh_events(remote, read, folder, False, legacy_exists)
+
+
+def sync_ssh(host: str, delete: bool, dry_run: bool, *, folder: str = "/sdcard/Music") -> None:
+    """Use rsync for files and preserve the existing two-way journal semantics."""
+    ssh, remote, read = ssh_music(host, folder)
+
+    remote_names = json.loads(remote("python", "-c",
+        "import os,json,sys; print(json.dumps([e.name for e in os.scandir(sys.argv[1]) if e.is_file(follow_symlinks=False)]))", folder))
+    songs = sorted(p for p in MUSIC.iterdir() if p.is_file() and p.suffix == ".mp3")
+    files = songs + sorted(p for p in MUSIC.rglob("*.m3u", case_sensitive=False) if p.is_file())
+    files.append(MUSIC / "musicdump.csv")
+    history = MUSIC / "music-history.tsv"
+    if not files[-1].is_file() or not history.is_file():
+        raise RuntimeError("Missing musicdump.csv or music-history.tsv")
+    names = [str(p.relative_to(MUSIC)) for p in files]
+    extras = sorted({n for n in remote_names if n.endswith(".mp3")} - {p.name for p in songs})
+    for name in extras:
+        typer.echo(f"{'Would delete' if delete and dry_run else 'Extra'} phone MP3: {name}", err=True)
+
+    # Checksums repair same-length corrupt tracks; rsync stages files before renaming.
+    command = ["rsync", "-rt", "--checksum", "--no-perms", "--omit-dir-times",
+               "--from0", "--files-from=-", "--protect-args", "--partial-dir=.phonemusic-partial", "--itemize-changes",
+               "--stats", "-e", shlex.join(ssh)]
+    if dry_run:
+        command.append("--dry-run")
+    typer.echo(f"Comparing {len(names)} music files over SSH", err=True)
+    subprocess.run(command + [str(MUSIC) + "/", f"{host}:{folder}/"],
+                   input=b"".join(os.fsencode(name) + b"\0" for name in names), check=True)
+
+    old_local = history.read_bytes()
+    old_remote = read(history.name)
+    laptop_rows, phone_rows, merged = merge_history_text(old_local.decode(), old_remote.decode())
+    typer.echo(f"History merged: {laptop_rows} from laptop, {phone_rows} from phone")
+    if not dry_run:
+        if history.read_bytes() != old_local:
+            raise RuntimeError("Local music history changed during sync; retry")
+        if old_remote != merged:
+            # Compare before replacing, avoiding silent loss of newly appended events.
+            remote("python", "-c", """import hashlib,os,pathlib,sys,tempfile
+p=pathlib.Path(sys.argv[1])
+old=p.read_bytes() if p.exists() else b''
+if hashlib.sha256(old).hexdigest()!=sys.argv[2]:
+    raise SystemExit('Phone history changed during sync; retry')
+with tempfile.NamedTemporaryFile(dir=p.parent, prefix='.history-', delete=False) as f:
+    temp=pathlib.Path(f.name)
+    f.write(sys.stdin.buffer.read())
+try:
+    if (p.read_bytes() if p.exists() else b'')!=old:
+        raise SystemExit('Phone history changed during sync; retry')
+    os.replace(temp,p)
+finally:
+    temp.unlink(missing_ok=True)
+""", f"{folder}/{history.name}", hashlib.sha256(old_remote).hexdigest(), data=merged)
+        if history.read_bytes() != old_local:
+            raise RuntimeError("Local music history changed; retry to merge")
+        if old_local != merged:
+            atomic_write(history, merged)
+
+    archive_ssh_events(remote, read, folder, dry_run, "music-events.jsonl" in remote_names)
+    if delete and not dry_run:
+        for name in extras:
+            if Path(name).name != name or name in (".", ".."):
+                raise ValueError("Invalid remote filename")
+            typer.echo(f"Deleting extra phone MP3: {name}", err=True)
+            remote("rm", "--", f"{folder}/{name}")
+
+
 @app.command()
 def sync(
     delete: bool = typer.Option(False, "--delete", help="Delete extra phone MP3s after syncing."),
+    transport: str = typer.Option("auto", help="auto (prefer USB), usb, or ssh."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview SSH sync without writes."),
 ) -> None:
     """Sync MP3s, playlists, musicdump.csv, and music history and events."""
     try:
         if not MUSIC.is_dir():
             raise RuntimeError(f"Music folder is unavailable: {MUSIC}")
+        if transport not in ("auto", "usb", "ssh"):
+            raise ValueError("Transport must be auto, usb or ssh")
+        if transport == "auto":
+            transport = "usb" if any(PHONE_ROOT.glob("mtp:host=*")) else "ssh"
+        if transport == "ssh":
+            host = ssh_host()
+            if not host:
+                raise RuntimeError("Configure ~/.config/sanand-scripts/phone-ssh.json for SSH")
+            sync_ssh(host, delete, dry_run)
+            return
+        if dry_run:
+            raise ValueError("--dry-run requires SSH transport")
         local_mp3s = sorted(
             path for path in MUSIC.iterdir() if path.is_file() and path.suffix == ".mp3"
         )
@@ -319,12 +486,11 @@ def sync(
             f"{sum(phone_mp3s.values()) / 1_000_000_000:.1f} GB"
         )
         typer.echo(f"History merged: {laptop_rows} from laptop, {phone_rows} from phone")
-    except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as exc:
-        detail = (
-            exc.stderr.strip()
-            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr
-            else str(exc)
-        )
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+        detail = exc.stderr if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        detail = detail.strip()
         typer.echo(f"Warning: phone music sync failed: {detail}", err=True)
         raise typer.Exit(1) from exc
 
