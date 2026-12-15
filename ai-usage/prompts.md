@@ -1,5 +1,29 @@
 # ai-usage
 
+## Add bullet chart, 15 Dec 2026
+
+<!-- Widget Options: https://chatgpt.com/c/6b2083b9-b94c-83ec-8c8b-bef62ef8acb6 -->
+
+On ~/code/scripts/ai-usage/ on @LocalMCP2 I want to show the weekly usage like a bullet chart. I want to add horizontal bar representing the week (for each of Claude and ChatGPT). It should be thick and in one color up to the current time (e.g. if 3/5ths of the week is over, the left 3/5ths should be in a different format) and the rest in a different thickness and color. There should be a prominent vertical line or circle indicating the current usage (e.g. if 40% is used the line / circle should be at 40%). That'll help me see if I've used more than pro rata or less.
+
+What widget / Gnome UI extension enables this and what does it look like?
+
+---
+
+Perfect. Implement this minimally (minimal code change, minimal resource usage). Also, be considerate of the width of the widget in the toolbar. It's already quite long. Don't increase it too much.
+
+---
+
+Let's swap. The thick bar should represent the actual usage. The vertical line should represent where we are in the week.
+
+---
+
+Make the change, please.
+
+---
+
+I would like the same bullet charts to appear when I click the widget and it opens, showing the menus. I'd like these bullet charts to appear just below the respective current 7d usage lines, occupying either the full width of the bar or a reasonable, wide, fixed width.
+
 ## Cache results, 13 Oct 2026
 
 <!--

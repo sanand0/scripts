@@ -34,3 +34,12 @@ export function remaining(unixSeconds, nowSeconds = Date.now() / 1000) {
     const value = countdown(unixSeconds, nowSeconds);
     return value === 'unknown' || value === 'due now' || value.includes('d') ? value : `${value} m`;
 }
+
+// A cached reading no longer describes the active week after its reset.
+export function weeklyProgress(used, reset, now = Date.now() / 1000) {
+    if (!Number.isFinite(used) || !Number.isFinite(reset) || reset <= now) return null;
+    return {
+        used: Math.max(0, Math.min(1, used / 100)),
+        elapsed: Math.max(0, 1 - (reset - now) / (7 * 86400)),
+    };
+}

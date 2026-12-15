@@ -7,7 +7,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-import {percent, remaining, quotaTone, resetTone} from './format.js';
+import {percent, remaining, quotaTone, resetTone, weeklyProgress} from './format.js';
 
 // GJS async wrappers are not automatically installed by GNOME Shell.
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
@@ -35,6 +35,36 @@ function icon(path, size = 15) {
     });
 }
 
+// Same native chart in the compact panel and wider popup.
+function weeklyChart(provider, width = 44) {
+    const area = new St.DrawingArea({width, height: 16, margin_left: width === 44 ? 4 : 0,
+        y_align: Clutter.ActorAlign.CENTER});
+    area.connect('repaint', widget => {
+        const [w, h] = widget.get_surface_size();
+        const cr = widget.get_context();
+        const fg = widget.get_theme_node().get_foreground_color();
+        const neutral = [fg.red / 255, fg.green / 255, fg.blue / 255];
+        const x = 2, span = w - 4, y = h / 2;
+        const rect = (left, top, width, height, color, alpha) => {
+            cr.setSourceRGBA(...color, alpha);
+            cr.rectangle(left, top, width, height);
+            cr.fill();
+        };
+        rect(x, y - 1, span, 2, neutral, 0.35);
+        if (widget.progress) {
+            const {used, elapsed} = widget.progress;
+            const stale = widget.stale;
+            rect(x, y - 4, span * used, 8,
+                stale || provider.key !== 'claude' ? neutral : [0.85, 0.47, 0.34], stale ? 0.35 : 0.85);
+            rect(x + span * elapsed - 1.5, y - 7, 3, 14,
+                stale ? neutral : used > elapsed ? [0.95, 0.70, 0.30] : [0.26, 0.79, 0.57],
+                stale ? 0.45 : 1);
+        }
+        cr.$dispose();
+    });
+    return area;
+}
+
 const UsageIndicator = GObject.registerClass(class UsageIndicator extends PanelMenu.Button {
     _init(extension) {
         super._init(0.0, 'Claude and Codex quota', false);
@@ -59,8 +89,8 @@ const UsageIndicator = GObject.registerClass(class UsageIndicator extends PanelM
             const figures = new St.BoxLayout({style_class: 'ai-usage-panel-values'});
             const labels = {};
             for (const duration of ['5h', '7d']) {
-                if (duration === '7d') figures.add_child(new St.Label({text: ' | ', y_align: Clutter.ActorAlign.CENTER}));
-                labels[duration] = new St.Label({text: '—', y_align: Clutter.ActorAlign.CENTER, style_class: 'ai-usage-figures ai-usage-muted'});
+                labels[duration] = duration === '7d' ? weeklyChart(provider) :
+                    new St.Label({text: '—', y_align: Clutter.ActorAlign.CENTER, style_class: 'ai-usage-figures ai-usage-muted'});
                 figures.add_child(labels[duration]);
             }
             bar.add_child(figures);
@@ -92,9 +122,18 @@ const UsageIndicator = GObject.registerClass(class UsageIndicator extends PanelM
                 line.add_child(new St.Label({text: ' - ', style_class: 'ai-usage-separator'}));
                 const date = new St.Label({text: '', style_class: 'ai-usage-date'});
                 line.add_child(date);
-                item.add_child(line);
-                this.menu.addMenuItem(item);
                 details[duration] = {percentage, time, date};
+                if (duration === '7d') {
+                    const chart = weeklyChart(provider, 360);
+                    const stack = new St.BoxLayout({vertical: true});
+                    stack.add_child(line);
+                    stack.add_child(chart);
+                    item.add_child(stack);
+                    details[duration].chart = chart;
+                } else {
+                    item.add_child(line);
+                }
+                this.menu.addMenuItem(item);
             }
             const status = new PopupMenu.PopupMenuItem('Not checked yet', {reactive: false, can_focus: false});
             status.label.style_class = 'ai-usage-status';
@@ -201,11 +240,23 @@ const UsageIndicator = GObject.registerClass(class UsageIndicator extends PanelM
                 fields.time.style_class = `ai-usage-reset ai-usage-${timeTone}`;
                 fields.date.text = Number.isFinite(stamp) ? localDate(stamp) : '';
 
-                // The panel highlights imminent resets, not quota consumption.
                 const panel = this._panel[provider.key][duration];
-                panel.text = percent(w);
-                const panelTone = status || !Number.isFinite(used) ? 'muted' : timeTone;
-                panel.style_class = `ai-usage-figures ai-usage-${panelTone}`;
+                if (duration === '7d') {
+                    const progress = weeklyProgress(used, stamp);
+                    for (const chart of [panel, fields.chart]) {
+                        chart.progress = progress;
+                        chart.stale = Boolean(status);
+                        chart.accessible_name = progress
+                            ? `${provider.name}: ${percent(w)} used, ${Math.round(progress.elapsed * 100)}% of week elapsed${status ? ' (stale)' : ''}`
+                            : `${provider.name}: weekly quota unavailable`;
+                        chart.queue_repaint();
+                    }
+                } else {
+                    // The 5h panel number highlights imminent resets, not quota consumption.
+                    panel.text = percent(w);
+                    const panelTone = status || !Number.isFinite(used) ? 'muted' : timeTone;
+                    panel.style_class = `ai-usage-figures ai-usage-${panelTone}`;
+                }
             }
             const updated = snapshot?.checked_at && Date.parse(snapshot.checked_at);
             const age = updated ? Math.max(0, Math.floor((Date.now() - updated) / 60000)) : null;

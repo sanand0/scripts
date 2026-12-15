@@ -544,6 +544,8 @@ printf '{"extends":["https://raw.githubusercontent.com/sanand0/scripts/refs/head
 ln -s ~/Dropbox/scripts/llm.keys.json ~/.config/io.datasette.llm/keys.json
 ln -s ~/code/scripts/espanso-match-base.yml ~/.config/espanso/match/base.yml
 
+# Enable internal development tools. Alt+F2 - r - Enter restarts GNOME shell to test and reload UI widgets.
+gsettings set org.gnome.shell development-tools true
 # Gnome Tweaks: Focus follows mouse: https://askubuntu.com/a/978404/601330
 gsettings set org.gnome.desktop.wm.preferences focus-mode mouse
 # Settings > Privacy and Security > Screen Lock > Automatic Screen Lock > False

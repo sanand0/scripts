@@ -2,9 +2,9 @@
 
 Show your **Claude Code** and **Codex (ChatGPT subscription)** usage in the Ubuntu GNOME panel. The compact readout looks like:
 
-`[Claude logo] 17% | 21%    [OpenAI logo] 0% | 1%`
+`[Claude logo] 17% [weekly chart]    [OpenAI logo] 0% [weekly chart]`
 
-Each pair is **5-hour | 7-day quota used** (not tokens spent, money spent, or general ChatGPT chat quota). Claude uses its terracotta logo, OpenAI is monochrome, and panel numbers are regular-weight and colored by **time until reset** (not percentage used).
+The number is **5-hour quota used**. The compact 44 px weekly chart shows actual quota used as a thick bar, unused quota as a thin track, and elapsed time as a vertical marker (green at or below pace, amber above pace). Each provider uses its own seven-day reset. Click for exact percentages and a wider copy of each chart directly below its 7d row. Missing or expired weekly readings show only a thin track; cached readings after a refresh failure are muted. These are subscription quotas, not tokens spent, money spent, or general ChatGPT chat quota.
 
 Click the indicator to see one line per quota window, with independently colored **usage** and **time remaining**:
 
@@ -12,7 +12,7 @@ Click the indicator to see one line per quota window, with independently colored
 
 `7d: 22% - 3d 1h - Thu 15 Oct 6:00 pm +08`
 
-Popup usage percentages are green below 70%, amber from 70% to below 90%, red at 90%+. Only the remaining-time portion of the popup is colored; the reset date/time stays neutral. The bottom bar percentages use the same reset-time colors. Reset time is green except: for 5h, amber at ≤1 hour and red at ≤30 minutes; for 7d, amber at ≤1 day and red at ≤12 hours. The popup also shows a larger last-successful-reading age, per-provider errors, **Refresh now**, and **Auto-refresh** (Off / 1 / 5 / 10 / 30 / 60 minutes; default 5). Time-remaining labels update every 30 seconds without making additional HTTP requests. A missing quota shows `—`, never a misleading 0%.
+Popup usage percentages are green below 70%, amber from 70% to below 90%, red at 90%+. Only the remaining-time portion of the popup is colored; the reset date/time stays neutral. The panel 5h percentages use the same reset-time colors. Reset time is green except: for 5h, amber at ≤1 hour and red at ≤30 minutes; for 7d, amber at ≤1 day and red at ≤12 hours. The popup also shows a larger last-successful-reading age, per-provider errors, **Refresh now**, and **Auto-refresh** (Off / 1 / 5 / 10 / 30 / 60 minutes; default 5). Time-remaining labels update every 30 seconds without making additional HTTP requests. A missing quota shows `—`, never a misleading 0%.
 
 ## Install (Ubuntu GNOME)
 
