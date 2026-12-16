@@ -108,6 +108,7 @@ Here are the setup details for my laptops.
   - [dev.dockerfile](dev.dockerfile) contains the image spec.
   - [dev.test.sh](dev.test.sh) smoke-tests the dev tool environment. By default it re-runs itself through `dev.sh`; use `--local-only` to test the current shell instead.
 - [consolidate_transcripts.py](consolidate_transcripts.py) aggregates lessons from my call transcript into a unified transcripts.md.
+- [pending-actions.py](pending-actions.py) inventories pending-action evidence, pages candidate records and checks TODO replacements. Start with `uv run pending-actions.py inventory`. Used by `~/code/blog/pages/prompts/pending-actions.md`
 - [context.py](context.py) builds a deterministic SQLite FTS5 index across transcripts, profiles, messages, conversations, and project assets, preserving source IDs and locators for follow-up reads.
   - Rebuild the index with `context.py rebuild`; query it with `context.py search "QUERY"`, `context.py entity PERSON`, or `context.py open-loops`.
   - Phone sources: `phone_usage` (daily Android usage summaries), `phone_files` (last-observed file metadata), `phone_calls`, `phone_sms` (metadata, not bodies), `phone_reading` (ReadEra positions), `phone_podcast` (AntennaPod exports), `phone_music` (phone-origin player events), and `phone_settings` (selected operational settings).
