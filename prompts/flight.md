@@ -1,5 +1,29 @@
 # flight
 
+## Check processes, 16 Dec 2026
+
+Check what's eating up my battery. Include the ability to turn on/off the high battery consuming features that are safe to do so. Maybe Hex, /usr/libexec/tracker-miner-fs-* are a few. But should do something about gnome-shell, Xorg, ... and why is its CPU use high? Anything else that consumes battery, e.g. due to GPU or other non-CPU drains?
+
+--- <!-- steering -->
+
+I suggest implementing this in ./flight
+
+--- <!-- steering -->
+
+Let's add an option to just turn hex on or off - I don't need hex running on flights all the time.
+
+--- <!-- steering -->
+
+You can also turn hex back to using dGPU and turn it off for now while measuring.
+
+--- <!-- steering -->
+
+Improve the design of the TUI.
+Include the battery usage (if possible) of the features list.
+Else, at least include a prioritization (H/M/L) based on current / past measurements.
+
+<!-- claude --resume e2e920cd-3c49-4a35-af92-9290ca3b8a44 -->
+
 ## Investigate processes, 13 Dec 2026
 
 <!--

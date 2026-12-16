@@ -3,10 +3,15 @@
 # dependencies = ["typer"]
 # requires-python = ">=3.11"
 # ///
-"""Manage Graphene battery settings and compare recent discharge samples.
+"""Find battery drains on Graphene, estimate each one's watts, and toggle the safe ones.
+
+Saves are learned from your own samples (feature on vs off) when there are enough,
+else estimated from live dGPU state / CPU, else from earlier measurements.
+H >= 1 W, M >= 0.3 W, L below. Undo every change with `flight restore`.
 
 Examples:
     flight
+    flight status | column -t -s $'\\t'
     flight report | moor
     flight restore
 """
@@ -24,6 +29,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
+
 from sanand_observability import new_run
 
 HOME = Path.home()
@@ -33,6 +39,20 @@ LOG = ROOT / "samples.jsonl"
 BAT = Path("/sys/class/power_supply/BAT0")
 VITALS = HOME / ".local/share/gnome-shell/extensions/Vitals@CoreCoding.com/schemas"
 TRACKER = "org.freedesktop.Tracker3.Miner.Files"
+HEX = shutil.which("hex") or str(HOME / ".local/bin/hex")
+NVIDIA = Path("/sys/bus/pci/devices/0000:01:00.0/power/runtime_status")
+# Watts per % of one core for light background work on the Core Ultra 9 185H (rough).
+W_PER_CPU = 0.04
+# Lowest discharge seen with screen on and everything idle; floors runtime projections.
+IDLE_W = 3.5
+# Saving when switched to target, from measurements on 2026-12-16 or typical values.
+PRIOR = {
+    "profile": (0.8, "typical vs balanced"),
+    "wifi": (0.5, "typical radio idle"),
+    "bluetooth": (0.2, "typical radio idle"),
+    "sync-plutonium": (0.1, "network + git"),
+    "ai-chat-viewer-index": (0.1, "disk scan"),
+}
 # Label, target, read command, write command (value appended)
 CONTROLS = {
     "profile": (
@@ -47,6 +67,13 @@ CONTROLS = {
         ["nmcli", "radio", "wifi"],
         ["nmcli", "radio", "wifi"],
     ),
+    "bluetooth": (
+        "Bluetooth",
+        "blocked",
+        ["rfkill", "-n", "-o", "SOFT", "list", "bluetooth"],
+        ["rfkill"],
+    ),
+    "hex": ("Hex dictation (quit)", "stopped", [], [HEX]),
     "dropbox": ("Dropbox sync (quit)", "stopped", [], ["dropbox"]),
 }
 for name, label, schema, key, options in [
@@ -87,8 +114,8 @@ for name, label in [
 
 
 def run(args):
-    if args == ["dropbox", "start"]:
-        # dropboxd inherits the launcher's stderr and may keep a pipe open indefinitely.
+    if args in (["dropbox", "start"], [HEX, "start"]):
+        # Daemons inherit the launcher's stderr and may keep a pipe open indefinitely.
         try:
             subprocess.run(
                 args,
@@ -99,7 +126,7 @@ def run(args):
                 timeout=70,
             )
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-            if read("dropbox") != "running":
+            if read("hex" if args[0] == HEX else "dropbox") != "running":
                 raise
         return
     result = subprocess.run(
@@ -117,7 +144,19 @@ def run(args):
     return result.stdout.strip()
 
 
+def running(marker):
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if marker in path.read_bytes():
+                return "running"
+        except OSError:
+            continue
+    return "stopped"
+
+
 def read(name):
+    if name == "hex":
+        return running(HEX.encode() + b"\0app")
     if name == "dropbox":
         try:
             pid = int((HOME / ".dropbox/dropbox.pid").read_text())
@@ -126,9 +165,12 @@ def read(name):
             return "stopped"
         return "running" if b"dropbox" in command.lower() else "stopped"
     value = run(CONTROLS[name][2])
+    if name == "bluetooth":
+        value = "blocked" if set(value.split()) == {"blocked"} else "unblocked"
     allowed = {
         "profile": {"balanced", "performance", "power-saver"},
         "wifi": {"enabled", "disabled"},
+        "bluetooth": {"blocked", "unblocked"},
     }
     valid = allowed.get(
         name,
@@ -145,8 +187,12 @@ def write(name, value):
     _, target, _, args = CONTROLS[name]
     if name == "wifi":
         args = args + ["on" if value == "enabled" else "off"]
-    elif name == "dropbox":
-        args = args + ["start" if value == "running" else "stop"]
+    elif name == "bluetooth":
+        args = args + ["block" if value == "blocked" else "unblock", "bluetooth"]
+    elif name in ("dropbox", "hex"):
+        args = args + [
+            "start" if value == "running" else ("stop" if name == "dropbox" else "quit")
+        ]
     elif target == "inactive":
         args = args + ["start" if value == "active" else "stop", name + ".timer"]
     else:
@@ -170,6 +216,7 @@ def opposite(name):
     return {
         "power-saver": "balanced",
         "disabled": "enabled",
+        "blocked": "unblocked",
         "stopped": "running",
         "false": "true",
         "inactive": "active",
@@ -234,14 +281,6 @@ def apply(names, saved, trace, restore=False, expected=None):
     return failures
 
 
-def header(info):
-    watts = info["watts"]
-    if watts:
-        minutes = round(info["wh"] * 60 / watts)
-        return f"{watts:.1f} W   {info['percent']:.1f}%   ~{minutes // 60}h {minutes % 60:02}m left"
-    return f"{info['status']}   {info['percent']:.1f}%   runtime unavailable"
-
-
 def battery():
     status = (BAT / "status").read_text().strip()
     watts = (
@@ -291,9 +330,11 @@ def sample(previous, saved, values, trace):
         cpu = 100 * delta / hz / elapsed
         totals[name] += cpu
         busiest[name] = max(busiest.get(name, (0, 0)), (cpu, pid))
-    related = {"dropbox": 0.0, "index": 0.0}
+    related = {"dropbox": 0.0, "index": 0.0, "hex": 0.0}
     for process, cpu in totals.items():
-        if process.lower().startswith("dropbox"):
+        if process == "hex":
+            related["hex"] += cpu
+        elif process.lower().startswith("dropbox"):
             related["dropbox"] += cpu
         elif process.startswith(("tracker-miner", "tracker-extract")):
             related["index"] += cpu
@@ -309,7 +350,7 @@ def sample(previous, saved, values, trace):
         pid={n: busiest[n][1] for n, _ in totals.most_common(12)},
     )
     for field, path in {
-        "nvidia": "/sys/bus/pci/devices/0000:01:00.0/power/runtime_status",
+        "nvidia": NVIDIA,
         "brightness": "/sys/class/backlight/intel_backlight/brightness",
     }.items():
         try:
@@ -377,6 +418,11 @@ def summary(rows):
         "tracker-miner-f": "Check indexing on battery",
         "kworker": "Inspect kernel stack during spike",
         "ffmpeg": "Check for an active recording",
+        "gnome-shell": "Screen redraws: spinners, typing, video",
+        "xorg": "Screen redraws: spinners, typing, video",
+        "hex": "Quit Hex if not dictating",
+        "gnome-terminal-": "Terminal spinners force redraws",
+        "claude": "Agent spinner redraws while working",
     }
     for name, total in cpu.most_common(6):
         pid = rows[-1]["pid"].get(name, "-")
@@ -426,36 +472,93 @@ def timer_costs():
     return costs
 
 
-def impact(name, row, costs):
+def learned():
+    """Mean watts with each control off-target minus on-target, from 60 s samples."""
+    sides = {}
+    if LOG.exists():
+        for line in LOG.read_text().splitlines()[-5000:]:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row["watts"] is None or row["seconds"] < 55:
+                continue
+            for name, value in row.get("settings", {}).items():
+                if name in CONTROLS and value not in {"?", "pending"}:
+                    on = value == CONTROLS[name][1]
+                    sides.setdefault((name, on), []).append(row["watts"])
+    result = {}
+    for name in CONTROLS:
+        off, on = sides.get((name, False), []), sides.get((name, True), [])
+        if len(off) >= 5 and len(on) >= 5:
+            result[name] = (sum(off) / len(off) - sum(on) / len(on), len(off) + len(on))
+    return result
+
+
+def estimate(name, current, row, costs, measured):
+    """Return (watts saved by switching to target, basis)."""
+    if current == CONTROLS[name][1]:
+        return 0.0, "saved"
+    if name in measured:
+        watts, n = measured[name]
+        return max(watts, 0.0), f"measured, {n} samples"
+    nvidia = row.get("nvidia", "?")
+    if name == "hex" and current == "running":
+        if nvidia == "active":
+            return 2.6, "keeps dGPU awake (2.6 W measured)"
+        return W_PER_CPU * row.get("related", {}).get("hex", 0), "CPU; dGPU asleep"
+    if name == "gpu":
+        return 2.0, "nvidia-smi polls wake dGPU"
     if name in costs:
-        return f"{costs[name]:.1f}s CPU/run"
-    if name in row.get("related", {}):
-        return f"{row['related'][name]:.1f}% CPU"
-    return {
-        "profile": "CPU power policy",
-        "wifi": "Radio",
-        "gpu": "GPU " + row.get("nvidia", "?"),
-        "initial": "First scan only",
-        "index": "Sampling",
-        "dropbox": "Sampling",
-    }.get(name, "Future runs")
+        return costs[name] * 3 / 3600, f"{costs[name]:.0f}s CPU/run, hourly"
+    if name in ("dropbox", "index", "initial"):
+        cpu = row.get("related", {}).get("index" if name == "initial" else name, 0)
+        return W_PER_CPU * cpu, f"{cpu:.1f}% CPU" if row else "sampling"
+    watts, basis = PRIOR.get(name, (0.0, "unknown"))
+    if name == "profile" and current == "performance":
+        watts *= 2
+    return watts, basis
+
+
+def priority(watts, basis):
+    if basis == "saved":
+        return "✓"
+    return "H" if watts >= 1 else "M" if watts >= 0.3 else "L"
+
+
+def runtime(wh, watts):
+    minutes = round(wh * 60 / watts)
+    return f"{minutes // 60}h {minutes % 60:02}m"
 
 
 def display(screen, saved, trace, worker):
     curses.curs_set(0)
+    curses.use_default_colors()
+    for pair, color in enumerate(
+        [curses.COLOR_RED, curses.COLOR_YELLOW, curses.COLOR_GREEN, curses.COLOR_CYAN],
+        1,
+    ):
+        curses.init_pair(pair, color, -1)
+    tone = {
+        "H": curses.color_pair(1) | curses.A_BOLD,
+        "M": curses.color_pair(2),
+        "L": 0,
+    }
+    tone["✓"] = curses.color_pair(3)
+    dim = curses.A_DIM
     names = list(CONTROLS)
-    index = 0
+    selected_name = None
     recent = deque(maxlen=10)
     previous = snapshot()
-    message = "CPU = related activity, possible saving only. * = changed"
+    message = "Sampling for 3 s, then every minute"
     values = {}
     pending = {name: worker.submit(states, [name]) for name in names}
-    costs = {}
-    cost_job = worker.submit(timer_costs)
+    costs, measured = {}, {}
+    cost_job = worker.submit(lambda: (timer_costs(), learned()))
     failures = []
     while True:
         if cost_job and cost_job.done():
-            costs = cost_job.result()
+            costs, measured = cost_job.result()
             cost_job = None
             trace.event("timer_cpu_seconds", costs)
         for name, job in list(pending.items()):
@@ -495,68 +598,107 @@ def display(screen, saved, trace, worker):
                                 "pid": row["pid"][process],
                             },
                         )
+            elif message.startswith("Sampling"):
+                message = "Space toggles the selected setting; a restores everything"
             recent.append(row)
             remaining = 60
+        last = dict(recent[-1]) if recent else {}
+        try:
+            last["nvidia"] = NVIDIA.read_text().strip()
+        except OSError:
+            pass
+        rows = []
+        for name in names:
+            current = values.get(name, "?")
+            watts, basis = (
+                estimate(name, current, last, costs, measured)
+                if current != "?" and name not in pending
+                else (0.0, "checking…")
+            )
+            rows.append((basis == "saved", -watts, name, current, watts, basis))
+        rows.sort()
+        order = [r[2] for r in rows]
+        if selected_name is None and not pending:
+            selected_name = order[0]
+        index = order.index(selected_name) if selected_name else -1
+
         screen.erase()
         height, width = screen.getmaxyx()
 
-        def line(y, text, style=0, height=height, width=width):
-            if 0 <= y < height:
-                screen.addnstr(y, 0, text.replace("\n", " "), max(0, width - 2), style)
+        def line(y, x, text, style=0, height=height, width=width):
+            if 0 <= y < height and x < width - 1:
+                screen.addnstr(y, x, text.replace("\n", " "), width - 1 - x, style)
 
-        line(0, header(battery()) + f"   |   {len(saved)} to restore", curses.A_BOLD)
-        line(1, "    Setting                   Now           Next          Impact")
-        for i, name in enumerate(names):
-            label = CONTROLS[name][0]
-            current = values.get(name, "?")
-            icon = (
-                "🟡"
-                if name in pending
-                else "⚪"
-                if current == "?"
-                else "🔴"
-                if current
-                in {
-                    "inactive",
-                    "disabled",
-                    "false",
-                    "stopped",
-                    "balanced",
-                    "performance",
-                }
-                else "🟢"
-            )
-            target = (
-                goal(name, current, saved)
-                if current != "?" and name not in pending
-                else "..."
-            )
+        info = battery()
+        now = (
+            f"{info['watts']:.1f} W · {info['percent']:.0f}% · {runtime(info['wh'], info['watts'])} left"
+            if info["watts"]
+            else f"{info['status']} · {info['percent']:.0f}%"
+        )
+        line(0, 0, " flight ", curses.A_REVERSE | curses.A_BOLD)
+        line(0, 9, now, curses.A_BOLD)
+        right = f"dGPU {last.get('nvidia', '?')}" + (
+            f" · {len(saved)} to restore" if saved else ""
+        )
+        line(0, max(len(now) + 12, width - len(right) - 2), right, curses.color_pair(4))
+        potential = sum(r[4] for r in rows if not r[0])
+        if info["watts"] and potential:
+            after = max(info["watts"] - potential, IDLE_W)
             line(
-                i + 2,
-                f"{icon}{'*' if name in saved else ' '} {label:25} {current:13} {target:13} {impact(name, recent[-1] if recent else {}, costs)}",
-                curses.A_REVERSE if i == index else 0,
+                1,
+                9,
+                f"Applying all could save ~{potential:.1f} W → {runtime(info['wh'], after)} left",
+                dim,
             )
-        lines = ["CPU (% of one core) / busiest PID in last sample", *summary(recent)]
-        for y, text in enumerate(lines, len(names) + 3):
+        line(
+            3,
+            0,
+            f"     {'Pri':4}  {'Saves':>6}  {'Setting':24}  {'Now':11}  Why",
+            dim | curses.A_UNDERLINE,
+        )
+        for i, (_, _, name, current, watts, basis) in enumerate(rows):
+            pri = priority(watts, basis) if not basis.endswith("…") else "·"
+            y = 4 + i
+            mark = "▸" if i == index else " "
+            star = "*" if name in saved else " "
+            style = curses.A_REVERSE if i == index else 0
+            saves = (
+                "" if pri in "✓·" else f"{watts:.1f} W" if watts >= 0.05 else "<0.1 W"
+            )
+            line(y, 0, f"{mark} {star:1} ", style)
+            line(y, 4, f" {pri:3}", style | tone.get(pri, 0))
+            line(
+                y,
+                9,
+                f"  {saves:>6}  {CONTROLS[name][0]:24}  {current:11}  {basis}",
+                style | (dim if pri == "✓" else 0),
+            )
+        y = 5 + len(rows)
+        line(y, 0, "  Busiest now (% of one core)", dim | curses.A_UNDERLINE)
+        for text in summary(recent)[1:]:
+            y += 1
             if y < height - 2:
-                line(y, text)
-        line(height - 2, message)
+                line(y, 2, text)
+        line(height - 2, 0, message, curses.color_pair(2) if failures else dim)
         line(
             height - 1,
-            "Up/down  Space toggle  r refresh  a restore all  q quit & keep",
-            curses.A_BOLD,
+            0,
+            " ↑↓ move  space toggle  r refresh  a restore all  q quit & keep ",
+            curses.A_REVERSE,
         )
         screen.timeout(
             max(1, min(200 if pending or cost_job else 60000, int(remaining * 1000)))
         )
         key = screen.getch()
+        if selected_name is None and key not in (ord("q"), -1):
+            message = "Still reading settings…"
+            continue
         if key in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k")):
-            index = (index + (1 if key in (curses.KEY_DOWN, ord("j")) else -1)) % len(
-                names
-            )
+            step = 1 if key in (curses.KEY_DOWN, ord("j")) else -1
+            selected_name = order[(index + step) % len(order)]
         if key not in (ord("q"), ord("r"), ord(" "), ord("a")):
             continue
-        name = names[index]
+        name = selected_name
         if pending and (key != ord(" ") or name in pending):
             message = "Pending: " + ", ".join(sorted(pending))
             continue
@@ -566,13 +708,12 @@ def display(screen, saved, trace, worker):
             return
         if key == ord("r"):
             pending = {item: worker.submit(states, [item]) for item in names}
-            cost_job = worker.submit(timer_costs)
+            cost_job = worker.submit(lambda: (timer_costs(), learned()))
             message = "Refresh requested"
             continue
-        if height < len(names) + 5 or width < 65:
-            message = "Enlarge terminal to 65 x 13 to change settings"
+        if height < len(names) + 8 or width < 70:
+            message = f"Enlarge terminal to 70 x {len(names) + 8} to change settings"
             continue
-        name = names[index]
         restore = key == ord("a")
         selected = list(saved) if restore else [name]
         if not selected:
@@ -646,12 +787,22 @@ def session(action, saved, trace):
             raise SystemExit("\n".join(errors))
         print("Restore complete")
     elif action == "status":
-        print(battery(), "Pending restore:", saved)
-        for name in CONTROLS:
-            try:
-                print(name, read(name))
-            except ERRORS as error:
-                print(name, error)
+        previous = snapshot()
+        values = states(CONTROLS)
+        time.sleep(max(0, 2 - (time.monotonic() - previous[0])))
+        _, row = sample(previous, saved, values, trace)
+        costs, measured = timer_costs(), learned()
+        print("pri\tsaves_w\tsetting\tnow\ttarget\tchanged\twhy")
+        for name, current in values.items():
+            watts, basis = (
+                estimate(name, current, row, costs, measured)
+                if current != "?"
+                else (0.0, "unreadable")
+            )
+            print(
+                f"{priority(watts, basis)}\t{watts:.2f}\t{name}\t{current}\t{CONTROLS[name][1]}"
+                f"\t{'yes' if name in saved else ''}\t{basis}"
+            )
     else:
         with ThreadPoolExecutor(max_workers=1) as worker:
             curses.wrapper(display, saved, trace, worker)
