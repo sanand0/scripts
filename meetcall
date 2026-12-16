@@ -20,6 +20,7 @@ then literal substring. Use the latest occurrence in the first matching calendar
 stop before searching more calendars/accounts. --date is a local calendar day;
 --before excludes that day, --after excludes that day. Future/ongoing calls are excluded.
 --scan checks all calendars for recordings without completed local transcripts;
+renamed notes with the same date and matching Drive recording IDs are recognized.
 --days defaults to 7. Explicit --date/--after override that default window.
 --list-pending emits labels and argv for selecting one exact recording.
 For automatic picks, another configured account can supply the same attached
@@ -484,16 +485,37 @@ def context_prompt(original: str, account: str) -> str:
     return result.stdout.strip()
 
 
+def recordings_for(event: dict) -> list[dict]:
+    return [a for a in event.get('attachments', []) if a.get('mimeType', '').startswith(('video/', 'audio/'))]
+
+
+def note_recording_ids(metadata: dict) -> set[str]:
+    ids = metadata.get('drive_recording_ids')
+    return set(ids) if isinstance(ids, list) and all(isinstance(value, str) for value in ids) else set()
+
+
 def note_path(event: dict, out_dir: Path) -> Path:
     title = stem(event)
     note = out_dir/f'{title}.md'
-    documents = [a for a in event.get('attachments', []) if a.get('mimeType') == 'application/vnd.google-apps.document']
-    # Preserve manually named notes when they already link this exact source document.
-    if not note.exists() and documents:
-        aliases = [p for p in out_dir.glob(f'{title[:10]} *.md') if any(d['fileId'] in p.read_text() for d in documents)]
-        if len(aliases) == 1:
-            note = aliases[0]
-    return note
+    if note.exists():
+        return note
+    recordings = {a['fileId'] for a in recordings_for(event)}
+    documents = [a['fileId'] for a in event.get('attachments', []) if a.get('mimeType') == 'application/vnd.google-apps.document']
+    if not (recordings or documents):
+        return note
+    recording_aliases, document_aliases = [], []
+    for path in out_dir.glob(f'{title[:10]} *.md'):
+        if path.name.endswith('.incomplete.md'):
+            continue
+        text = path.read_text()
+        ids = note_recording_ids(call.note_metadata(text)) if 'drive_recording_ids' in text else set()
+        if recordings and ids:
+            if ids == recordings:
+                recording_aliases.append(path)
+        elif any(doc in text for doc in documents):
+            document_aliases.append(path)
+    aliases = recording_aliases or document_aliases
+    return aliases[0] if len(aliases) == 1 else note
 
 
 def meeting_label(event: dict) -> str:
@@ -502,13 +524,15 @@ def meeting_label(event: dict) -> str:
     return f"{start} | {title} [{event['_account']}]"
 
 
-def scaffold_note(note: Path, title: str, prompt: str | None = None) -> None:
+def scaffold_note(note: Path, title: str, prompt: str | None = None, *, drive_ids: set[str] | None = None) -> None:
     """Persist recovery context before model calls, preserving any existing note content."""
     _, existing, _ = call.read_existing_note(note)
     prompt = prompt or call.extract_prompt_metadata(existing) or call.load_system_prompt(call.DEFAULT_PROMPT_FILE)
     markdown = existing or f'# {title}\n'
     if not call.TRANSCRIPT_SECTION_RE.search(markdown):
         markdown = f'{markdown.rstrip()}\n\n## Transcript\n'
+    if drive_ids and drive_ids != note_recording_ids(call.note_metadata(existing)):
+        markdown = call.set_frontmatter_fields(markdown, {'drive_recording_ids': json.dumps(sorted(drive_ids))}, prepend=False)
     markdown = call.set_prompt_metadata(markdown, prompt)
     if markdown != existing:
         call.atomic_write(note, markdown)
@@ -538,14 +562,18 @@ def process_meeting(event: dict, input_dir: Path, out_dir: Path, dry_run: bool, 
 
 
 def transcribe_meeting(event: dict, input_dir: Path, out_dir: Path, note: Path, dry_run: bool, chat_file: Path | None, local_chat: str, transcript_file: Path | None, local_transcript: str, *, keep: bool) -> None:
-    recordings = [a for a in event.get('attachments', []) if a.get('mimeType', '').startswith(('video/', 'audio/'))]
+    recordings = recordings_for(event)
     documents = [a for a in event.get('attachments', []) if a.get('mimeType') == 'application/vnd.google-apps.document']
     chats = [a for a in event.get('attachments', []) if a.get('mimeType') == 'text/plain' and 'chat' in a.get('title', '').lower()]
     title = stem(event)
     archive = Path.home()/'Downloads'/title if keep else None
     audio = input_dir/f'{note.stem}.opus'
     _, existing, _ = call.read_existing_note(note)
-    complete = call.has_transcript_content(existing) and call.note_metadata(existing).get('transcription_status') != 'incomplete'
+    metadata = call.note_metadata(existing)
+    drive_ids = {a['fileId'] for a in recordings}
+    if drive_ids and (saved_ids := note_recording_ids(metadata)) and saved_ids != drive_ids:
+        raise ValueError(f'{note} belongs to different Drive recordings. Review the note and audio paths before processing.')
+    complete = call.has_transcript_content(existing) and metadata.get('transcription_status') != 'incomplete'
     needs_chat = bool(chat_file) or bool(chats) and not re.search(r'(?m)^## Chat\s*$', existing)
     action = 'skip' if complete else 'update' if existing else 'create'
     if complete and needs_chat:
@@ -583,7 +611,7 @@ def transcribe_meeting(event: dict, input_dir: Path, out_dir: Path, note: Path, 
     if recordings:
         # Reuse saved context on a failed call. A default-only scaffold may precede a failed Luna request.
         prompt = None if chat_file or transcript_file else call.extract_prompt_metadata(existing)
-        if prompt and not call.note_metadata(existing).get('transcription_status') and prompt == call.load_system_prompt(call.DEFAULT_PROMPT_FILE):
+        if prompt and not metadata.get('transcription_status') and prompt == call.load_system_prompt(call.DEFAULT_PROMPT_FILE):
             prompt = None
         caption_cache = None
         if not (transcript_file or transcript or prompt):
@@ -605,7 +633,7 @@ def transcribe_meeting(event: dict, input_dir: Path, out_dir: Path, note: Path, 
                 original += f'\n\n## Meeting notes\n\n{summary}'
         if chat:
             original += f'\n\n## Meeting chat\n\n{chat}'
-        scaffold_note(note, title)
+        scaffold_note(note, title, drive_ids=drive_ids)
         prompt = prompt or (context_prompt(original, event['_account']) if transcript else None)
         scaffold_note(note, title, prompt)
         add_chat(note, chat, replace=bool(chat_file))
@@ -625,12 +653,15 @@ def pending_meetings(events: list[dict], out_dir: Path) -> list[dict]:
     """Skip complete notes and duplicate Drive recordings, including cross-account copies."""
     pending, seen = [], set()
     for event in sorted(events, key=lambda e: datetime.fromisoformat(e['start']['dateTime']), reverse=True):
-        recordings = {a['fileId'] for a in event.get('attachments', []) if a.get('mimeType', '').startswith(('video/', 'audio/'))}
+        recordings = {a['fileId'] for a in recordings_for(event)}
         if not recordings or recordings <= seen:
             continue
         note = note_path(event, out_dir)
         _, markdown, _ = call.read_existing_note(note)
-        if (call.has_transcript_content(markdown) and call.note_metadata(markdown).get('transcription_status') != 'incomplete'
+        metadata = call.note_metadata(markdown)
+        saved_ids = note_recording_ids(metadata)
+        if (call.has_transcript_content(markdown) and metadata.get('transcription_status') != 'incomplete'
+                and (not saved_ids or saved_ids == recordings)
                 or not note.exists() and completed_local_recording(event, out_dir)):
             seen.update(recordings)
             continue
@@ -655,6 +686,8 @@ def completed_local_recording(event: dict, out_dir: Path) -> bool:
             continue
         _, markdown, _ = call.read_existing_note(path)
         metadata = call.note_metadata(markdown)
+        if note_recording_ids(metadata):
+            continue
         source = metadata.get('audio_source')
         if not isinstance(source, dict) or not isinstance(mtime_ns := source.get('mtime_ns'), int):
             continue

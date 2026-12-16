@@ -1,5 +1,32 @@
 # meetcall
 
+## Improve matching, 16 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.2-sol --config model_reasoning_effort=medium
+-->
+
+When I run `meetscan --scan --days 30 --dry-run` I get the result currently in ~/Downloads/meetscan.md.
+I've annotated each with some notes:
+
+- #OK - I need you to process `meetcall` on these meetings
+- #SAME - I already have annotated these meetings, just named them differently
+- #ERROR - Created a full-fleged transcript out of an empty recording - or at least, one that I could not hear anything it!
+- #SKIP - I need a mechanism to skip certain kinds of meetings
+
+Implement the `#OK` ones and analyze the rest and recommend.
+
+---
+
+Proceed with the live run - I approve the transfers for the seven #OK meetings.
+Proceed storing the Drive recording IDs in the note metadata and adding the one-time mapping.
+Proceed to run the `call --patch` where required.
+Skip handling the `#ERROR` where the audio is silent - that's a rare edge case.
+Skip the option to skip certain meetings for now - that's rare and I can just ignore them.
+
+<!-- codex resume 01a27d55-0414-7ca1-a304-135009c7615c -->
+
 ## Use anand-chrome-tools, 29 Nov 2026
 
 <!--

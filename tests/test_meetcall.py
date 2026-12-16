@@ -852,6 +852,28 @@ def test_scan_skips_complete_document_alias_and_includes_empty_transcript(tmp_pa
     assert m.pending_meetings([complete, empty], tmp_path) == [empty]
 
 
+def test_recording_ids_find_renamed_note_and_take_precedence_over_document_links(tmp_path):
+    m = load()
+    recordings = [{'fileId': 'video', 'mimeType': 'video/mp4'}, {'fileId': 'audio', 'mimeType': 'audio/mpeg'}]
+    row = event('Weekly connect', attachments=[
+        *recordings, {'fileId': 'notes-id', 'mimeType': 'application/vnd.google-apps.document'},
+    ])
+    (tmp_path/'2026-11-04 Other.md').write_text('https://docs.google.com/document/d/notes-id/edit\n')
+    note = tmp_path/'2026-11-04 Personal title.md'
+    content = '---\ndrive_recording_ids: [audio, video]\n---\n\n## Transcript\n\n**A**: Done.\n'
+    note.write_text(content)
+    assert m.note_path(row, tmp_path) == note
+    assert m.pending_meetings([row], tmp_path) == []
+
+    note.write_text(content.replace('---\n\n##', 'transcription_status: incomplete\n---\n\n##'))
+    assert m.note_path(row, tmp_path) == note
+    assert m.pending_meetings([row], tmp_path) == [row]
+
+    # A note for one recording does not establish that all recordings were transcribed.
+    note.write_text(content.replace('[audio, video]', '[video]'))
+    assert m.note_path(row, tmp_path).name == '2026-11-04 Other.md'
+
+
 def test_pending_hides_renamed_complete_recording_with_matching_time(tmp_path):
     m = load()
     row = event('Agentic AI Services PeMa Quadrant Briefing - Straive', '2026-12-08T19:30:00+08:00',
@@ -969,6 +991,7 @@ def test_recording_scaffold_exists_with_prompt_before_first_call(tmp_path, monke
         text = note.read_text()
         assert '# 2026-11-04 TDS' in text and '## Transcript' in text
         assert m.call.extract_prompt_metadata(text) == 'Default transcription instructions'
+        assert m.call.note_metadata(text)['drive_recording_ids'] == ['video']
         assert not m.call.has_transcript_content(text)
         raise RuntimeError('First transcription attempt failed')
     monkeypatch.setattr(m, 'run', fail_call)
