@@ -96,7 +96,7 @@ jq -e '.windows["5h"].used_percent==22 and .windows["7d"].used_percent==44' "$T/
 # Independent pure JS tests for panel formatting.
 node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
-import {countdown,percent,windows,remaining,quotaTone,resetTone,weeklyProgress} from './format.js';
+import {countdown,percent,windows,remaining,quotaTone,resetTone,quotaProgress} from './format.js';
 assert.equal(countdown(200*3600, 200*3600-2*3600-3*60), '2:03');
 assert.equal(countdown(500000,500000-2*86400-3*3600), '2d 3h');
 assert.equal(countdown(1,3), 'due now');
@@ -112,12 +112,14 @@ for (const [dur,hours,tone] of [['5h',2,'green'],['5h',1,'amber'],['5h',0.5,'red
     assert.equal(resetTone(dur, hours*3600, 0),tone);
 assert.equal(resetTone('5h',NaN), 'muted');
 const week = 7 * 86400;
-assert.deepEqual(weeklyProgress(40, 2 * week, 1.5 * week), {used: 0.4, elapsed: 0.5});
-assert.deepEqual(weeklyProgress(75, week, week / 2), {used: 0.75, elapsed: 0.5});
-assert.deepEqual(weeklyProgress(100, week, 0), {used: 1, elapsed: 0});
-assert.equal(weeklyProgress(40, week, week), null);
-assert.equal(weeklyProgress(40, NaN, 0), null);
-assert.equal(weeklyProgress(undefined, week, 0), null);
+assert.deepEqual(quotaProgress(40, 5 * 3600, 3 * 3600, 5 * 3600), {used: 0.4, elapsed: 0.6});
+assert.equal(quotaProgress(40, 5 * 3600, 5 * 3600, 5 * 3600), null);
+assert.deepEqual(quotaProgress(40, 2 * week, 1.5 * week), {used: 0.4, elapsed: 0.5});
+assert.deepEqual(quotaProgress(75, week, week / 2), {used: 0.75, elapsed: 0.5});
+assert.deepEqual(quotaProgress(100, week, 0), {used: 1, elapsed: 0});
+assert.equal(quotaProgress(40, week, week), null);
+assert.equal(quotaProgress(40, NaN, 0), null);
+assert.equal(quotaProgress(undefined, week, 0), null);
 // UI contract: panel quota color follows reset time; popup date remains neutral.
 import {readFileSync} from 'node:fs';
 const ext = readFileSync('./extension.js', 'utf8');
@@ -161,7 +163,7 @@ class Button extends Actor {
 const source = readFileSync('./extension.js', 'utf8').replace(/^import .*;\n/gm, '')
     .replace('export default class', 'class') + '\nUsageIndicator;';
 const reading = (provider, used) => ({provider, checked_at: new Date().toISOString(),
-    windows: {'5h': {used_percent: used},
+    windows: {'5h': {used_percent: used, resets_at: Date.now() / 1000 + 2 * 3600},
         '7d': {used_percent: used, resets_at: Date.now() / 1000 + 3 * 86400}}});
 function start(responses) {
     const settings = {
@@ -204,6 +206,13 @@ assert.ok(chart.rectangles[2].rect[0] + chart.rectangles[2].rect[2] / 2 > chart.
 assert.match(chart.accessible_name, /17% used/);
 assert.equal(good._details.claude['7d'].percentage.text, '17%');
 for (const provider of ['claude', 'codex']) {
+    const short = good._details[provider]['5h'].chart;
+    assert.equal(short.width, 360);
+    assert.equal(short.rectangles.length, 3);
+    assert.ok(Math.abs(short.progress.elapsed - 0.6) < 0.001);
+    assert.ok(Math.abs(short.rectangles[1].rect[2] / 356 - short.progress.used) < 1e-9);
+    assert.ok(Math.abs((short.rectangles[2].rect[0] + 1.5 - 2) / 356 - short.progress.elapsed) < 1e-9);
+    assert.ok(good.menu.children.some(item => item.children?.[0]?.children?.[1] === short));
     const panel = good._panel[provider]['7d'];
     const popup = good._details[provider]['7d'].chart;
     assert.equal(popup.width, 360);
@@ -229,7 +238,9 @@ assert.match(restarted._panel.claude['7d'].accessible_name, /stale/);
 assert.equal(restarted._panel.claude['7d'].rectangles[2].color[3], 0.45);
 assert.equal(restarted._details.claude['7d'].chart.rectangles[2].color[3], 0.45);
 restarted.snapshots.claude.windows['7d'].resets_at = Date.now() / 1000 - 1;
+restarted.snapshots.claude.windows['5h'].resets_at = Date.now() / 1000 - 1;
 restarted._draw();
+assert.equal(restarted._details.claude['5h'].chart.rectangles.length, 1);
 assert.equal(restarted._panel.claude['7d'].rectangles.length, 1);
 assert.equal(restarted._details.claude['7d'].chart.rectangles.length, 1);
 const mixed = start([reading('claude', 23), null]);

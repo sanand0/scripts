@@ -4,7 +4,7 @@ Show your **Claude Code** and **Codex (ChatGPT subscription)** usage in the Ubun
 
 `[Claude logo] 17% [weekly chart]    [OpenAI logo] 0% [weekly chart]`
 
-The number is **5-hour quota used**. The compact 44 px weekly chart shows actual quota used as a thick bar, unused quota as a thin track, and elapsed time as a vertical marker (green at or below pace, amber above pace). Each provider uses its own seven-day reset. Click for exact percentages and a wider copy of each chart directly below its 7d row. Missing or expired weekly readings show only a thin track; cached readings after a refresh failure are muted. These are subscription quotas, not tokens spent, money spent, or general ChatGPT chat quota.
+The number is **5-hour quota used**. The compact 44 px weekly chart shows actual quota used as a thick bar, unused quota as a thin track, and elapsed time as a vertical marker (green at or below pace, amber above pace). Each provider uses its own seven-day reset. Click for exact percentages and wide charts directly below both the 5h and 7d rows. Missing or expired quota readings show only a thin track; cached readings after a refresh failure are muted. These are subscription quotas, not tokens spent, money spent, or general ChatGPT chat quota.
 
 Click the indicator to see one line per quota window, with independently colored **usage** and **time remaining**:
 

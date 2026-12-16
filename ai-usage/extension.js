@@ -7,7 +7,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-import {percent, remaining, quotaTone, resetTone, weeklyProgress} from './format.js';
+import {percent, remaining, quotaTone, resetTone, quotaProgress} from './format.js';
 
 // GJS async wrappers are not automatically installed by GNOME Shell.
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
@@ -36,7 +36,7 @@ function icon(path, size = 15) {
 }
 
 // Same native chart in the compact panel and wider popup.
-function weeklyChart(provider, width = 44) {
+function quotaChart(provider, width = 44) {
     const area = new St.DrawingArea({width, height: 16, margin_left: width === 44 ? 4 : 0,
         y_align: Clutter.ActorAlign.CENTER});
     area.connect('repaint', widget => {
@@ -89,7 +89,7 @@ const UsageIndicator = GObject.registerClass(class UsageIndicator extends PanelM
             const figures = new St.BoxLayout({style_class: 'ai-usage-panel-values'});
             const labels = {};
             for (const duration of ['5h', '7d']) {
-                labels[duration] = duration === '7d' ? weeklyChart(provider) :
+                labels[duration] = duration === '7d' ? quotaChart(provider) :
                     new St.Label({text: '—', y_align: Clutter.ActorAlign.CENTER, style_class: 'ai-usage-figures ai-usage-muted'});
                 figures.add_child(labels[duration]);
             }
@@ -123,16 +123,12 @@ const UsageIndicator = GObject.registerClass(class UsageIndicator extends PanelM
                 const date = new St.Label({text: '', style_class: 'ai-usage-date'});
                 line.add_child(date);
                 details[duration] = {percentage, time, date};
-                if (duration === '7d') {
-                    const chart = weeklyChart(provider, 360);
-                    const stack = new St.BoxLayout({vertical: true});
-                    stack.add_child(line);
-                    stack.add_child(chart);
-                    item.add_child(stack);
-                    details[duration].chart = chart;
-                } else {
-                    item.add_child(line);
-                }
+                const chart = quotaChart(provider, 360);
+                const stack = new St.BoxLayout({vertical: true});
+                stack.add_child(line);
+                stack.add_child(chart);
+                item.add_child(stack);
+                details[duration].chart = chart;
                 this.menu.addMenuItem(item);
             }
             const status = new PopupMenu.PopupMenuItem('Not checked yet', {reactive: false, can_focus: false});
@@ -241,17 +237,17 @@ const UsageIndicator = GObject.registerClass(class UsageIndicator extends PanelM
                 fields.date.text = Number.isFinite(stamp) ? localDate(stamp) : '';
 
                 const panel = this._panel[provider.key][duration];
-                if (duration === '7d') {
-                    const progress = weeklyProgress(used, stamp);
-                    for (const chart of [panel, fields.chart]) {
-                        chart.progress = progress;
-                        chart.stale = Boolean(status);
-                        chart.accessible_name = progress
-                            ? `${provider.name}: ${percent(w)} used, ${Math.round(progress.elapsed * 100)}% of week elapsed${status ? ' (stale)' : ''}`
-                            : `${provider.name}: weekly quota unavailable`;
-                        chart.queue_repaint();
-                    }
-                } else {
+                const progress = quotaProgress(used, stamp, Date.now() / 1000,
+                    duration === '5h' ? 5 * 3600 : 7 * 86400);
+                for (const chart of duration === '7d' ? [panel, fields.chart] : [fields.chart]) {
+                    chart.progress = progress;
+                    chart.stale = Boolean(status);
+                    chart.accessible_name = progress
+                        ? `${provider.name}: ${percent(w)} used, ${Math.round(progress.elapsed * 100)}% of ${duration} elapsed${status ? ' (stale)' : ''}`
+                        : `${provider.name}: ${duration} quota unavailable`;
+                    chart.queue_repaint();
+                }
+                if (duration === '5h') {
                     // The 5h panel number highlights imminent resets, not quota consumption.
                     panel.text = percent(w);
                     const panelTone = status || !Number.isFinite(used) ? 'muted' : timeTone;
