@@ -336,7 +336,17 @@ def raw_snapshot(path: Path) -> tuple[bytes, dict, dict]:
     value = json.loads(data)
     if (not isinstance(value, dict) or not isinstance(info, dict) or
         info.get("hash") != hashlib.sha256(data).hexdigest() or
-        value.get("conversation_id", value.get("id")) != path.stem or value.get("is_temporary_chat")):
+        value.get("is_temporary_chat")):
+        raise ValueError("Snapshot identity or sidecar hash mismatch")
+    # Older pages carry identity in the request URL only. They can corroborate
+    # a cursor chain but cannot supply its head, title or server timestamp.
+    if ("conversation_id" not in value and "id" not in value and
+        info.get("path") == f"/backend-api/conversations/{path.stem}/messages" and
+        info.get("coverage") == "partial" and info.get("updateTime") is None and
+        isinstance(info.get("query"), dict) and isinstance(info["query"].get("before"), str) and
+        info["query"]["before"] and valid_window(value, older=True)):
+        return data, {k: value[k] for k in ("messages", "page_info")}, info
+    if value.get("conversation_id", value.get("id")) != path.stem:
         raise ValueError("Snapshot identity or sidecar hash mismatch")
     return data, value, info
 
@@ -425,17 +435,23 @@ def cursor_window(path: Path, cid: str, *, older: bool) -> dict | None:
         if hashlib.sha256(data).hexdigest() != path.stem:
             return None
         value = json.loads(data)
+        if value.get("conversation_id", value.get("id", cid if older else None)) == cid and valid_window(value, older=older):
+            return value
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def valid_window(value: dict, *, older: bool) -> bool:
+    try:
         page, messages = value["page_info"], value["messages"]
-        if (value.get("conversation_id", value.get("id", cid if older else None)) == cid and
-            not value.get("is_temporary_chat") and "mapping" not in value and
+        return (not value.get("is_temporary_chat") and "mapping" not in value and
             isinstance(messages, list) and messages and
             all(isinstance(m.get("id"), str) and m["id"] and isinstance(m.get("content"), dict) for m in messages) and
             page["start_cursor"] == messages[0]["id"] and page["end_cursor"] == messages[-1]["id"] and
-            type(page["has_previous_page"]) is bool and page["has_next_page"] is older):
-            return value
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
-    return None
+            type(page["has_previous_page"]) is bool and page["has_next_page"] is older)
+    except (KeyError, TypeError, AttributeError):
+        return False
 
 
 def same_message(old: dict, new: dict, *, overlap: bool = False) -> bool:
@@ -660,7 +676,7 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
         return complete_window(head, recovered), "cursor-pages", {}
     if reason:
         return None, reason, gap
-    if source_time >= head["update_time"] or not agrees_with_other_heads(head, partial=True):
+    if not source_time or source_time >= head["update_time"] or not agrees_with_other_heads(head, partial=True):
         return None, "No complete, consistent cursor chain in the saved pages", gap
     # Reuse an earlier visit only after proving its chain independently.
     if not previous_complete:
@@ -919,7 +935,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                         data, value, info = raw_snapshot(path)
                         messages = raw_messages(value)
                         tip = value.get("current_node")
-                        source_time = value.get("update_time")
+                        source_time = value.get("update_time") if "id" in value or "conversation_id" in value else 0
                         if type(source_time) in (int, float) and math.isfinite(source_time):
                             latest_update = max(latest_update, source_time)
                         snapshot_title = value.get("title")

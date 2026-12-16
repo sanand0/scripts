@@ -1391,7 +1391,7 @@ def test_raw_confirmed_rename_preserves_existing_body_without_a_new_snapshot(tmp
         assert not old.exists()
 
 
-@pytest.mark.parametrize("problem", [None, "gap", "other-tab", "new-visit", "overlapping-repeat",
+@pytest.mark.parametrize("problem", [None, "page-current", "gap", "other-tab", "new-visit", "overlapping-repeat",
                                      "overlapping-conflict", "mid-page-refetch", "equivalent-page",
                                      "overlapping-page", "page-before-base", "page-finished-before-base",
                                      "duplicate", "bad-hash", "conflict",
@@ -1464,6 +1464,18 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
         observe(window(["x"], True, True), 21, before="c")
     oldest_data, oldest = observe(window(["a", "c"] if problem == "duplicate" else ["a"], False, True),
                         30, before="x" if problem == "gap" else "b", tab=2 if problem == "other-tab" else 1)
+    if problem == "page-current":
+        data = oldest_data
+        (raw / f"{cid}.json").write_text(data)
+        (raw / f"{cid}.backup.json").write_text(b.encoded(dict(oldest, path="/backend-api/conversations/wrong/messages")))
+        with pytest.raises(ValueError, match="identity"):
+            b.raw_snapshot(raw / f"{cid}.json")
+        (raw / f"{cid}.backup.json").write_text(b.encoded(oldest))
+        # A valid page alone must never be published as a conversation.
+        (observations / "10.json").unlink()
+        assert b.raw_backup(raw, output, True, "jsonl", verbose=True) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "deferred"
+        observe(base, 10)
     oldest_path = versions / f"{oldest['hash']}.json"
     if problem == "bad-hash":
         oldest_path.write_text("{}")
@@ -1477,7 +1489,7 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
 
     assert b.raw_backup(raw, output, True, "jsonl", verbose=True) == 0
     row = json.loads(capsys.readouterr().out)
-    if problem not in {None, "overlapping-repeat", "mid-page-refetch", "equivalent-page", "overlapping-page",
+    if problem not in {None, "page-current", "overlapping-repeat", "mid-page-refetch", "equivalent-page", "overlapping-page",
                        "page-finished-before-base"}:
         assert row["status"] == ("stale-capture" if problem in {"changed-branch", "hidden-message", "held-branch"} else "deferred")
         if problem == "held-branch":

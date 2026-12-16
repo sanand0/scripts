@@ -1,5 +1,17 @@
 # chatcli
 
+## Fix Snapshot identity or sidecar hash mismatch, 15 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6.3-astra --config model_reasoning_effort=low
+-->
+
+`chatcli backup` files with `error[chatcli-backup]: 6a9e782a-9ec8-83ec-891f-65d311855563 Snapshot identity or sidecar hash mismatch`.
+Why? Understand why it happened, fix it, and see if it can be safely prevented in the future.
+
+<!-- codex resume 01a2791f-308a-7cb0-aac1-8a121bd7fcc0 -->
+
 ## Add open command, 11 Dec 2026
 
 <!--
