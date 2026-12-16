@@ -539,7 +539,9 @@ mkdir -p ~/.config/git
 ln -s ~/code/scripts/git-ignore ~/.config/git/ignore
 ln -s ~/Dropbox/scripts/.ssh ~/.ssh
 chmod og-r ~/.ssh/*
-printf '{"extends":["https://raw.githubusercontent.com/sanand0/scripts/refs/heads/live/dprint.jsonc", "/home/sanand/code/scripts/dprint.jsonc"]}' > ~/dprint.json
+# dprint global config, used by VS Code via "dprint.useGlobalConfig": true. Never put dprint.json(c) in ~:
+# the VS Code dprint extension then watches ~ recursively and pins VS Code's file watcher at 100% CPU.
+mkdir -p ~/.config/dprint && ln -s ~/code/scripts/dprint.jsonc ~/.config/dprint/dprint.jsonc
 
 ln -s ~/Dropbox/scripts/llm.keys.json ~/.config/io.datasette.llm/keys.json
 ln -s ~/code/scripts/espanso-match-base.yml ~/.config/espanso/match/base.yml
@@ -756,6 +758,8 @@ rclone config create hetzner sftp host u452447.your-storagebox.de user u452447 s
 # For Wayland, add --enable-features=UseOzonePlatform --ozone-platform=wayland
 # You can't enable CDP on the default profile, so I created a new one at ~/.config/microsoft-edge-cdp instead of ~/.config/microsoft-edge and synced my account, workspaces, etc.: https://chatgpt.com/c/6a59ac8b-de88-83ee-a050-a38f70e9b219
 mkdir -p ~/.config/microsoft-edge-cdp
+# Battery: Edge on Linux decodes video on the CPU (no VA-API, even with --enable-features=AcceleratedVideoDecodeLinuxGL,VaapiVideoDecoder; tested 2026-12-17).
+# Video costs 45-60% of a core (Netflix DRM included). Tabs and extensions cost ~0; sleeping idle tabs frees memory, not battery.
 mkdir -p ~/.local/share/applications
 desktop-file-install --dir=$HOME/.local/share/applications /usr/share/applications/microsoft-edge.desktop \
   --set-key=Exec \

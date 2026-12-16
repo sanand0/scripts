@@ -1,0 +1,73 @@
+{
+  "folders": [
+    {
+      "name": "scripts",
+      "path": "."
+    },
+    {
+      "name": "blog",
+      "path": "../blog"
+    },
+    {
+      "name": "notes",
+      "path": "../../Dropbox/notes"
+    },
+    {
+      "name": "til",
+      "path": "../til"
+    },
+    {
+      "name": "notes",
+      "path": "../notes"
+    },
+    {
+      "name": "llmdemos",
+      "path": "../llmdemos"
+    },
+    {
+      "name": "activities",
+      "path": "../../Documents/activities"
+    },
+    {
+      "name": "data",
+      "path": "../../Documents/data"
+    },
+    {
+      "name": "talks",
+      "path": "../talks"
+    },
+    {
+      "name": "tools",
+      "path": "../tools"
+    },
+    {
+      "name": "Secrets",
+      "path": "../../Dropbox/Secrets"
+    },
+    {
+      "path": "../skills"
+    },
+    {
+      "path": "../../Dropbox/Apps"
+    }
+  ],
+  "settings": {
+    "gitdoc.enabled": false,
+    "files.watcherExclude": {
+      "**/anand-chrome-tools/**": true,
+      "**/blog/public/**": true,
+      "**/blog/content/**": true,
+      "**/data/whatsapp/**": true,
+      "**/data/whatsapp-old/**": true,
+      "**/data/phone-*/**": true,
+      "**/data/applog/**": true,
+      "**/data/meetagent/**": true,
+      "**/data/memory-benchmark/**": true
+    },
+    "search.exclude": {
+      "**/blog/public": true,
+      "**/blog/content": true,
+      "**/anand-chrome-tools": true
+    }
+  }
+}

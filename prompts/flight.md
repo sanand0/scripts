@@ -22,6 +22,79 @@ Improve the design of the TUI.
 Include the battery usage (if possible) of the features list.
 Else, at least include a prioritization (H/M/L) based on current / past measurements.
 
+---
+
+I've opened VS Code and Edge browser. What can `flight` enable/disable in these apps, similarly?
+On Edge, I have the TabNotes extension on a tab - extension://dopejnliofiijpahnjgmmngjmaiehikf/sidepanel.html (source: ~/code/tabnotes/) - that lets me put any tab to sleep. How much of a difference does that make? (Be judicious - don't put all the tabs to sleep, the ChatGPT ones are a bit finicky.)
+On VS Code, can we turn extensions on/off without needing a reload? What exactly is burning up my battery in VS Code?
+Analyze and update `flight`.
+
+--- <!-- steering -->
+
+I'm happy to update ~/notes.code-workspace to filter out large folders I'm unlikely to use, or include only folders I'm likely to use.
+
+--- <!-- steering -->
+
+Perhaps because notes.code-workspace is in ~? Maybe not, just thought I'd flag that...
+
+---
+
+That command killed the Claude window when restarting code. I'm now running claude in a separate terminal. Continue.
+
+--- <!-- steering -->
+
+I'm happy to move notes.code-workspace to ~/code/scripts/notes.code-workspace if that helps.
+
+--- <!-- steering -->
+
+FYI: It's fine to restart VS Code as often as you like, since claude is running outside of it.
+
+--- <!-- steering -->
+
+Frankly, I need fast Markdown formatting for large Markdown files. Beyond that, I don't use dprint.
+Happy to use `flight` to toggle GitHub Copilot or any other extensions that take up a lot of battery - especially if they don't need an extension host reload, or if an extension host reload is not a big deal, e.g. restarting it won't take up a surge of battery for too long.
+I'd like to update docs (setup/linux.md, etc.) to reflect any changes we make, e.g. dprint.jsonc symlinks.
+
+--- <!-- steering -->
+
+After VS Code optimizations, take a look at Edge and see what can be done there. Features, extensions, tabs to sleep, ...
+
+---
+
+When I toggled the VS Code Copilot option, VS Code closed and didn't open after that. Also, I want to make sure that any terminal apps (claude, codex, etc.) aren't killed.
+
+--- <!-- steering -->
+
+Yes, I ran flight inside VS Code terminal and that's what I want to do.
+
+--- <!-- steering -->
+
+My preference is to just disable the extension and let me know to restart the host, or something like that.
+
+--- <!-- steering -->
+
+Of course, if it can be done without needing to restart the host, even better.
+
+---
+
+Let's drop the VS Code option in flight - I can close VS Code easily myself, if required. Anything else that can reduce VS Code battery consumption?
+
+---
+
+Trim the workspace as you suggested - e.g. I won't edit generated files, virtual environments, media directories, etc. Add a flight setting for the git autofetch period. I'll leave copilot off in general.
+
+---
+
+The only copy I want is the latest notes.code-workspace you've set up, and make sure it's at ~/code/scripts/
+
+---
+
+Delete the spare copies. Clean up unnecessary files, config, code, etc. Commit (including prompts.md, VS Code workspace, etc.).
+
+--- <!-- steering -->
+
+I meant: including flights.md.
+
 <!-- claude --resume e2e920cd-3c49-4a35-af92-9290ca3b8a44 -->
 
 ## Investigate processes, 13 Dec 2026
