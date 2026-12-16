@@ -59,9 +59,19 @@ On the Redmi, Gmail, Contacts, Maps, Drive, Meet, Photos, YouTube, YouTube Music
 
 The existing scripts can use SSH over Tailscale instead of USB. This does not
 require wireless debugging. Use `~/code/infra/termux/setup-termux.sh` to configure the supervised `tailnet-sshd` service.
-On Xiaomi, set Termux Power to **No restrictions**, enable **Background autostart** for Termux and Termux:Boot, and lock Termux in Recents (LockScreenClean otherwise killed it).
+On Xiaomi, set **No restrictions** / battery exemption and **Background autostart** for Termux, Termux:Boot and Tailscale; lock Termux in Recents (LockScreenClean otherwise killed it).
+After reboot, enter the PIN once and allow time for delayed boot broadcasts (Termux:Boot took about a minute on 15 Dec 2026). Tailscale must also reconnect. Enable **Always-on VPN** for Tailscale, leaving **Block connections without VPN** off. HyperOS did not expose the always-on toggle; the stored preference was set via authorized USB ADB on graphene:
+
+```sh
+adb shell cmd appops set com.tailscale.ipn 10008 allow # Xiaomi autostart
+adb shell dumpsys deviceidle whitelist +com.tailscale.ipn
+adb shell settings put secure always_on_vpn_app com.tailscale.ipn
+adb shell settings put secure always_on_vpn_lockdown 0
+```
+
+Verified after a second reboot on 15 Dec 2026: Tailscale always-on activated at unlock, Termux:Boot received its boot broadcast 42 seconds later, and SSH listened after 48 seconds. Plutonium connected successfully without opening either app. Before the first PIN unlock, SSH is unavailable. Verify from either laptop with `ssh termux-phone 'uptime'`; if it fails, check Tailscale first.
 Add a Termux:Widget home-screen shortcut for `SSH toggle` (created by setup); it starts/stops SSH and preserves the choice across reboots.
-No permanent wake lock. If SSH is unreachable despite being enabled, open Termux and run `~/.termux/boot/start-sshd`.
+No permanent wake lock. The supervised service automatically restarts after repeated invalid-socket errors. If SSH is unreachable despite being enabled, open Termux and run `~/.termux/boot/start-sshd`; if the service is already running, use `sv restart "$PREFIX/var/service/tailnet-sshd"`. Do not run bare `sshd`.
 See [Termux setup and experiments](https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4). Configure the phone's SSH alias (for example
 `termux-phone`) in `~/.ssh/config` with the correct Tailscale address,
 username, port, key and strict host verification. On the phone, display its
