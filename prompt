@@ -39,7 +39,6 @@ class Entry:
     source: Path
     content: str
     search: str
-    picker_label: str | None = None  # Keep the CLI and usage log label stable.
 
     def record(self, include_content: bool = True) -> dict[str, str]:
         result = {"label": self.label, "kind": self.kind, "source": str(self.source)}
@@ -96,16 +95,12 @@ def prompt_entries(path: Path, allow_plain_body: bool = False) -> list[Entry]:
     if sections:
         return [
             Entry(
-                f"{title} › {heading}{suffix}",
+                f"{title} › {heading}"
+                + (f": {label_description(preview)}" if path.stem == "fragments" else suffix),
                 "prompt",
                 path,
                 content,
                 f"{path.stem} {title} {heading}",
-                picker_label=(
-                    f"{title} › {heading}: {label_description(preview)}"
-                    if path.stem == "fragments"
-                    else None
-                ),
             )
             for heading, content, preview in sections
         ]
@@ -180,7 +175,7 @@ def choose(entries: list[Entry]) -> Entry | None:
         raise RuntimeError(
             "rofi is required for interactive selection; pass FILTER for terminal use"
         )
-    labels = [entry.picker_label or entry.label for entry in entries]
+    labels = [entry.label for entry in entries]
     result = subprocess.run(
         ["rofi", "-dmenu", "-i", "-p", "Prompt"],
         input="\n".join(labels) + "\n",

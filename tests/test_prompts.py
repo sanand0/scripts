@@ -78,7 +78,7 @@ def test_json_output_includes_selection_metadata(prompt_home: Path) -> None:
     assert json.loads(result.stdout) == {
         "content": "Explain this code.",
         "kind": "prompt",
-        "label": "Fragments › Explain code: Snippets I use together",
+        "label": "Fragments › Explain code: A short explanation.",
         "source": str(prompt_home / "code/blog/pages/prompts/fragments.md"),
     }
 
@@ -99,8 +99,8 @@ def test_list_jsonl_streams_machine_readable_index(prompt_home: Path) -> None:
     assert result.returncode == 0, result.stderr
     rows = [json.loads(line) for line in result.stdout.splitlines()]
     assert [row["label"] for row in rows] == [
-        "Fragments › Explain code: Snippets I use together",
-        "Fragments › Review code: Snippets I use together",
+        "Fragments › Explain code: A short explanation.",
+        "Fragments › Review code: Review this code. Include performance and re...",
         "Git commit: Write a commit message",
         'Skill › code: Use <simple> & "clear" code',
     ]
@@ -117,12 +117,12 @@ def test_list_jsonl_streams_machine_readable_index(prompt_home: Path) -> None:
         (
             "Fragments › Explain code: A short explanation.",
             "Explain this code.",
-            "Fragments › Explain code: Snippets I use together",
+            "Fragments › Explain code: A short explanation.",
         ),
         (
             "Fragments › Review code: Review this code. Include performance and re...",
             "Review this code.\nInclude performance and readability.",
-            "Fragments › Review code: Snippets I use together",
+            "Fragments › Review code: Review this code. Include performance and re...",
         ),
     ],
 )

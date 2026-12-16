@@ -1,5 +1,12 @@
 # Prompt
 
+## Show fragment snippet in prompt script, 16 Dec 2026
+
+<!-- Show fragment snippet in prompt script: https://chatgpt.com/c/6b2269e2-2a4c-83ec-885b-c2b984f756cf -->
+
+On @LocalMCP2 in ~/code/scripts/ modify `prompt` so that for fragments, it doesn't show "Snippets I use ..." but instead shows the first few words of the prompt - like the other prompts.
+The rofi prompt picker already done this. Make sure it is not disrupted, and if it can be done by re-using code (and reducing overall code size), that's great, do that.
+
 ## Show fragment snippet, 23 Nov 2026
 
 <!--
