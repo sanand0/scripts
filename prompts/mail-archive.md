@@ -1,5 +1,16 @@
 # mail-archive
 
+## Apply by default, 17 Dec 2026
+
+<!--
+cd ~/code/scripts
+agy --model
+-->
+
+Modify mail-archive minimally to apply by default. Replace `--aply` with the `--dry-run` option. Update tests as required. Test.
+
+<!-- agy --conversation=ff4d3ef8-17bc-4ba3-9d81-a2527c8d4e83 -->
+
 ## Update archive with other bills, 06 Dec 2026
 
 <!-- ChatGPT: https://chatgpt.com/c/6b155690-4db8-83ec-bd8a-27a57cd78069 -->

@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyyaml>=6", "pypdf[crypto]>=5", "pyzipper>=0.3.6"]
 # ///
-"""File selected Gmail records as readable canonical documents. Dry run by default."""
+"""File selected Gmail records as readable canonical documents. Applies by default."""
 import argparse
 import concurrent.futures
 import base64
@@ -1202,8 +1202,8 @@ def main():
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--account", action="append")
     parser.add_argument("--mail-index", type=Path, nargs="?", const=Path("."), help="backfill indexed MBOXes; defaults to configured mail_dir/mail-index.sqlite")
-    parser.add_argument("--label-backfill", action="store_true", help="label previously verified Gmail documents; --all also scans unmatched live mail, --apply adds the label only")
-    parser.add_argument("--completeness", action="store_true", help="check expected issuer periods; --apply updates retrieval queue")
+    parser.add_argument("--label-backfill", action="store_true", help="label previously verified Gmail documents; --all also scans unmatched live mail (adds the label only)")
+    parser.add_argument("--completeness", action="store_true", help="check expected issuer periods and update retrieval queue")
     parser.add_argument("--queue", action="store_true", help="list open retrieval items; --all includes resolved")
     parser.add_argument("--resolve", metavar="KEY", help="mark a queue item resolved")
     parser.add_argument("--reopen", metavar="KEY", help="reopen a queue item")
@@ -1214,17 +1214,18 @@ def main():
     parser.add_argument("--rule", action="append")
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--passwords-only", action="store_true", help="report encrypted documents in matching mail without filing or mail actions")
-    parser.add_argument("--archived-passwords", action="store_true", help="inspect existing PDFs and ZIPs; --apply replaces encrypted files with verified readable copies")
+    parser.add_argument("--archived-passwords", action="store_true", help="inspect existing PDFs and ZIPs and replace encrypted files with verified readable copies")
     parser.add_argument("--format", choices=["text", "jsonl"], default="text", help="human-readable text or machine-readable JSONL")
     parser.add_argument("--quiet", action="store_true", help="only print aggregate counts and warnings; details in private run log")
-    parser.add_argument("--apply", action="store_true", help="write files and manifest")
+    parser.add_argument("--dry-run", action="store_true", help="preview without writing files, manifest, or Gmail changes")
     parser.add_argument("--mail-actions", action="store_true", help="also execute configured inbox actions")
     parser.add_argument("--allow-trash", action="store_true", help="allow explicit reversible Trash rules")
     a = parser.parse_args()
-    if a.passwords_only and (a.apply or a.archived_passwords) or a.archived_passwords and a.mail_actions:
+    if a.passwords_only and (a.archived_passwords or a.mail_actions) or a.archived_passwords and a.mail_actions:
         parser.error("passwords-only is read-only; archived-passwords does not modify mail")
-    if a.mail_actions and not a.apply or a.allow_trash and not a.mail_actions:
-        parser.error("mail actions require --apply; trash additionally requires --mail-actions")
+    if a.mail_actions and a.dry_run or a.allow_trash and not a.mail_actions:
+        parser.error("mail actions cannot be used with --dry-run; trash additionally requires --mail-actions")
+    a.apply = not a.dry_run and not a.passwords_only
     if a.days < 1 or a.jobs < 1 or a.limit is not None and a.limit < 1:
         parser.error("days and limit must be positive")
     started = time.monotonic()
@@ -1457,7 +1458,11 @@ def main():
     return int(bool(failures or evidence_result))
 
 if __name__ == "__main__":
-    if sys.platform != "win32" and any(arg in sys.argv for arg in ("--apply", "--refresh", "--resolve", "--reopen")):
+    args = sys.argv[1:]
+    if sys.platform != "win32" and not any(x in args for x in ("-h", "--help")) and (
+        any(x in args for x in ("--refresh", "--resolve", "--reopen"))
+        or not any(x in args for x in ("--dry-run", "--passwords-only", "--queue"))
+    ):
         import fcntl
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (STATE / "run.lock").open("a") as lock:

@@ -116,8 +116,8 @@ Here are the setup details for my laptops.
   - Phone records are observations, not user-authored claims. Inspect `context.py status` and the manifest/locator for freshness and coverage. File modification time is not download time, reading position is not completion, and app foreground time is not battery use. Missing exports or permissions are not evidence of zero activity. For totals, query the structured metrics in `items.extra` or the original archive rather than summing search hits.
   - The index checks each manifest-selected snapshot's SHA-256 and excludes inaccessible or invalid snapshots. Music telemetry may use the derived usage index when the original journal is unreadable; verify its event ID against the original journal where possible.
 - [mail-archive](mail-archive) files selected Gmail documents using private YAML rules in `~/Dropbox/scripts/mail-archive.yaml`. Copy [the example](mail-archive.yaml.example).
-  - `mail-archive` previews the last 14 days; `mail-archive --apply --mail-actions` saves, adds the `mail-archived`; add `--allow-trash` only for explicit Trash rules. `--all` backfills matched emails.
-  - `mail-archive --mail-index --all --rule "rule name"` previews indexed MBOX attachments using the same filing rules
+  - `mail-archive` saves the last 14 days; add `--mail-actions` to also add `mail-archived` and apply inbox actions (`--allow-trash` for Trash rules). `--dry-run` previews without writing; `--all` backfills matched emails.
+  - `mail-archive --mail-index --all --rule "rule name"` files indexed MBOX attachments using the same filing rules (`--dry-run` previews)
   - `mail-archive --completeness` checks what's missing. `mail-archive --queue` lists outstanding notices and gaps (JSONL includes Gmail links).
   - `mail-archive --passwords-only --all` lists encrypted PDFs/ZIPs in matching emails; `mail-archive --archived-passwords` scans existing archive PDFs and ZIPs (no Gmail access).
 - [memory.py](memory.py) maintains evidence for editable Markdown memory. Validates claims and routes; never overwrites memory files. See weekly prompt: `~/code/blog/pages/prompts/memory.md`.

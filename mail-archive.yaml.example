@@ -110,7 +110,7 @@ archive_rules:
 #       # attachments (default), email (complete EML), discard (no file).
 #     action: keep
 #       # keep, archive (remove Inbox label), review, skip, trash.
-#       # Mail actions need --apply --mail-actions; trash also needs --allow-trash.
+#       # Mail actions need --mail-actions (without --dry-run); trash also needs --allow-trash.
 #       # Verified files receive the mail-archived label independently of action.
 #     destination: Folder/{year}
 #       # Relative to root; supports templates.

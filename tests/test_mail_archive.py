@@ -463,6 +463,72 @@ rules:
         self.assertEqual(g.action("id", "archive", ["INBOX"]), "archived")
         self.assertEqual(g.action("id", "archive", ["TRASH"]), "unchanged")
 
+    def test_cli_applies_by_default_and_supports_dry_run(self):
+        import sqlite3
+        import sys
+        import yaml
+        from contextlib import redirect_stdout, redirect_stderr
+        from unittest.mock import patch
+
+        archive = self.root / "mail"
+        archive.mkdir()
+        index = archive / "index.sqlite"
+        raw = message(pdf("secret"))
+        (archive / "test.mbox").write_bytes(raw)
+        with sqlite3.connect(index) as db:
+            db.execute("CREATE TABLE sources(id,path,status)")
+            db.execute("INSERT INTO sources VALUES(1,'test.mbox','complete')")
+            db.execute("CREATE TABLE messages(id,source_id,date_utc,sender,subject,byte_offset,byte_length)")
+            db.execute("INSERT INTO messages VALUES(1,1,'2026-11-26','test@example.com','Payslip for period 202611',0,?)", (len(raw),))
+        root_dir = self.root / "out"
+        root_dir.mkdir()
+        cfg_file = self.root / "rules.yaml"
+        cfg = dict(root=str(root_dir), accounts={"a@example.com": dict(config_dir="a", archives=["test.mbox"], rules=[dict(self.rule, name="test", password="secret")])})
+        cfg_file.write_text(yaml.safe_dump(cfg))
+
+        def run_cli(*cli_args):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(m, "STATE", self.root / "state"), patch.object(sys, "argv", ["mail-archive", "--config", str(cfg_file), *cli_args]), redirect_stdout(out), redirect_stderr(err):
+                return m.main(), out.getvalue(), err.getvalue()
+
+        with self.assertRaises(SystemExit) as exc:
+            run_cli("--apply")
+        self.assertEqual(exc.exception.code, 2)
+        with self.assertRaises(SystemExit) as exc:
+            run_cli("--mail-actions", "--dry-run")
+        self.assertEqual(exc.exception.code, 2)
+        with self.assertRaises(SystemExit) as exc:
+            run_cli("--passwords-only", "--mail-actions")
+        self.assertEqual(exc.exception.code, 2)
+
+        code, out, _ = run_cli("--mail-index", str(index), "--all", "--passwords-only", "--format", "jsonl")
+        self.assertEqual(code, 0)
+        self.assertIn("password_valid", out)
+        self.assertFalse((root_dir / "Payslips").exists())
+
+        code, out, _ = run_cli("--mail-index", str(index), "--all", "--dry-run", "--format", "jsonl")
+        self.assertEqual(code, 0)
+        self.assertIn("would_save", out)
+        self.assertFalse((root_dir / "Payslips").exists())
+
+        code, out, _ = run_cli("--mail-index", str(index), "--all", "--format", "jsonl")
+        self.assertEqual(code, 0)
+        self.assertIn('"status": "saved"', out)
+        self.assertTrue((root_dir / "Payslips/2026-11.pdf").is_file())
+
+        encrypted = root_dir / "Payslips/2026-11.pdf"
+        encrypted.write_bytes(pdf("secret"))
+        cfg["archive_rules"] = [dict(name="manual", archive_match=r"^Payslips/.*\.pdf$", password="secret")]
+        cfg_file.write_text(yaml.safe_dump(cfg))
+        code, out, _ = run_cli("--archived-passwords", "--dry-run", "--format", "jsonl")
+        self.assertEqual(code, 0)
+        self.assertIn("password_valid", out)
+        self.assertTrue(PdfReader(encrypted).is_encrypted)
+        code, out, _ = run_cli("--archived-passwords", "--format", "jsonl")
+        self.assertEqual(code, 0)
+        self.assertIn("decrypted", out)
+        self.assertFalse(PdfReader(encrypted).is_encrypted)
+
 if __name__ == "__main__":
     unittest.main()
 
