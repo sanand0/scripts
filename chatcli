@@ -6,7 +6,7 @@
 """Open ChatGPT in a CDP browser, prepare a prompt, and optionally submit it.
 
 Examples:
-  chatcli --dry-run --model gpt-5 "Summarize this"
+  chatcli --dry-run --model gpt-6-thinking --reasoning High "Summarize this"
   chatcli --inspect --connector-query drive --format json | jaq .
   chatcli --file report.pdf --project "Transcripts" "Analyze this file"
   cat prompt.md | chatcli --connector "Google Drive" --format json | jaq .
@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -34,51 +35,75 @@ app = typer.Typer(add_completion=False, help=__doc__)
 
 CDP_URL = "http://localhost:9222"
 CHATGPT_URL = "https://chatgpt.com/"
+# Selectors: current ChatGPT markup first (Dec 2026), older markup after as fallbacks.
 PROMPT_SELECTORS = [
+    'form[data-chatgpt-composer] [contenteditable="true"]',
+    '[contenteditable="true"][role="textbox"][aria-label*="ChatGPT"]',
     "#prompt-textarea",
     '[contenteditable="true"][role="textbox"][aria-label*="Chat"]',
-    'textarea[aria-label*="Chat"]',
-    'textarea[placeholder*="Ask"]',
+    # Not the pre-hydration placeholder (#pending-home-input), which is replaced as the app loads.
+    'textarea[aria-label*="Chat"]:not([id^="pending"])',
+    'textarea[placeholder*="Ask"]:not([id^="pending"])',
 ]
 SEND_SELECTORS = [
+    'form[data-chatgpt-composer] button[type="submit"][aria-label="Send"]',
     '[data-testid="send-button"]',
     "#composer-submit-button",
     'button[aria-label="Send prompt"]',
     'button[aria-label*="Send"]',
 ]
-COPY_SELECTORS = [
-    '[data-testid*="copy"]',
-    'button[aria-label="Copy"]',
-    'button[aria-label*="Copy"]',
+MODEL_BUTTON_SELECTORS = [
+    'button[aria-label="Select ChatGPT model"]',
+    "button[data-selected-reasoning-effort]",
+    "[data-composer-model-picker] button",
 ]
+# The reply to `prompt`: the first final response (or legacy assistant message) after the newest user message that
+# contains it, once ChatGPT has finished writing. Marks its Copy button for a trusted Playwright click.
 ASSISTANT_COPY_TARGET_JS = """({prompt}) => {
   const clean = text => (text || "").replace(/\\s+/g, " ").trim();
-  const target = clean(prompt);
+  const target = clean(prompt).slice(0, 300);
   document.querySelectorAll('[data-chatgpt-save-copy-target]').forEach(el =>
     el.removeAttribute('data-chatgpt-save-copy-target')
   );
-  const turns = [...document.querySelectorAll('[data-testid^="conversation-turn-"]')];
-  const userIndex = turns.findLastIndex(turn =>
-    turn.querySelector('[data-message-author-role="user"]') && clean(turn.innerText || turn.textContent).includes(target)
-  );
-  if (userIndex < 0) return false;
-  const root = turns.slice(userIndex + 1).find(turn => turn.querySelector('[data-message-author-role="assistant"]'));
-  if (!root) return false;
-  if (!(root.innerText || root.textContent || "").trim()) return false;
+  const visible = el => !el.closest('[hidden], [aria-hidden="true"]') && el.getClientRects().length;
+  if ([...document.querySelectorAll('[data-testid="stop-button"], button[aria-label="Stop"], button[aria-label="Stop streaming"], [data-is-streaming="true"]')].some(visible)) return false;
+  const users = [...document.querySelectorAll('[data-user-message-bubble], [data-message-author-role="user"]')];
+  const user = users.findLast(el => clean(el.innerText || el.textContent).includes(target));
+  if (!user) return false;
+  const reply = [...document.querySelectorAll('[data-final-response], [data-message-author-role="assistant"]')]
+    .find(el => user.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  if (!reply) return false;
+  const state = reply.closest('[data-talvt-turn-state]')?.getAttribute('data-talvt-turn-state');
+  if (state && state !== 'complete') return false;
+  const body = reply.querySelector('[data-response-body], [data-markdown-copy="contents"]') || reply;
+  const text = body.innerText || body.textContent || "";
+  if (!text.trim()) return false;
+  const turn = reply.closest('[data-turn-key], [data-testid^="conversation-turn-"]') || reply.parentElement;
   for (const selector of [
     'button[data-testid="copy-turn-action-button"][aria-label*="Copy response" i]',
     'button[aria-label*="Copy response" i]',
-    'button[data-testid="copy-turn-action-button"]',
+    'button[aria-label="Copy"]',
+    'button[data-testid="copy-turn-action-button"]:not([aria-label*="message" i])',
   ]) {
-    const button = root.querySelector(selector);
-    if (button && !button.disabled) {
+    const button = [...turn.querySelectorAll(selector)].find(b => !b.disabled && user.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (button) {
       button.setAttribute('data-chatgpt-save-copy-target', 'true');
-      return {text: root.innerText || root.textContent || ""};
+      return {text};
     }
   }
   return false;
 }"""
+# GET a ChatGPT API path with the session's bearer token. The token stays in the page.
+API_JSON_JS = """async (path) => {
+  const session = await (await fetch('/api/auth/session', {credentials: 'same-origin'})).json();
+  const headers = session?.accessToken ? {Authorization: `Bearer ${session.accessToken}`} : {};
+  const response = await fetch(path, {credentials: 'same-origin', headers});
+  if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+  return response.json();
+}"""
+RESPONSE_TIMEOUT_MS = 30 * 60 * 1000  # Thinking replies can take many minutes
 FILE_INPUT_SELECTORS = [
+    'input[type="file"][aria-label="Attach files"]',
     'input#upload-files[type="file"]',
     'input[type="file"]:not([accept*="image"])',
 ]
@@ -185,14 +210,16 @@ def describe() -> dict[str, Any]:
         "input": {
             "prompt": "Arguments are joined with spaces. If omitted, stdin is used.",
             "files": "Repeat --file for attachments. Paths are validated before browser automation.",
-            "model": "Passed in the ChatGPT new-chat URL query.",
+            "model": "Model slug passed in the new-chat URL query, e.g. gpt-6-thinking. --inspect lists slugs.",
+            "project": "Project name (exact, or a unique substring). Opens the project's page, so the chat is created in it.",
+            "reasoning": "Label on the model menu's power slider for the chosen model, e.g. Instant, Medium, High.",
             "temporary": "Open a temporary ChatGPT chat.",
             "connector": "Repeat --connector to select @ mentions from the composer suggestion UI.",
             "pick": "Repeat --pick to click visible UI text after the page loads.",
             "save": "Optional target file or directory. Bare --save writes a timestamped file in the current directory.",
         },
         "examples": [
-            'chatcli --dry-run --model gpt-5 "Summarize this"',
+            'chatcli --dry-run --model gpt-6-thinking --reasoning High "Summarize this"',
             'chatcli --save "Summarize this"',
             "chatcli --inspect --connector-query drive --format json | jaq .",
             'chatcli --file report.pdf --project "Transcripts" "Analyze this file"',
@@ -204,8 +231,9 @@ def describe() -> dict[str, Any]:
 async def new_page(browser: Browser) -> Page:
     if not browser.contexts:
         raise RuntimeError("No CDP browser context found. Start Chrome/Edge with remote debugging on port 9222.")
-    page = await browser.contexts[0].new_page()
-    await page.bring_to_front()
+    # A stalled tab (seen intermittently while other tabs close) should fail clearly rather than hang.
+    page = await asyncio.wait_for(browser.contexts[0].new_page(), 30)
+    await asyncio.wait_for(page.bring_to_front(), 30)
     return page
 
 
@@ -216,68 +244,149 @@ async def cdp_target_id(page: Page) -> str:
 
 
 async def visible_first(page: Page, selectors: list[str], name: str, timeout: int = 15000) -> Locator:
-    errors = []
+    # One combined wait, so stale fallbacks don't cost a timeout each. Prefer the earliest selector that matches.
+    combined = page.locator(", ".join(selectors)).filter(visible=True).first
+    try:
+        await combined.wait_for(state="visible", timeout=timeout)
+    except PlaywrightTimeoutError:
+        raise RuntimeError(f"could not find {name}; tried: {', '.join(selectors)}") from None
     for selector in selectors:
-        locator = page.locator(selector).first
-        try:
-            await locator.wait_for(state="visible", timeout=timeout)
+        locator = page.locator(selector).filter(visible=True).first
+        if await locator.count():
             return locator
-        except PlaywrightTimeoutError:
-            errors.append(selector)
-    raise RuntimeError(f"could not find {name}; tried: {', '.join(errors)}")
+    return combined
+
+
+async def api_json(page: Page, path: str) -> Any:
+    return await page.evaluate(API_JSON_JS, path)
+
+
+async def list_projects(page: Page) -> list[dict[str, str]]:
+    """Projects as {name, url}, from the same API the sidebar uses."""
+    projects, cursor = [], None
+    for _ in range(20):
+        query = "conversations_per_gizmo=0" + (f"&cursor={cursor}" if cursor else "")
+        data = await api_json(page, f"/backend-api/gizmos/snorlax/sidebar?{query}")
+        for item in data.get("items") or []:
+            gizmo = (item.get("gizmo") or {}).get("gizmo") or {}
+            name = (gizmo.get("display") or {}).get("name")
+            if name and gizmo.get("short_url"):
+                projects.append({"name": name, "url": f"{CHATGPT_URL}g/{gizmo['short_url']}/project"})
+        cursor = data.get("cursor")
+        if not cursor:
+            break
+    return projects
+
+
+async def list_models(page: Page) -> list[dict[str, Any]]:
+    data = await api_json(page, "/backend-api/models")
+    models = data.get("models") or []
+    return [
+        {
+            "slug": model.get("slug"),
+            "title": model.get("title"),
+            "reasoning": model.get("reasoning_type"),
+            "efforts": [effort.get("short_label") for effort in model.get("thinking_efforts") or []],
+        }
+        for model in (models if isinstance(models, list) else models.values())
+    ]
+
+
+async def composer_model(page: Page) -> dict[str, str]:
+    """What the next message will use, e.g. {"label": "Instant", "effort": "none"}."""
+    return await page.evaluate(
+        """(selectors) => {
+          const button = selectors.map(s => document.querySelector(s)).find(Boolean);
+          return button ? {label: (button.innerText || "").trim(), effort: button.getAttribute("data-selected-reasoning-effort") || ""} : {};
+        }""",
+        MODEL_BUTTON_SELECTORS,
+    )
 
 
 async def click_text(page: Page, text: str, label: str, exact: bool = True, timeout: int = 5000) -> None:
-    candidates: list[Locator] = []
-    for scope in UI_TEXT_SCOPES:
-        candidates.append(page.locator(scope).get_by_text(text, exact=exact).first)
+    candidates: list[Locator] = [page.locator(scope).get_by_text(text, exact=exact) for scope in UI_TEXT_SCOPES]
     candidates.extend(
         [
-            page.get_by_role("button", name=text, exact=exact).first,
-            page.get_by_role("link", name=text, exact=exact).first,
-            page.get_by_role("option", name=text, exact=exact).first,
-            page.get_by_label(text, exact=exact).first,
+            page.get_by_role("button", name=text, exact=exact),
+            page.get_by_role("link", name=text, exact=exact),
+            page.get_by_role("option", name=text, exact=exact),
+            page.get_by_label(text, exact=exact),
         ]
     )
-    for candidate in candidates:
-        try:
-            await candidate.click(timeout=timeout)
-            return
-        except PlaywrightTimeoutError:
-            continue
-    raise RuntimeError(f"could not click {label}: {text!r}")
-
-
-async def select_project(page: Page, project: str, settle_ms: int) -> None:
-    await click_text(page, project, "project")
-    await page.wait_for_timeout(settle_ms)
+    candidates = [candidate.filter(visible=True) for candidate in candidates]
+    # One combined wait, so missing candidates don't cost a timeout each. Then click the earliest kind that matches.
+    combined = candidates[0]
+    for candidate in candidates[1:]:
+        combined = combined.or_(candidate)
     try:
-        await page.get_by_role("link", name="New chat", exact=True).first.click(timeout=3000)
-        await page.wait_for_timeout(settle_ms)
+        await combined.first.wait_for(state="visible", timeout=timeout)
     except PlaywrightTimeoutError:
-        pass
+        raise RuntimeError(f"could not click {label}: {text!r}") from None
+    for candidate in candidates:
+        if await candidate.count():
+            await candidate.first.click(timeout=timeout)
+            return
+    await combined.first.click(timeout=timeout)
 
 
-async def select_reasoning(page: Page, reasoning: str, settle_ms: int) -> None:
-    opened = False
-    for current in ["Auto", "Low", "Medium", "High"]:
-        for candidate in [
-            page.get_by_role("button", name=current, exact=True).first,
-            page.locator("button").filter(has_text=current).first,
-        ]:
-            try:
-                await candidate.click(timeout=1500)
-                opened = True
-                break
-            except PlaywrightTimeoutError:
-                continue
-        if opened:
+def match_project(projects: list[dict[str, str]], name: str) -> dict[str, str]:
+    """Exact (case-insensitive) name, else the only project whose name contains it."""
+    wanted = name.casefold()
+    exact = [p for p in projects if p["name"].casefold() == wanted]
+    partial = [p for p in projects if wanted in p["name"].casefold()]
+    if exact or len(partial) == 1:
+        return (exact or partial)[0]
+    names = ", ".join(p["name"] for p in (partial or projects)) or "none"
+    raise RuntimeError(f"project {name!r} {'is ambiguous' if partial else 'not found'}; projects: {names}")
+
+
+async def select_project(page: Page, project: str, model: str | None, settle_ms: int) -> None:
+    """Open the project's page, whose composer starts a new chat in it."""
+    url = match_project(await list_projects(page), project)["url"]
+    await page.goto(url + (f"?{urlencode({'model': model})}" if model else ""), wait_until="domcontentloaded", timeout=60000)
+    await page.wait_for_timeout(settle_ms)
+
+
+SLIDER_RE = re.compile(r"^(.+?), (\d+) of (\d+)\.?$", re.M)
+
+
+async def select_reasoning(page: Page, reasoning: str, settle_ms: int) -> str:
+    """Set the model menu's power slider (e.g. Instant, Medium, High) to the step labelled `reasoning`."""
+    await (await visible_first(page, MODEL_BUTTON_SELECTORS, "model menu")).click()
+    slider = page.locator("[data-reasoning-slider]").first
+    try:
+        await slider.wait_for(timeout=5000)
+    except PlaywrightTimeoutError:
+        await page.keyboard.press("Escape")
+        raise RuntimeError("model menu has no reasoning slider for this model") from None
+    await slider.focus()
+
+    async def step() -> tuple[str, int, int]:
+        match = SLIDER_RE.search(await page.locator('[role="menu"]').first.inner_text())
+        if not match:
+            raise RuntimeError("could not read the reasoning slider")
+        return match[1], int(match[2]), int(match[3])
+
+    label, position, total = await step()
+    for _ in range(position - 1):
+        await page.keyboard.press("ArrowLeft")
+    seen = []
+    for index in range(total):
+        await page.wait_for_timeout(150)
+        label, _, _ = await step()
+        seen.append(label)
+        if label.casefold() == reasoning.casefold():
             break
-    if not opened:
-        raise RuntimeError("could not find reasoning selector")
+        if index < total - 1:
+            await page.keyboard.press("ArrowRight")
+    if label.casefold() != reasoning.casefold():
+        for _ in range(total - position):  # put it back where it was
+            await page.keyboard.press("ArrowLeft")
+    await page.keyboard.press("Escape")
     await page.wait_for_timeout(settle_ms)
-    await click_text(page, reasoning, "reasoning")
-    await page.wait_for_timeout(settle_ms)
+    if label.casefold() != reasoning.casefold():
+        raise RuntimeError(f"reasoning {reasoning!r} not available; this model offers: {', '.join(seen)}")
+    return label
 
 
 async def attach_files(page: Page, files: list[Path], settle_ms: int) -> None:
@@ -303,16 +412,26 @@ async def fill_prompt(page: Page, text: str) -> Locator:
 
 
 async def add_connector(page: Page, box: Locator, connector: str, settle_ms: int) -> None:
+    """Mention a connector/plugin. Never presses Enter: in the composer that sends the message."""
     await box.click()
-    await page.keyboard.type(f"@{connector}")
-    await page.wait_for_timeout(settle_ms)
-    try:
-        await click_text(page, connector, "connector", exact=False, timeout=3000)
-    except RuntimeError:
-        await page.keyboard.press("Enter")
-    await page.wait_for_timeout(settle_ms)
     await page.keyboard.press("End")
-    await page.keyboard.press("Enter")
+    # The suggestion list closes at a space, so type only the first word and match the full name.
+    query = f"@{connector.split()[0]}"
+    if (await box.inner_text()).strip():
+        query = " " + query  # a mention starts after whitespace
+    await page.keyboard.type(query)
+    await page.wait_for_timeout(settle_ms)
+    items = page.locator("button[data-list-navigation-item]")
+    names = [(await items.nth(i).inner_text()).split("\n")[0].strip() for i in range(await items.count())]
+    wanted = connector.casefold()
+    index = next((i for i, n in enumerate(names) if n.casefold() == wanted), None)
+    index = index if index is not None else next((i for i, n in enumerate(names) if n.casefold().startswith(wanted)), None)
+    if index is None:
+        for _ in query:
+            await page.keyboard.press("Backspace")
+        raise RuntimeError(f"connector {connector!r} not in suggestions: {', '.join(names) or 'none'}")
+    await items.nth(index).click()
+    await page.wait_for_timeout(settle_ms)
 
 
 async def submit_prompt(page: Page) -> None:
@@ -321,11 +440,14 @@ async def submit_prompt(page: Page) -> None:
 
 
 def text_matches_response(response: str, assistant_text: str) -> bool:
-    response_text = clean_label(response)
-    target = clean_label(assistant_text)
-    if not response_text or not target:
+    """Does the copied Markdown match the visible reply? Compare words, so Markdown syntax (>, **, #) doesn't count."""
+    words = lambda text: re.findall(r"\w+", re.sub(r"\]\([^)]*\)", "]", text).casefold())  # drop link targets
+    copied, visible = words(response), words(assistant_text)
+    if not copied or not visible:
         return False
-    return target in response_text or response_text in target or target[:80] in response_text
+    head = min(len(visible), 40)
+    joined = " ".join(copied)
+    return copied[:head] == visible[:head] or " ".join(visible[:head]) in joined
 
 
 async def clipboard_text(page: Page) -> str:
@@ -339,7 +461,8 @@ async def response_copy_target(page: Page, prompt: str) -> dict[str, str]:
     handle = await page.wait_for_function(
         ASSISTANT_COPY_TARGET_JS,
         arg={"prompt": prompt},
-        timeout=180000,
+        timeout=RESPONSE_TIMEOUT_MS,
+        polling=500,
     )
     return await handle.json_value()
 
@@ -385,26 +508,13 @@ async def copy_response_markdown(page: Page, prompt: str) -> str:
 async def conversation_link(page: Page, temporary: bool = False) -> str:
     if temporary:
         return page.url
+    # A new chat's URL starts as /c/local-chatgpt:… until the server assigns its ID.
     await page.wait_for_function(
-        """() => {
-          const canonical = document.querySelector('link[rel="canonical"]')?.href || "";
-          const links = [...document.querySelectorAll('nav[aria-label="Chat history"] a[href*="/c/"]')];
-          return location.href.includes("/c/") || canonical.includes("/c/") || links.length > 0;
-        }
-        """,
-        timeout=30000,
+        """() => /\\/c\\/[0-9a-f]{8}-[0-9a-f-]{27}/i.test(location.href)""",
+        timeout=60000,
+        polling=500,
     )
-    return await page.evaluate(
-        """() => {
-          const canonical = document.querySelector('link[rel="canonical"]')?.href || "";
-          if (canonical.includes("/c/")) return canonical;
-          if (location.href.includes("/c/")) return location.href;
-          const title = document.title.trim();
-          const links = [...document.querySelectorAll('nav[aria-label="Chat history"] a[href*="/c/"]')];
-          const recent = links.filter(link => !(link.getAttribute("aria-label") || "").includes("pinned conversation"));
-          return (recent.find(link => link.innerText.trim() === title) || recent[0] || links[0]).href;
-        }"""
-    )
+    return page.url
 
 
 async def inspect_snapshot(page: Page) -> dict[str, Any]:
@@ -430,32 +540,22 @@ async def inspect_snapshot(page: Page) -> dict[str, Any]:
           }));
           const sidebar = rows('nav[aria-label="Chat history"] a, nav[aria-label="Chat history"] button, nav[aria-label="Chat history"] [role="button"]');
           const controls = rows('button, a[role="button"], [role="button"], [role="option"], [role="menuitem"]');
-          const popups = rows('[role="menu"] *, [role="listbox"] *, [role="dialog"] *, [data-radix-popper-content-wrapper] *, [role="option"], [role="menuitem"]');
+          const popups = rows('[role="menu"] *, [role="listbox"] *, [role="dialog"] *, [data-radix-popper-content-wrapper] *, [role="option"], [role="menuitem"], button[data-list-navigation-item]');
           const inputs = rows('input, textarea, [contenteditable="true"]');
-          return {sidebar, controls, popups, inputs};
+          // File inputs are always hidden; list them anyway.
+          const files = [...document.querySelectorAll('input[type="file"]')].map(el => ({id: el.id, aria: attr(el, "aria-label"), accept: attr(el, "accept")}));
+          return {sidebar, controls, popups, inputs, files};
         }"""
     )
     controls = data["controls"]
     popups = data["popups"]
     inputs = data["inputs"]
     sidebar = data["sidebar"]
-    projects = unique(
-        row["text"]
-        for row in sidebar
-        if row["text"] and not row["href"] and row["text"] not in {"Projects", "Chats", "Pinned", "Recents"}
-    )
     conversations = unique(row["text"] or row["aria"] for row in sidebar if row["href"] and "/c/" in row["href"])
     buttons = unique(row["text"] or row["aria"] for row in controls if row["tag"] in {"button", "a", "div"})
-    popup_options = unique(row["text"] or row["aria"] for row in popups if row["role"] in {"option", "menuitem"} or row["text"])
-    file_inputs = [
-        {
-            "id": row["id"],
-            "testid": row["testid"],
-            "accept": row["accept"],
-        }
-        for row in inputs
-        if row["type"] == "file"
-    ]
+    # Connector suggestions are multi-line rows ("Google Drive\nDrive, Docs…"): keep the name line.
+    popup_options = unique((row["text"] or row["aria"]).split("\n")[0] for row in popups if row["role"] in {"option", "menuitem"} or row["text"])
+    file_inputs = data["files"]
     prompt_inputs = [
         {
             "tag": row["tag"],
@@ -468,7 +568,9 @@ async def inspect_snapshot(page: Page) -> dict[str, Any]:
     ]
     return {
         "url": page.url,
-        "projects": projects,
+        "projects": [project["name"] for project in await list_projects(page)],
+        "models": await list_models(page),
+        "composer_model": await composer_model(page),
         "conversations": conversations[:50],
         "buttons": buttons,
         "popup_options": popup_options,
@@ -485,6 +587,7 @@ async def inspect_chat(cdp_url: str, model: str | None, temporary: bool, connect
         eprint(f"chatcli: cdp_id={cdp_id}")
         try:
             await page.goto(chat_url(model, temporary), wait_until="domcontentloaded", timeout=60000)
+            await visible_first(page, PROMPT_SELECTORS, "prompt box", timeout=30000)  # the app has loaded
             await page.wait_for_timeout(settle_ms)
             if connector_query is not None:
                 box = await visible_first(page, PROMPT_SELECTORS, "prompt box")
@@ -519,7 +622,7 @@ async def prepare_chat(request: dict[str, Any]) -> dict[str, Any]:
             if "login" in page.url or "auth.openai.com" in page.url:
                 raise RuntimeError("ChatGPT is not authenticated in the CDP browser. Log in manually, then rerun.")
             if request["project"]:
-                await select_project(page, request["project"], request["settle_ms"])
+                await select_project(page, request["project"], request["model"], request["settle_ms"])
             for pick in request["picks"]:
                 await click_text(page, pick, "requested UI text", exact=False)
                 await page.wait_for_timeout(request["settle_ms"])
@@ -529,6 +632,7 @@ async def prepare_chat(request: dict[str, Any]) -> dict[str, Any]:
             box = await fill_prompt(page, request["prompt"])
             for connector in request["connectors"]:
                 await add_connector(page, box, connector, request["settle_ms"])
+            model_used = await composer_model(page)
             if request["submit"]:
                 await submit_prompt(page)
                 await page.wait_for_timeout(request["settle_ms"])
@@ -546,6 +650,7 @@ async def prepare_chat(request: dict[str, Any]) -> dict[str, Any]:
                 "submitted": request["submit"],
                 "files": [str(file) for file in request["files"]],
                 "model": request["model"],
+                "composer_model": model_used,
                 "temporary": request["temporary"],
                 "project": request["project"],
                 "connectors": request["connectors"],
@@ -563,13 +668,13 @@ def main(
     prompt_words: Annotated[list[str] | None, typer.Argument(help="Prompt words. If omitted, stdin is used.")] = None,
     describe_schema: Annotated[bool, typer.Option("--describe", help="Print machine-readable CLI metadata and exit.")] = False,
     file: Annotated[list[Path] | None, typer.Option("--file", "-f", help="File to attach. Repeat for multiple files.")] = None,
-    model: Annotated[str | None, typer.Option("--model", help="ChatGPT model slug/name for the new-chat URL.")] = None,
+    model: Annotated[str | None, typer.Option("--model", help="ChatGPT model slug for the new-chat URL, e.g. gpt-6-thinking (see --inspect).")] = None,
     temporary: Annotated[bool, typer.Option("--temporary", help="Open a temporary ChatGPT chat.")] = False,
     project: Annotated[str | None, typer.Option("--project", help="Visible project name to open before composing.")] = None,
     connector: Annotated[list[str] | None, typer.Option("--connector", help="Connector/app name to add via @ mention. Repeatable.")] = None,
     inspect_ui: Annotated[bool, typer.Option("--inspect", help="Inspect live ChatGPT labels and controls without submitting.")] = False,
     connector_query: Annotated[str | None, typer.Option("--connector-query", help="With --inspect, type @QUERY before collecting popup options.")] = None,
-    reasoning: Annotated[str | None, typer.Option("--reasoning", help="Reasoning effort visible in the composer, e.g. Auto, Low, Medium, High.")] = None,
+    reasoning: Annotated[str | None, typer.Option("--reasoning", help="Power level on the model menu's slider, e.g. Instant, Medium, High.")] = None,
     pick: Annotated[list[str] | None, typer.Option("--pick", help="Visible UI text to click after page load. Repeatable escape hatch.")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Validate and print the planned action without opening the browser.")] = False,
     no_submit: Annotated[bool, typer.Option("--no-submit", help="Prepare the prompt in ChatGPT but do not submit.")] = False,
@@ -592,7 +697,7 @@ def main(
                 print(compact_json(result))
             else:
                 print(f"url\t{result['url']}")
-                for key in ["projects", "buttons", "popup_options", "file_inputs", "prompt_inputs"]:
+                for key in ["projects", "composer_model", "models", "buttons", "popup_options", "file_inputs", "prompt_inputs"]:
                     print(f"{key}\t{compact_json(result[key])}")
             raise typer.Exit()
         files = validate_files(file or [])
