@@ -1215,6 +1215,8 @@ def test_tool_call_audit_logs_full_request_response_and_truncates_console(tmp_pa
     assert audit["tool"] == "read_file"
     assert audit["arguments"] == {"path": str(path), "line_count": 1}
     assert audit["response"]["structured_content"]["content"] == content
+    for key in ("arguments", "response"):
+        assert audit[f"{key}_bytes"] == len(json.dumps(audit[key], separators=(",", ":"), default=str, ensure_ascii=False).encode())
     assert audit["is_error"] is False
 
     [log_path] = (tmp_path / "logs").glob("tool-calls-????-??.jsonl")

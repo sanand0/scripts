@@ -266,6 +266,8 @@ def http_request_info() -> dict[str, Any] | None:
             "session_id": headers.get("mcp-session-id"),
             "protocol_version": headers.get("mcp-protocol-version"),
             "client_id": headers.get("x-client-id"),
+            "model": headers.get("x-model") or headers.get("openai-model"),
+            "reasoning_effort": headers.get("x-reasoning-effort"),
             "conversation_id": headers.get("x-conversation-id")
             or headers.get("openai-conversation-id"),
         }
@@ -323,6 +325,13 @@ def log_event(operation: str, **data: Any) -> dict[str, Any]:
         **({"http": http} if http else {}),
         **data,
     }
+    if operation == "tool_call":
+        for key in ("arguments", "response"):
+            event[f"{key}_bytes"] = len(json.dumps(event[key], separators=(",", ":"), default=str, ensure_ascii=False).encode())
+        with suppress(RuntimeError):
+            request_id = get_context().request_id
+            if request_id is not None:
+                event["request_id"] = str(request_id)
     append_jsonl(LOG_DIR / "events.jsonl", event)
     if operation == "request":
         write_request_log(event)
