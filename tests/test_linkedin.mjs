@@ -300,7 +300,7 @@ const mdPost={id:'urn:li:activity:123',kind:'post',url:'https://www.linkedin.com
 test('Markdown profiles and search lists have one document title, working links and readable sections',()=>{
   const profile={kind:'profile',name:'Ada Rao',headline:'Researcher',location:'Singapore',url:'https://www.linkedin.com/in/ada/',text:'Builds useful tools.',sections:{experience:'Experience\nEngineer\nExample Labs',education:'Example University'}};
   const one=render({ok:true,data:profile},'md',undefined,mdContext('profile',['ada']));
-  assert.match(one,/^# Ada Rao\n/);assert.match(one,/## About/);assert.match(one,/## Experience/);assert.match(one,/Singapore · https:\/\/www.linkedin.com\/in\/ada\//);assert.doesNotMatch(one,/```json/);
+  assert.match(one,/^# Ada Rao\n/);assert.match(one,/## About/);assert.match(one,/## Experience/);assert.match(one,/^Researcher  \nSingapore  \nhttps:\/\/www.linkedin.com\/in\/ada\/$/m);assert.doesNotMatch(one,/```json/);
   const list=render({ok:true,data:[profile,{...profile,name:'Ben | Shah',url:'https://www.linkedin.com/in/ben/'}]},'md',undefined,mdContext('people',['researchers']));
   assert.equal((list.match(/^# /gm)||[]).length,1);assert.match(list,/researchers/);assert.match(list,/Ben \\?\| Shah/);assert.match(list,/2 (?:people|results)/i);
 });
@@ -316,7 +316,7 @@ test('Markdown analytics presents labeled metrics, unknowns, percentages, zero a
   for(const value of ['Impressions','1,234','Reactions','Comments','Saves','25%','Singapore','2026'])assert.ok(one.includes(value),value);
   assert.match(one,/- Comments: 0/);assert.match(one,/- Saves: —/);assert.doesNotMatch(one,/RAW_UI|impressionCount|```json/);
   const batch=render({ok:true,data:[data,{...data,postId:'urn:li:activity:456'}]},'md',undefined,mdContext('analytics',['me']));
-  assert.equal((batch.match(/^# /gm)||[]).length,1);assert.match(batch,/2 posts/);assert.match(batch,/\|.*Impressions.*Reactions.*Comments.*Reposts/);
+  assert.equal((batch.match(/^# /gm)||[]).length,1);assert.match(batch,/2 posts/);assert.match(batch,/^\*\*Post 1\*\*  \n1,234 impressions · 12 reactions · 0 comments · 2 reposts  \nhttps:\/\/www.linkedin.com\/feed\/update\/urn:li:activity:123\/  \n9 Nov 2026/m);assert.doesNotMatch(batch,/^\|/m);
 });
 
 test('Markdown comments form a readable thread, and activity distinguishes the commenter from the post author',()=>{
@@ -350,7 +350,7 @@ test('Markdown supports invitations, history, reposts, safe table text, and fiel
   const rows=render(original,'ndjson').trim().split('\n').map(JSON.parse);assert.deepEqual(rows[0].data,mdPost);assert.equal(rows[1].type,'summary');
 });
 
-test('Markdown field selections keep IDs visible, explain missing fields and escape URLs inside tables',()=>{
+test('Markdown field selections keep IDs visible, explain missing fields and escape URLs in list rows',()=>{
   const data=[{id:'p1',kind:'profile',name:'A | [B]',url:'https://example.com/a|b',headline:'Builder'},{id:'p2',kind:'profile',name:'Other',url:'https://example.com/other'}];
   const ids=render({ok:true,data},'md','id',mdContext('people',['builders']));assert.match(ids,/p1/);assert.match(ids,/p2/);assert.doesNotMatch(ids,/Builder/);
   const absent=render({ok:true,data},'md','nonexistent',mdContext('people',['builders']));assert.match(absent,/selected fields/);assert.doesNotMatch(absent,/\|\s*\|/);
@@ -386,18 +386,21 @@ test('terminal Markdown combines counts and dates in the title and puts raw row 
   assert.match(batch,/^# Post analytics \(30d, 4 posts\)\n/);
   assert.doesNotMatch(batch,/^From 30d$|^4 posts$/m);
   const people=render({ok:true,data:[{kind:'profile',name:'First Last',headline:'Engineer at Microsoft',location:'Bengaluru',url:'https://www.linkedin.com/in/abcd'}]},'md',undefined,mdContext('people',['engineer']));
-  assert.match(people,/\| Name \| Headline \| Location \| Link \|/);
-  assert.match(people,/\| First Last \| Engineer at Microsoft \| Bengaluru \| https:\/\/www.linkedin.com\/in\/abcd \|/);
+  assert.match(people,/^\*\*First Last\*\* · Bengaluru  \nEngineer at Microsoft  \nhttps:\/\/www.linkedin.com\/in\/abcd$/m);
+  assert.doesNotMatch(people,/^[|-] /m);
+  const invites=render({ok:true,data:[{kind:'invitation',name:'Ada',headline:'Data | AI',text:'Loved your talk',premium:true,mutualConnections:3,sentAt:'2026-12-16T10:47:00Z',url:'https://www.linkedin.com/in/ada/'},{kind:'invitation',name:'Ben',sharedSchools:['IIT Madras'],mutualConnections:1,sentAt:'2026-12-15T10:47:00Z'},{kind:'invitation',id:'urn:li:fs_relInvitation:1',text:false}]},'md',undefined,mdContext('invitations'));
+  assert.match(invites,/^\*\*Ada\*\* · Premium · 3 mutual connections  \nData \| AI  \n_“Loved your talk”_  \nhttps:\/\/www.linkedin.com\/in\/ada\/  \n16 Dec 2026, .*\n\n\*\*Ben\*\* · 1 mutual connection · Same school: IIT Madras  \n15 Dec 2026/m);
+  assert.doesNotMatch(invites,/\\\||^[|-] |fs_relInvitation/m);
   assert.doesNotMatch(people,/\[First Last\]/);
   const metrics=render({ok:true,data},'md',undefined,mdContext('analytics',[mdPost.id]));
   assert.match(metrics,/- Profile views: 8\n- Followers gained: 0/);
   assert.doesNotMatch(metrics,/\| Metric \| Value \|/);
 });
 
-test('terminal Markdown keeps explicitly selected URL fields at the end of table rows',()=>{
+test('terminal Markdown keeps explicitly selected URL fields at the end of list rows',()=>{
   const output=render({ok:true,data:[{url:'https://example.com/person',name:'First Last',id:'p1'}]},'md','url,name,id',mdContext('people',['engineer']));
-  assert.match(output,/\| Name \| ID \| Link \|/);
-  assert.match(output,/\| First Last \| p1 \| https:\/\/example.com\/person \|/);
+  assert.match(output,/^_Name \/ ID \/ Link_$/m);
+  assert.match(output,/^\*\*First Last\*\*  \np1  \nhttps:\/\/example.com\/person$/m);
 });
 
 test('standalone executable runs and imports without an extension or package metadata',async()=>{

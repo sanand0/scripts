@@ -144,7 +144,7 @@ export function profileRecord(entity, resolve = x => x) {
     username: entity.publicIdentifier, url: entity.publicIdentifier ? `https://www.linkedin.com/in/${entity.publicIdentifier}/` : undefined,
     headline: entity.headline ?? entity.occupation, text: entity.summary,
     location: entity.locationName ?? resolve(entity.geoLocation?.['*geo'])?.defaultLocalizedName ?? text(entity.location),
-    industry: resolve(entity['*industry'])?.name, source: 'voyager',
+    industry: resolve(entity['*industry'])?.name, premium: typeof entity.premium === 'boolean' ? entity.premium : undefined, source: 'voyager',
   });
 }
 export function decodeProfile(payload) {
@@ -247,12 +247,19 @@ export function decodeNetwork(payload, kind, cursor) {
     }
     const invitation = required(resolve(item['*invitation']) ?? item.invitation, 'Invitation is missing');
     const member = resolve(invitation['*fromMember']) ?? invitation.fromMember ?? {};
-    return { id: invitation.entityUrn, kind: 'invitation', name: [member.firstName, member.lastName].filter(Boolean).join(' '),
+    // Insights are what LinkedIn shows under the inviter: mutual connections, else a shared school/company.
+    const insights = (item.insights ?? []).map(insight => insight.sharedInsight ?? {});
+    const names = key => insights.flatMap(insight => insight['*' + key] ?? []).map(ref => resolve(ref)).map(entity => entity?.schoolName ?? entity?.name).filter(Boolean);
+    const shared = insights.find(insight => 'totalCount' in insight);
+    return clean({ id: invitation.entityUrn, kind: 'invitation', name: [member.firstName, member.lastName].filter(Boolean).join(' '),
       headline: member.occupation, url: member.publicIdentifier ? `https://www.linkedin.com/in/${member.publicIdentifier}/` : undefined,
-      text: invitation.message ?? invitation.customMessage, sentAt: invitation.sentTime, source: 'voyager' };
+      text: typeof (invitation.message ?? invitation.customMessage) === 'string' ? invitation.message ?? invitation.customMessage : undefined, sentAt: invitation.sentTime,
+      mutualConnections: shared?.totalCount, sharedSchools: names('schools').length ? names('schools') : undefined, sharedCompanies: names('companies').length ? names('companies') : undefined,
+      source: 'voyager' });
   });
   const unavailable=records.filter(record=>record.unavailable).length;
-  return { records, next: continuation(root, records, cursor), source:'voyager',warnings:unavailable?[`${unavailable} connection profile(s) were unavailable; identities and connection dates were retained`]:[] };
+  // Paging counts every slot; empty invitations (no sender, no date) are then dropped as unactionable.
+  return { records: records.filter(record=>record.kind!=='invitation'||record.name||record.url), next: continuation(root, records, cursor), source:'voyager',warnings:unavailable?[`${unavailable} connection profile(s) were unavailable; identities and connection dates were retained`]:[] };
 }
 
 // ---- dom ----
@@ -1721,7 +1728,7 @@ export function mask(record, fields) {
 // Markdown is a document view, independent of the machine-readable record contract.
 const mdLabels = { id:'ID', url:'Link', username:'Username', headline:'Headline', kind:'Type', postId:'Post', parentId:'Parent comment', observedAt:'Last observed', visitedAt:'Visited', sentAt:'Received', connectedAt:'Connected', publishedAt:'Published', scheduledAt:'Scheduled',impressionCount:'Impressions', membersReached:'Members reached', reactionCount:'Reactions', likes:'Reactions', commentCount:'Comments', repostCount:'Reposts', saveCount:'Saves', sendCount:'Sends on LinkedIn', followersGained:'Followers gained', profileViewers:'Profile views', socialEngagements:'Social engagements', inNetworkPercent:'In-network', outOfNetworkPercent:'Out-of-network', originalArchiveModified:'Original archive modified', imported:'Rows read', changed:'Cached records updated', maxPages:'Page limit', cacheWrites:'Cache updates', replyCount:'Replies', watchTime:'Watch time', averageWatchTime:'Average watch time' };
 const mdLabel = key => mdLabels[key] ?? String(key).replace(/([a-z\d])([A-Z])/g,'$1 $2').replaceAll('_',' ').replace(/^./,letter=>letter.toUpperCase());
-const mdInline = value => String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/([\\`*_[\]|])/g,'\\$1').replace(/\s*\n\s*/g,' ');
+const mdInline = value => String(value ?? '').replace(/&(?=#?\w+;)/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/([\\`*_[\]])/g,'\\$1').replace(/\s*\n\s*/g,' ');
 const mdCount = value => typeof value === 'number' ? value.toLocaleString('en-US',{maximumFractionDigits:2}) : typeof value === 'boolean' ? value?'Yes':'No' : value === null || value === undefined ? '—' : mdInline(value);
 const mdPlural = kind => ({scheduled:'Scheduled posts',profile:'People',post:'Posts',comment:'Comments',activity:'Activity',invitation:'Invitations',company:'Companies',analytics:'Analytics',history:'Visited links'})[kind] ?? mdLabel(kind);
 const mdAmount = (count,plural) => `${mdCount(count)} ${count===1?({'Scheduled posts':'post',People:'person',Companies:'company',Posts:'post',Comments:'comment',Invitations:'invitation',Analytics:'post',Activity:'activity item','Visited links':'visited link',Records:'record'})[plural]??plural.toLowerCase():plural==='Activity'?'activity items':plural.toLowerCase()}`;
@@ -1746,7 +1753,10 @@ function mdLink(label,url) {
 }
 const mdList = rows => rows.map(([label,value])=>'- '+label+': '+value).join('\n');
 const mdSection = (title,body,level=2) => body ? '#'.repeat(Math.min(6,level))+' '+mdInline(title)+'\n\n'+body : '';
-const mdTable = (headings,rows) => rows.length&&headings.length ? '| '+headings.join(' | ')+' |\n| '+headings.map(()=>'---').join(' | ')+' |\n'+rows.map(row=>'| '+row.map(value=>String(value??'—').replace(/\r?\n/g,'<br>')).join(' | ')+' |').join('\n') : '';
+// Terminal cards, not tables: no bullets, a blank line between records, one fact per line.
+// Line 1 is the bold name plus short qualifiers; then long text; then the link alone; then the date.
+// A line is a string or an array of parts joined by ' · '; empty lines and parts are dropped.
+const mdCards = cards => cards.map(lines=>lines.map(line=>(Array.isArray(line)?line.filter(part=>part&&part!=='—').join(' · '):line??'').replace(/\s*\n\s*/g,' ')).filter(Boolean).join('  \n')).join('\n\n');
 function mdBody(value, level=3) {
   let fence = null;
   const body = String(value??'').trim().split('\n').map(line=>{
@@ -1780,7 +1790,7 @@ function mdAudience(metrics,level) {
 }
 function mdAnalytics(record,level=2) {
   const metrics=record.analytics??{};
-  const links=[mdPostUrl(record),record.url].filter((url,i,urls)=>url&&urls.indexOf(url)===i).map(mdUrl).join(' · ');
+  const links=[mdPostUrl(record),record.url].filter((url,i,urls)=>url&&urls.indexOf(url)===i).map(mdUrl);
   const updated=metrics.scrapedAt??record.observedAt;
   const groups={Reach:['impressionCount','membersReached','inNetworkPercent','outOfNetworkPercent'],Engagement:['reactionCount','likes','commentCount','repostCount','saveCount','sendCount','socialEngagements'],'Profile activity':['profileViewers','followersGained']};
   const sections=Object.entries(groups).map(([title,keys])=>mdSection(title,mdList(mdMetricRows(Object.fromEntries(keys.filter(key=>key in metrics).map(key=>[key,metrics[key]])))),level));
@@ -1790,7 +1800,7 @@ function mdAnalytics(record,level=2) {
   sections.push(mdAudience(metrics,level));
   sections.push(mdSection('Profile viewers',metrics.profileViewerSummary?.length?metrics.profileViewerSummary.map(line=>'- '+mdInline(line)).join('\n'):'',level));
   if(!record.analytics&&record.text)sections.push(mdSection('Captured text',mdBody(record.text,level+1),level));
-  return [[updated?'Updated: '+mdDate(updated):'',links].filter(Boolean).join(' · '),...sections,mdMetricRows(metrics).some(row=>row[1]==='—')?'_— means this metric was not available._':''].filter(Boolean).join('\n\n');
+  return [[...links,updated?'Updated: '+mdDate(updated):''].filter(Boolean).join('  \n'),...sections,mdMetricRows(metrics).some(row=>row[1]==='—')?'_— means this metric was not available._':''].filter(Boolean).join('\n\n');
 }
 function mdPost(record,level=2,heading='') {
   const author=record.author??{name:record.name,url:record.profile,headline:record.description};
@@ -1804,6 +1814,8 @@ function mdPost(record,level=2,heading='') {
   const metadata=[date?'Published: '+date+(record.edited?' · Edited':''):'',info].filter(Boolean).join(' · ')+(record.url?'  \n'+mdUrl(record.url):'');
   return [metadata,mdBody(record.text??record.content,level+1),counts?'**'+counts+'**':'',record.repostedBy?'Reposted by '+mdInline(record.repostedBy)+(record.repostedByProfile?' · '+mdUrl(record.repostedByProfile):''):'',mdSection('Attachments',attachments.join('\n'),level),mdSection('Links',links.join('\n'),level),record.textTruncated?'_This saved post text is incomplete._':'',record.resharedPost?mdSection('Original post',mdPost(record.resharedPost,level+1),level):''].filter(Boolean).join('\n\n');
 }
+// Short relationship facts for a person's name line. Premium/badges appear only when the source already has them.
+const mdPersonFacts = r => [r.premium||r.badges?.includes('premium')?'Premium':'',r.badges?.includes('verified')?'Verified':'',(r.mutualConnections??r.connectionsCount)?mdCount(r.mutualConnections??r.connectionsCount)+' mutual connection'+((r.mutualConnections??r.connectionsCount)===1?'':'s'):'',...(r.sharedSchools??[]).map(name=>'Same school: '+mdInline(name)),...(r.sharedCompanies??[]).map(name=>'Same company: '+mdInline(name)),r.unavailable?'Profile unavailable':'',mdInline(r.location)];
 function mdCollection(key) {
   let query;try{query=JSON.parse(key);}catch{}
   if(query)return mdLabel(query.operation??'Collection')+(query.args?.length?' — '+query.args.join(', '):'')+(query.kind?' ('+query.kind+')':'');
@@ -1812,7 +1824,7 @@ function mdCollection(key) {
 }
 function mdStatus(data) {
   const reason=value=>({item_limit:'Record limit reached',page_limit:'Page limit reached',traversal_exhausted:'No more pages returned',process_exit_or_expired_lease:'Previous process ended',SCHEMA_CHANGED:'LinkedIn response changed',AUTH_REQUIRED:'Sign-in required'})[value]??(value?mdLabel(value):'—');
-  return [mdList((data.counts??[]).map(row=>[mdPlural(row.kind),mdCount(row.records)])),mdSection('Collections',mdTable(['Collection','Last updated','More to fetch'],(data.collections??[]).map(row=>[mdInline(mdCollection(row.key)),mdDate(row.updated_at),row.resumable?'Yes':'No']))),mdSection('Recent syncs',mdTable(['Started','Collection','Result','Pages','Records','Notes'],(data.runs??[]).map(row=>[mdDate(row.started_at),mdInline(mdCollection(row.collection)),({ok:'Completed',partial:'Partial',running:'Running',interrupted:'Interrupted'})[row.status]??mdLabel(row.status),mdCount(row.pages),mdCount(row.records),reason(row.reason)])))].filter(Boolean).join('\n\n');
+  return [mdList((data.counts??[]).map(row=>[mdPlural(row.kind),mdCount(row.records)])),mdSection('Collections',mdCards((data.collections??[]).map(row=>[['**'+mdInline(mdCollection(row.key))+'**',row.resumable?'more to fetch':''],mdDate(row.updated_at)]))),mdSection('Recent syncs',mdCards((data.runs??[]).map(row=>[['**'+mdInline(mdCollection(row.collection))+'**',({ok:'Completed',partial:'Partial',running:'Running',interrupted:'Interrupted'})[row.status]??mdLabel(row.status)],[mdAmount(row.pages,'pages')+', '+mdAmount(row.records,'Records'),row.reason?reason(row.reason):''],mdDate(row.started_at)])))].filter(Boolean).join('\n\n');
 }
 function mdComments(records,context) {
   const byId=new Map(records.filter(r=>r.id).map(r=>[r.id,r])),seen=new Set();
@@ -1858,28 +1870,25 @@ function renderMarkdown(result,context={}) {
     const paths=context.selectedFields.split(',').filter(path=>records.some(record=>get(record,path)!==undefined)).sort((a,b)=>Number(isUrl(a))-Number(isUrl(b)));
     const label=path=>path.startsWith('analytics.')?mdLabel(path.split('.').at(-1)):path.split('.').map(mdLabel).join(' ');
     const value=(record,path)=>{const found=get(record,path);return isUrl(path)&&found?mdUrl(found):/(?:At|_at)$/.test(path)&&found?mdDate(found):found&&typeof found==='object'?mdDetails(found):mdMetricValue(path.split('.').at(-1),found);};
-    blocks.push(array?mdTable(paths.map(label),records.map(record=>paths.map(path=>value(record,path)))):mdList(paths.map(path=>[label(path),value(records[0],path)])));
+    blocks.push(array?'_'+paths.map(label).join(' / ')+'_\n\n'+mdCards(records.map(record=>paths.map((path,i)=>i||isUrl(path)?value(record,path):'**'+value(record,path)+'**'))):mdList(paths.map(path=>[label(path),value(records[0],path)])));
   }
   else if(op==='comments'||records.every(record=>kind(record)==='comment'))blocks.push(query?'Post: '+mdUrl(`https://www.linkedin.com/feed/update/${query}/`):'',mdComments(records,context));
   else if(array&&records.every(record=>kind(record)==='analytics')&&records.length>1){
     const keys=['impressionCount','reactionCount','commentCount','repostCount','saveCount','sendCount'].filter(key=>records.some(r=>key in(r.analytics??{})));
-    blocks.push(mdTable(['Post',...keys.map(mdLabel),'Updated','Link'],records.map((record,i)=>['Post '+(i+1),...keys.map(key=>mdMetricValue(key,record.analytics?.[key])),mdDate(record.analytics?.scrapedAt??record.observedAt)||'—',mdUrl(mdPostUrl(record))])));
+    blocks.push(mdCards(records.map((record,i)=>['**Post '+(i+1)+'**',keys.filter(key=>record.analytics?.[key]!=null).map(key=>{const n=record.analytics[key],unit=key.replace('Count','');return mdCount(n)+' '+unit+(n===1?'':'s');}),mdUrl(mdPostUrl(record)),mdDate(record.analytics?.scrapedAt??record.observedAt)])));
     records.forEach((record,i)=>{const extra={...record.analytics};for(const key of keys)delete extra[key];delete extra.likes;if(mdMetricRows(extra).length||extra.demographics||extra.videoPerformance||extra.profileViewerSummary?.length)blocks.push(mdSection('Post '+(i+1)+' — details',mdAnalytics({...record,analytics:extra},3)));});
   }
   else if(array&&records.every(record=>['profile','company','invitation','history'].includes(kind(record)))){
-    const columns=[];
-    if(records.some(r=>r.name||r.username||r.url||r.unavailable))columns.push(['Name',r=>mdInline(r.name??r.username??(r.unavailable?'Unavailable member':'Saved record'))]);
-    if(records.some(r=>r.headline))columns.push(['Headline',r=>mdInline(r.headline)||'—']);
-    if(records.some(r=>r.location))columns.push(['Location',r=>mdInline(r.location)||'—']);
-    if(records.some(r=>r.unavailable))columns.push(['Status',r=>r.unavailable?'Profile unavailable':'Available']);
-    if(records.some(r=>r.connectedAt))columns.push(['Connected',r=>mdDate(r.connectedAt)||'—']);
-    if(records.some(r=>r.sentAt||r.invitationMonth))columns.push(['Received',r=>mdDate(r.sentAt??r.invitationMonth)||'—']);
-    if(records.some(r=>r.visitedAt))columns.push(['Visited',r=>mdDate(r.visitedAt)||'—']);
-    if(records.some(r=>r.id&&!r.name&&!r.url&&!r.username&&!r.unavailable))columns.push(['ID',r=>mdInline(r.id)||'—']);
-    if(records.some(r=>r.url))columns.push(['Link',r=>mdUrl(r.url)]);
-    blocks.push(mdTable(columns.map(([label])=>label),records.map(record=>columns.map(([,format])=>format(record)))));
-    if(!columns.length)blocks.push(records.map(record=>mdDetails(record)).join('\n\n'));
-    for(const record of records)if(record.text&&record.text!==record.name)blocks.push(mdSection(record.name??'Notes',mdBody(record.text)));
+    const known=r=>r.name||r.username||r.url||r.unavailable||r.headline||r.location;
+    const dates=r=>{const all=[r.connectedAt&&['Connected',r.connectedAt],(r.sentAt||r.invitationMonth)&&['Invited',r.sentAt??r.invitationMonth],r.visitedAt&&['Visited',r.visitedAt]].filter(Boolean);return all.map(([label,value])=>(all.length>1?label+' ':'')+mdDate(value));};
+    blocks.push(mdCards(records.filter(known).map(r=>[
+      ['**'+mdInline(r.name||r.username||(r.unavailable?'Unavailable member':'Unnamed member'))+'**',...mdPersonFacts(r)],
+      mdInline(r.headline),
+      typeof r.text==='string'&&r.text.trim()&&r.text!==r.name?'_“'+mdInline(r.text)+'”_':'',
+      !r.name&&!r.url&&!r.username&&!r.unavailable?mdInline(r.id):'',
+      r.url?mdUrl(r.url):'',
+      dates(r)])));
+    const rest=records.filter(r=>!known(r)&&kind(r)!=='invitation');if(rest.length)blocks.push(rest.map(record=>mdDetails(record)).join('\n\n'));
   }
   else{
     for(const [i,record]of records.entries()){
@@ -1887,11 +1896,11 @@ function renderMarkdown(result,context={}) {
       const heading=type==='scheduled'?'Scheduled for '+mdDate(record.scheduledAt):type==='activity'?`${record.actor?.name??'Member'} — ${record.activityKind==='comments'?'comment activity':'reaction activity'}`:type==='analytics'?'Post '+(i+1):record.name??(type==='post'?'Post by '+(record.author?.name??'a LinkedIn member'):mdLabel(type??'Record'));
       if(array&&records.length>1&&type!=='post')blocks.push('## '+mdInline(heading));
       if(type==='profile'||type==='company'){
-        blocks.push([mdInline(record.headline),mdInline(record.location),mdInline(record.industry),record.url?mdUrl(record.url):''].filter(Boolean).join(' · '),mdSection('About',mdBody(record.text,level+1),level));
+        blocks.push(mdCards([[mdInline(record.headline),[record.premium?'Premium':'',mdInline(record.location),mdInline(record.industry)],record.url?mdUrl(record.url):'']]),mdSection('About',mdBody(record.text,level+1),level));
         for(const [name,content]of Object.entries(record.sections??{})){const cleaned=String(content).replace(new RegExp('^'+name+'\\s*\\n','i'),'');blocks.push(mdSection(mdLabel(name),mdBody(cleaned,level+1),level));}
         if(!record.name&&!record.headline&&!record.text&&!record.sections)blocks.push(mdDetails(record));
-      }else if(type==='invitation')blocks.push([mdInline(record.name??'Inviting member'),mdInline(record.headline),record.sentAt||record.invitationMonth?'Received: '+mdDate(record.sentAt??record.invitationMonth):'',record.url?mdUrl(record.url):''].filter(Boolean).join(' · '),mdSection('Message',mdBody(record.text,level+1),level));
-      else if(type==='history')blocks.push([record.visitedAt?'Visited: '+mdDate(record.visitedAt):'',mdUrl(record.url)].filter(Boolean).join(' · '),record.text&&record.text!==record.name?mdBody(record.text,level+1):'');
+      }else if(type==='invitation')blocks.push(mdCards([[mdPersonFacts(record),mdInline(record.headline),record.url?mdUrl(record.url):'',record.sentAt||record.invitationMonth?mdDate(record.sentAt??record.invitationMonth):'']]),typeof record.text==='string'?mdSection('Message',mdBody(record.text,level+1),level):'');
+      else if(type==='history')blocks.push(mdCards([[mdUrl(record.url),record.visitedAt?'Visited '+mdDate(record.visitedAt):'']]),record.text&&record.text!==record.name?mdBody(record.text,level+1):'');
       else if(type==='scheduled')blocks.push(!array||records.length===1?'**Scheduled:** '+mdDate(record.scheduledAt):'',mdBody(record.text,level+1));
       else if(type==='analytics')blocks.push(mdAnalytics(record,level));
       else if(type==='activity')blocks.push(`This is ${mdInline(record.actor?.name??'the member')}’s ${record.activityKind==='comments'?'comment':'reaction'} activity on a post by ${mdInline(record.post?.author?.name??'another member')}.`,mdSection('Target post',mdPost(record.post??{text:record.text},level+1),level));

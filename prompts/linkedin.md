@@ -1,5 +1,38 @@
 # linkedin
 
+<!--
+cd ~/code/scripts
+claude --model opus --effort medium
+-->
+
+Modify `linkedin invitations` to avoid tables.
+If any other sub-commands use tables, avoid those.
+See prompts/linkedin.md to understand how I've restructured content to make it more readable on the terminal.
+Infer the underlying principles and apply the same.
+See if the result actual is readable just by scanning.
+
+---
+
+I would prefer it like this:
+
+```
+**Anuj Gupta**
+Data Scientist | Ex Novartis GenAI | Agentic AI | IIT Madras
+https://www.linkedin.com/in/anuj-gupta-1668a213/
+16 Dec 2026, 18:47 pm GMT+8
+
+**Sourav Singh**
+```
+
+That is: no bullets, newlines between people, name on a separate line, link on a separate line.
+On the name line, can we add if it's a paid LinkedIn account? The number of common connections?
+
+--- <!-- steering -->
+
+Infer the principles from this and apply it to your other changes. Give me a list of commands I can test.
+
+<!-- claude --resume a3b11980-14b4-4654-bfe3-a7a3ceaeb140 -->
+
 ## Improve posts and activity further, 10 Nov 2026
 
 <!--
