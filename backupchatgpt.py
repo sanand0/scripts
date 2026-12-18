@@ -1507,7 +1507,7 @@ async def sync_visit(page: CDPPage, cid: str, check) -> str:
             await page.evaluate(SCROLL, dict(sidebar=False, reset=True, direction=0, edge="top"), timeout=5)
             # A hidden Edge tab defers scroll and intersection events until a frame.
             # Force one frame on this target while leaving the tab hidden and unfocused.
-            await page.command("Page.captureScreenshot", clip=dict(x=0, y=0, width=1, height=1, scale=1), timeout=5)
+            await page.command("Page.captureScreenshot", clip=dict(x=0, y=0, width=1, height=1, scale=1), timeout=10)
             scrolled_at = pages
             retry_at = time.monotonic() + 2
             responses_at_scroll = state["pageResponses"]

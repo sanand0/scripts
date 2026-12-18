@@ -1708,6 +1708,7 @@ def test_sync_visit_stops_scrolling_after_validated_capture(needs_history, monke
                 assert kwargs["url"] == f"https://chatgpt.com/c/{cid}"
             else:
                 assert method == "Page.captureScreenshot"
+                assert kwargs["timeout"] == 10
                 frames.append(kwargs["clip"])
             return {}
 

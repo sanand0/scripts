@@ -1,5 +1,15 @@
 # chatcli
 
+<!--
+cd ~/code/scripts
+agy
+-->
+
+`chatcli backup` sometimes reports `error[chatcli-backup]: CDP Page.captureScreenshot did not respond within 5s`.
+5s may be too short... it's OK to wait for 10s.
+
+<!-- agy --conversation=5b46e109-fca3-47c1-9cac-63f975b3461f -->
+
 ## Fix Snapshot identity or sidecar hash mismatch, 15 Dec 2026
 
 <!--
