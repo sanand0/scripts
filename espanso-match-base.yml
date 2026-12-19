@@ -71,6 +71,22 @@ matches:
       codex --model gpt-6.2-sol --config model_reasoning_effort=medium
       -->
 
+  - trigger: "-luna "
+    force_clipboard: true
+    replace: |
+      <!--
+      cd $PWD
+      codex --model gpt-6-luna --config model_reasoning_effort=high
+      -->
+
+  - trigger: "-agy "
+    force_clipboard: true
+    replace: |
+      <!--
+      cd $PWD
+      agy
+      -->
+
   - trigger: "-copilot "
     force_clipboard: true
     replace: |
