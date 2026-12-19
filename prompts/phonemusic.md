@@ -1,5 +1,17 @@
 # phonemusic
 
+## Include Intro, 19 Dec 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6-luna --config model_reasoning_effort=high
+-->
+
+Ensure `phonemusic sync` syncs ~/Music/Intro, preserving the directory structure.
+I don't think it does now - why? What else does it sync / not sync? Make sure `phonemusic --help` or at least `phonemusic sync --help` clarify this.
+
+<!-- codex resume 01a28de2-4f9d-71d0-b488-e3211b0bd0d5 -->
+
 ## Wireless music sync, 12–14 Dec 2026
 
 <!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->

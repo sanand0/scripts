@@ -3,7 +3,13 @@
 # requires-python = ">=3.12"
 # dependencies = ["typer"]
 # ///
-"""Sync MP3s, M3U playlists, and music metadata to an Android phone via USB or SSH.
+"""Sync selected music files to an Android phone via USB or SSH.
+
+Sync scope: MP3s directly in ~/Music, MP3s recursively in ~/Music/Intro (same
+relative paths on the phone), and .m3u playlists anywhere in ~/Music. Also
+copies musicdump.csv and merges music-history.tsv. Other nested MP3s, other
+file types, and unrelated phone files are left alone. SSH sync also archives
+phone music event batches; USB sync merges the legacy music-events.jsonl file.
 
 Examples:
   phonemusic sync
@@ -312,7 +318,10 @@ def sync_ssh(host: str, delete: bool, dry_run: bool, *, folder: str = "/sdcard/M
     remote_names = json.loads(remote("python", "-c",
         "import os,json,sys; print(json.dumps([e.name for e in os.scandir(sys.argv[1]) if e.is_file(follow_symlinks=False)]))", folder))
     songs = sorted(p for p in MUSIC.iterdir() if p.is_file() and p.suffix == ".mp3")
-    files = songs + sorted(p for p in MUSIC.rglob("*.m3u", case_sensitive=False) if p.is_file())
+    intro_songs = sorted(
+        p for p in (MUSIC / "Intro").rglob("*") if p.is_file() and p.suffix == ".mp3"
+    ) if (MUSIC / "Intro").is_dir() else []
+    files = songs + intro_songs + sorted(p for p in MUSIC.rglob("*.m3u", case_sensitive=False) if p.is_file())
     files.append(MUSIC / "musicdump.csv")
     history = MUSIC / "music-history.tsv"
     if not files[-1].is_file() or not history.is_file():
@@ -376,7 +385,16 @@ def sync(
     transport: str = typer.Option("auto", help="auto (prefer USB), usb, or ssh."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview SSH sync without writes."),
 ) -> None:
-    """Sync MP3s, playlists, musicdump.csv, and music history and events."""
+    """Sync selected music files and metadata to the phone.
+
+    Copies MP3s directly in ~/Music and recursively in ~/Music/Intro, keeping
+    Intro's relative directory structure. Copies .m3u playlists recursively
+    from ~/Music, plus musicdump.csv. Merges music-history.tsv on both sides.
+    USB merges the legacy music-events.jsonl locally; SSH archives phone event
+    batches locally. Other nested MP3s and all other file types are skipped;
+    unrelated phone files are kept. --delete removes only extra top-level
+    phone MP3s.
+    """
     try:
         if not MUSIC.is_dir():
             raise RuntimeError(f"Music folder is unavailable: {MUSIC}")
@@ -395,6 +413,10 @@ def sync(
         local_mp3s = sorted(
             path for path in MUSIC.iterdir() if path.is_file() and path.suffix == ".mp3"
         )
+        intro_dir = MUSIC / "Intro"
+        intro_mp3s = sorted(
+            path for path in intro_dir.rglob("*") if path.is_file() and path.suffix == ".mp3"
+        ) if intro_dir.is_dir() else []
         if not (MUSIC / "musicdump.csv").is_file():
             raise RuntimeError(f"Missing source file: {MUSIC / 'musicdump.csv'}")
         local_history = MUSIC / "music-history.tsv"
@@ -434,6 +456,16 @@ def sync(
             copied_bytes += fingerprint["size"]
             if source_fingerprint(source) == fingerprint:
                 save_checkpoint(checkpoint, "done", fingerprint)
+
+        for source in intro_mp3s:
+            relative = source.relative_to(MUSIC)
+            target = folder / relative
+            if target.is_file() and target.read_bytes() == source.read_bytes():
+                continue
+            if not target.parent.is_dir():
+                run_gio("mkdir", "-p", str(target.parent))
+            typer.echo(f"Copying {relative}", err=True)
+            run_gio("copy", "-T", str(source), str(target))
 
         for source in sorted(MUSIC.rglob("*.m3u", case_sensitive=False)):
             if not source.is_file():

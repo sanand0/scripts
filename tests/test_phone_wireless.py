@@ -172,6 +172,11 @@ class WirelessTests(unittest.TestCase):
         (remote / "extra.mp3").write_bytes(b"keep")
         (local / "lists").mkdir()
         (local / "lists/mix.m3u").write_text(song + "\n")
+        (local / "Intro/Film").mkdir(parents=True)
+        (local / "Intro/Film/Intro.mp3").write_bytes(b"intro audio")
+        (local / "Intro/Film/notes.txt").write_text("not synced")
+        (local / "Other").mkdir()
+        (local / "Other/extra.mp3").write_bytes(b"not in sync scope")
         (local / "musicdump.csv").write_text("song\n")
         (local / "music-history.tsv").write_text("2026-12-12\tlocal\n")
         (remote / "music-history.tsv").write_text("2026-12-13\tphone\n")
@@ -182,9 +187,13 @@ class WirelessTests(unittest.TestCase):
         with patch.object(music, "MUSIC", local):
             music.sync_ssh("test-phone", False, True, folder=str(remote))
             self.assertEqual((remote / song).read_bytes(), b"BAD!")
+            self.assertFalse((remote / "Intro/Film/Intro.mp3").exists())
             self.assertFalse((local / "music-events/phone" / batch).exists())
             music.sync_ssh("test-phone", False, False, folder=str(remote))
             self.assertEqual((remote / song).read_bytes(), b"GOOD")
+            self.assertEqual((remote / "Intro/Film/Intro.mp3").read_bytes(), b"intro audio")
+            self.assertFalse((remote / "Intro/Film/notes.txt").exists())
+            self.assertFalse((remote / "Other/extra.mp3").exists())
             self.assertEqual((remote / "lists/mix.m3u").read_text(), song + "\n")
             self.assertEqual((remote / "musicdump.csv").read_text(), "song\n")
             self.assertEqual((remote / "extra.mp3").read_bytes(), b"keep")
@@ -193,6 +202,42 @@ class WirelessTests(unittest.TestCase):
             old = (remote / song).stat().st_mtime_ns
             music.sync_ssh("test-phone", False, False, folder=str(remote))
             self.assertEqual((remote / song).stat().st_mtime_ns, old)
+
+    def test_usb_sync_copies_intro_mp3_with_relative_path(self):
+        local = self.home / "Music"
+        intro = local / "Intro" / "Film"
+        intro.mkdir(parents=True)
+        (intro / "Song.Intro 1.mp3").write_bytes(b"intro audio")
+        (intro / "script.txt").write_text("not synced")
+        (local / "Other").mkdir()
+        (local / "Other/other.mp3").write_bytes(b"not in scope")
+        (local / "musicdump.csv").write_text("song\n")
+        (local / "music-history.tsv").write_text("2026-12-12\tlaptop\n")
+        remote = self.root / "usb-music"
+        remote.mkdir()
+
+        def gio(*args, capture=False):
+            if args[0] == "list":
+                rows = [f"{p.name}\t{p.stat().st_size}\t(regular)" for p in Path(args[-1]).iterdir() if p.is_file()]
+                return "\n".join(rows) + ("\n" if rows else "")
+            if args[0] == "mkdir":
+                Path(args[-1]).mkdir(parents=True, exist_ok=True)
+                return ""
+            if args[0] == "copy":
+                shutil.copyfile(args[-2], args[-1])
+                return ""
+            if args[0] == "cat":
+                return Path(args[-1]).read_text()
+            raise AssertionError(args)
+
+        with patch.object(music, "MUSIC", local), patch.object(music, "phone_music", return_value=remote), \
+                patch.object(music, "run_gio", side_effect=gio), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            music.sync(delete=False, transport="usb", dry_run=False)
+
+        self.assertEqual((remote / "Intro/Film/Song.Intro 1.mp3").read_bytes(), b"intro audio")
+        self.assertFalse((remote / "Intro/Film/script.txt").exists())
+        self.assertFalse((remote / "Other/other.mp3").exists())
 
 
 if __name__ == "__main__":
