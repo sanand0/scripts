@@ -496,3 +496,197 @@ def test_refresh_original_render_but_protect_local_edits(cli, tmp_path):
     assert "<summary>Called tool: Lookup</summary>" in target.read_text()
     revision, = (output / ".revisions").rglob("*.md")
     assert revision.read_text() == header + body
+
+
+def write_duet_entity(folder: Path, name: str, value: dict, *, when: int = 1795000000000,
+                      coverage: str = "branch", account_id: str = "sanand@s-anand.net", **extra) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(value).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    info = dict(format=1, hash=digest, coverage=coverage, updateTime=when, accountId=account_id, **extra)
+    path = folder / f"{name}.json"
+    path.write_bytes(data)
+    (folder / f"{name}.backup.json").write_text(json.dumps(info))
+    return path
+
+
+def test_duet_channels_tasks_threads_and_routines_publish_and_upgrade(cli, tmp_path):
+    import conversation_open
+
+    raw, output = tmp_path / "raw", tmp_path / "out"
+    duet = raw / ORG / "duet"
+    chan_a = "chan_01AIBO000000000001"
+    chan_b = "chan_01TDSCOURSE0000002"
+    disc_root = "cmsg_01DISCROOT00000001"
+    task_thread_root = "cmsg_01TASKTHREAD000001"
+
+    (duet / "channels").mkdir(parents=True)
+    (duet / "channels" / "catalog.json").write_text(json.dumps({
+        chan_a: {"title": "Aibo", "updateTime": 1795000000000},
+        chan_b: {"title": "tds-course", "updateTime": 1795000005000},
+    }))
+    write_duet_entity(duet / "channels", chan_a, {
+        "data": [
+            {"id": "cmsg_01REPLY2", "created_at": "2026-12-18T01:05:00Z", "author_agent_id": "cagt_1",
+             "body": json.dumps({"kind": "activity", "text_named": "Claude messaged channel:", "thing_name": "tds-course"})},
+            {"id": disc_root, "created_at": "2026-12-18T01:00:00Z", "author_account_id": "user_1",
+             "body": "Morning check-in"},
+            {"id": "cmsg_01SKIP", "created_at": "2026-12-18T01:06:00Z", "author_agent_id": "cagt_1",
+             "body": json.dumps({"kind": "suggested_replies", "answers": ["Yes"]})},
+        ],
+    }, when=1795000002000, coverage="branch")
+    write_duet_entity(duet / "threads", disc_root, {
+        "data": [
+            {"id": disc_root, "created_at": "2026-12-18T01:00:00Z", "author_account_id": "user_1", "body": "Morning check-in"},
+            {"id": "cmsg_01DISCREPLY", "created_at": "2026-12-18T01:01:00Z", "author_agent_id": "cagt_1", "body": "Thread follow-up"},
+        ],
+    }, when=1795000003000, channelId=chan_a)
+
+    # Moved stub in Aibo + live task in tds-course (including priorThreadRootId and channel report fallback)
+    prior_thread_root = "cmsg_01PRIORTHREAD00001"
+    report_msg_id = "cmsg_01CHANREPORT00001"
+    write_duet_entity(duet / "channels", chan_b, {
+        "data": [
+            {"id": report_msg_id, "created_at": "2026-12-18T04:01:00Z", "author_agent_id": "cagt_1",
+             "body": "Channel handoff summary before thread opened."},
+        ],
+    }, when=1795000004500, coverage="branch")
+    write_duet_entity(duet / "threads", prior_thread_root, {
+        "data": [
+            {"id": prior_thread_root, "created_at": "2026-12-18T03:50:00Z", "author_agent_id": "cagt_1",
+             "body": "Earlier thread message in Aibo before move."},
+        ],
+    }, when=1795000001500, channelId=chan_a, taskId="u_old_ga6")
+
+    write_duet_entity(duet / "tasks", "u_old_ga6", {
+        "id": "u_old_ga6",
+        "data": {
+            "title": "Write the GA6 ad-preference word question",
+            "section": "now",
+            "done": False,
+            "description": "Initial Aibo plan",
+            "movedToRoomId": chan_b,
+            "movedToTaskId": "mv_live_ga6",
+            "threadRootId": prior_thread_root,
+            "steps": [{"step": "Draft brief", "result": "Done", "state": "completed"}],
+        },
+    }, when=1795000001000, channelId=chan_a)
+    write_duet_entity(duet / "tasks", "mv_live_ga6", {
+        "id": "mv_live_ga6",
+        "thread_own_session_id": "cse_01SESS123456",
+        "card": {"question": "Ready to run the prompt?", "facts": "Moved to GA6 as bonus"},
+        "data": {
+            "title": "Write the GA6 ad-preference word question",
+            "section": "now",
+            "done": False,
+            "createdAt": "2026-12-18T04:00:00Z",
+            "description": "Live tds-course plan",
+            "outcome": "Full GA6 write-up",
+            "priorChannelId": chan_a,
+            "priorTaskId": "u_old_ga6",
+            "priorThreadRootId": prior_thread_root,
+            "threadRootId": task_thread_root,
+            "reports": [{"at": "2026-12-18T04:01:00Z", "messageId": report_msg_id}],
+            "steps": [
+                {"step": "Pick embedding model", "result": "gemini-embedding-2", "state": "completed"},
+                {"step": "Run in repo", "content": "Waiting on go-ahead", "state": "pending"},
+            ],
+        },
+    }, when=1795000005000, channelId=chan_b)
+
+    write_duet_entity(duet / "triggers", "trig_01BRIEF123456", {
+        "id": "trig_01BRIEF123456",
+        "name": "Morning brief",
+        "enabled": True,
+        "cron_expression": "4 0 * * *",
+        "hearth_channel_id": chan_a,
+        "derived_state": {"prompt": "Send the 8am daily brief."},
+        "last_run": {"status": "ROUTINE_RUN_STATUS_SUCCEEDED", "finished_at": "2026-12-18T00:05:00Z"},
+    }, when=1795000004000)
+
+    # Pre-existing legacy `Duet Task *.md` file is automatically renamed in place to `Duet *.md`
+    output.mkdir(parents=True)
+    legacy_md = output / "Duet Task Write the GA6 ad preference word question.md"
+    legacy_md.write_text(
+        f"# Duet Task — Write the GA6 ad-preference word question\n\n"
+        f"- Link: https://claude.ai/duet?pane=tasks&task=mv_live_ga6&in={chan_b}\n"
+        f"- Organization: {ORG}\n"
+        f"- Updated: 2020-01-01T00:00:00Z\n"
+        f"- Capture SHA-256: {'0' * 64}\n"
+        f"- Renderer: 2\n\nOld body\n"
+    )
+
+    dry = backup(cli, raw, output, "--dry-run")
+    assert dry.exit_code == 0, dry.output
+    assert {json.loads(line)["status"] for line in dry.stdout.splitlines()} == {"would-create", "would-update"}
+
+    # Pending Duet sync finder spots the uncaptured task thread
+    pending = cli["find_pending_duet_targets"](raw)
+    assert [t["id"] for t in pending] == ["mv_live_ga6"]
+
+    run1 = backup(cli, raw, output, "--verbose")
+    assert run1.exit_code == 0, run1.output
+    assert not legacy_md.exists()
+    chan_md = output / "Duet Aibo.md"
+    live_task_md = output / "Duet Write the GA6 ad preference word question.md"
+    moved_task_md = output / "Duet Write the GA6 ad preference word question Aibo.md"
+    trig_md = output / "Duet Morning brief.md"
+    for p in (chan_md, live_task_md, moved_task_md, trig_md):
+        assert p.is_file(), p.name
+
+    chan_text = chan_md.read_text()
+    assert chan_text.index("Morning check-in") < chan_text.index("Thread follow-up") < chan_text.index("tds-course")
+    assert "cmsg_01SKIP" not in chan_text
+    assert "- Account: sanand@s-anand.net" in chan_text
+
+    task_text = live_task_md.read_text()
+    assert f"- Link: https://claude.ai/duet?pane=tasks&task=mv_live_ga6&in={chan_b}" in task_text
+    assert "- [x] **Pick embedding model** — gemini-embedding-2" in task_text
+    assert "- [ ] **Run in repo** — Waiting on go-ahead" in task_text
+    assert "## Earlier Thread" in task_text
+    assert "Earlier thread message in Aibo before move." in task_text
+    assert "## Channel Updates" in task_text
+    assert "Channel handoff summary before thread opened." in task_text
+    assert "has not been opened in the browser yet" in task_text
+    assert conversation_open.read_metadata(live_task_md)[0] == "Duet — Write the GA6 ad-preference word question"
+    assert "Send the 8am daily brief." in trig_md.read_text()
+
+    # Warm cache re-run is a no-op
+    warm = backup(cli, raw, output, "--verbose")
+    assert warm.exit_code == 0, warm.output
+    assert {json.loads(line)["status"] for line in warm.stdout.splitlines()} == {"up-to-date"}
+
+    # Partial channel timeline at same timestamp must NOT overwrite branch Markdown
+    write_duet_entity(duet / "channels", chan_a, {"data": [
+        {"id": disc_root, "created_at": "2026-12-18T01:00:00Z", "author_account_id": "user_1", "body": "Truncated"},
+    ]}, when=1795000003000, coverage="partial")
+    partial_run = backup(cli, raw, output, "--verbose")
+    assert partial_run.exit_code == 0, partial_run.output
+    assert "Thread follow-up" in chan_md.read_text()
+
+    # Opening the task thread later updates the task Markdown and archives the prior revision
+    before_task = live_task_md.read_bytes()
+    write_duet_entity(duet / "threads", task_thread_root, {
+        "earlier_turns": [
+            {"id": "cmsg_01EARLIER001", "created_at": "2026-12-18T03:59:00Z", "author_account_id": "user_1",
+             "body": "Initial prompt in earlier_turns."},
+        ],
+        "data": [
+            {"id": task_thread_root, "created_at": "2026-12-18T04:00:00Z", "author_agent_id": "cagt_1",
+             "body": json.dumps({"kind": "aibo_task_thread", "task_id": "mv_live_ga6", "text": "Write the GA6 ad-preference word question"}),
+             "attached_outputs": [{"filename": "GA6 Spec", "href": "https://example.com/ga6-spec"}]},
+            {"id": "cmsg_01TASKANS", "created_at": "2026-12-18T04:05:00Z", "author_agent_id": "cagt_1",
+             "body": "Here is the complete Spearman rubric."},
+        ],
+    }, when=1795000005000, channelId=chan_b, taskId="mv_live_ga6")
+    assert cli["find_pending_duet_targets"](raw) == []
+    upgraded = backup(cli, raw, output, "--verbose")
+    assert upgraded.exit_code == 0, upgraded.output
+    rows_by_id = {json.loads(line)["conversationId"]: json.loads(line) for line in upgraded.stdout.splitlines()}
+    assert rows_by_id["mv_live_ga6"]["status"] == "done"
+    updated_text = live_task_md.read_text()
+    assert "## Thread" in updated_text
+    assert "Initial prompt in earlier_turns." in updated_text
+    assert "[GA6 Spec](https://example.com/ga6-spec)" in updated_text
+    assert "Here is the complete Spearman rubric." in updated_text
+    assert any(rev.read_bytes() == before_task for rev in (output / ".revisions").rglob("*.md"))

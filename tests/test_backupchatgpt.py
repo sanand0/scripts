@@ -1897,3 +1897,136 @@ def test_reconcile_export_scans_unlisted_shards_and_legacy_owners(tmp_path):
     assert "shard_count" in result.stderr
     assert "1 unmatched" in result.stderr
     assert {p: p.read_bytes() for p in tmp_path.glob("*/*")} == before
+
+
+def test_raw_backup_renders_dot_topics_and_chatgpt_tasks_with_upgrades_and_cache(tmp_path, capsys):
+    from typer.testing import CliRunner
+    import conversation_open
+
+    raw, output, cache = tmp_path / "raw", tmp_path / "md", tmp_path / "cache.json"
+    raw.mkdir()
+    output.mkdir()
+
+    def write_entity(folder: Path, name: str, value: dict, *, when: float = 1795000000.0,
+                     coverage: str = "branch", path_str: str = "/backend-api/automations") -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        payload = b.encoded(value)
+        digest = b.hashlib.sha256(payload.encode()).hexdigest()
+        (folder / f"{name}.json").write_text(payload)
+        (folder / f"{name}.backup.json").write_text(b.encoded({
+            "format": 1, "hash": digest, "coverage": coverage, "updateTime": when,
+            "path": path_str, "accountId": "root.node@gmail.com",
+        }))
+
+    dot_id = "5" * 64 + "~" + "6" * 32
+    room_id = str(uuid4())
+    topic_id = "7" * 64 + "~TaskTopic_" + "1" * 32
+    (raw / "dots").mkdir()
+    (raw / "dots" / "catalog.json").write_text(b.encoded({
+        dot_id: {"title": "Maya", "roomId": room_id, "updateTime": 1795000000.0},
+    }))
+    (raw / "dots" / "topics").mkdir()
+    (raw / "dots" / "topics" / "catalog.json").write_text(b.encoded({
+        topic_id: {"title": "ROE Maze", "dotId": dot_id, "status": "complete", "updateTime": 1795000010.0},
+    }))
+    write_entity(raw / "dots" / "topics", topic_id, {
+        "id": topic_id,
+        "title": "Check the ROE Maze re-entry reports",
+        "description": "All three students reconnected after 1:15 pm IST.",
+        "status": "complete",
+        "created_at": "2026-12-17T11:45:00Z",
+        "last_activity_at": "2026-12-17T11:55:00Z",
+    }, when=1795000010.0, coverage="partial", path_str=f"/backend-api/tbo/{dot_id}/activity/topics")
+
+    # Partial task summary first (from /automations/query, without prompt)
+    write_entity(raw / "tasks", "auto_weekly_1", {
+        "id": "auto_weekly_1",
+        "title": "Weekly Market Outlook",
+        "status": "enabled",
+    }, when=1795000020.0, coverage="partial", path_str="/backend-api/automations/query")
+
+    # Pre-existing legacy `Dot Task *.md` and `ChatGPT Task *.md` files rename in place to `Dot *.md` and `Task *.md`
+    legacy_dot_md = output / "Dot Task Maya Check the ROE Maze re entry reports.md"
+    legacy_dot_md.write_text(
+        f'---\ntitle: "Dot Task — Maya: Check the ROE Maze re-entry reports"\n'
+        f'date: 2020-01-01T00:00:00Z\nsource: "https://chatgpt.com/dots/{dot_id}#topic={topic_id}"\n'
+        f'capture_sha256: "{"0" * 64}"\ncoverage: "partial"\n---\n\nOld body\n'
+    )
+
+    assert b.raw_backup(raw, output, True, "jsonl", verbose=True, cache_path=cache) == 0
+    dry_rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {r["status"] for r in dry_rows} == {"would-create", "would-update"}
+
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True, cache_path=cache) == 0
+    capsys.readouterr()
+    assert not legacy_dot_md.exists()
+    topic_md = output / "Dot Check the ROE Maze re entry reports.md"
+    task_md = output / "Task Weekly Market Outlook.md"
+    assert topic_md.is_file() and task_md.is_file()
+    assert 'account: "root.node@gmail.com"' in topic_md.read_text()
+    assert 'coverage: "partial"' in topic_md.read_text()
+    assert "All three students reconnected" in topic_md.read_text()
+    assert "Summary capture only" in task_md.read_text()
+    assert conversation_open.read_metadata(topic_md)[0] == "Dot — Check the ROE Maze re-entry reports"
+
+    # Pending entity finder spots both the incomplete Dot topic and partial task
+    pending = b.find_pending_chatgpt_entities(raw, 10)
+    assert [t["id"] for t in pending["dot_topics"]] == [topic_id]
+    assert pending["scheduled_tasks"] == ["auto_weekly_1"]
+
+    # Warm-cache re-run skips unchanged entities cleanly
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True, cache_path=cache) == 0
+    warm_rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {r["status"] for r in warm_rows} == {"up-to-date"}
+
+    # Same-timestamp upgrade from partial summary to full prompt + topic items + topic messages updates Markdown and saves .revisions
+    before_task = task_md.read_bytes()
+    write_entity(raw / "tasks", "auto_weekly_1", {
+        "id": "auto_weekly_1",
+        "title": "Weekly Market Outlook",
+        "is_enabled": True,
+        "prompt": "Review global equities, FX, and rates for Singapore.",
+        "schedule_components": {"frequency": "weekly", "by_day": "MO", "by_hour": 8, "by_minute": 0},
+    }, when=1795000020.0, coverage="branch", path_str="/backend-api/automations")
+    write_entity(raw / "dots" / "topics", f"{topic_id}-items", {
+        "start": {"label": "Task started", "created_at": "2026-12-17T11:45:00Z"},
+        "has_visible_messages": True,
+        "data": [{
+            "id": "item_1",
+            "completed_at": "2026-12-17T11:51:00Z",
+            "title": "Sent the script to Hritik from personal Gmail",
+            "description": "Asked him to get the Discourse API key from JK.",
+        }],
+    }, when=1795000010.0, coverage="branch", path_str=f"/backend-api/tbo/{dot_id}/activity/topics/{topic_id}/items")
+    write_entity(raw / "dots" / "topics", f"{topic_id}-messages", {
+        "messages": [
+            {"id": "m_3", "at": 1795000009.0, "speaker": "dot", "text": "[Sent `update_discourse.py` to Hritik](https://mail.google.com/mail/u/0/)"},
+            {"id": "m_2", "at": 1795000005.0, "speaker": "dot", "text": "Got it. Just the script."},
+            {"id": "m_1", "at": 1795000001.0, "speaker": "owner", "text": "Share ~/code/exam/dumps/update_discourse.py with Hritik"},
+        ],
+        "before": None,
+    }, when=1795000010.0, coverage="branch", path_str=f"/backend-api/messaging/rooms/6b10e60a9be083eca114ab520ceebfd9/activity/topics/{topic_id}/messages")
+
+    assert b.find_pending_chatgpt_entities(raw, 10) == {"dot_topics": [], "scheduled_tasks": []}
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True, cache_path=cache) == 0
+    upgraded_rows = {r["conversationId"]: r for r in map(json.loads, capsys.readouterr().out.splitlines())}
+    assert upgraded_rows["auto_weekly_1"]["status"] == "updated"
+    assert upgraded_rows[topic_id]["status"] == "updated"
+    assert "Review global equities, FX, and rates for Singapore." in task_md.read_text()
+    assert 'coverage: "partial"' not in task_md.read_text()
+    topic_text = topic_md.read_text()
+    assert 'coverage: "partial"' not in topic_text
+    assert "## Summary" in topic_text
+    assert "**Sent the script to Hritik from personal Gmail**. Asked him to get the Discourse API key from JK." in topic_text
+    assert topic_text.index("### User") < topic_text.index("Share ~/code/exam/dumps/update_discourse.py") < topic_text.index("### Maya") < topic_text.index("Got it. Just the script.") < topic_text.index("Sent `update_discourse.py` to Hritik")
+    assert any(rev.read_bytes() == before_task for rev in (output / ".revisions").rglob("*.md"))
+
+    # reconcile_export ignores dot-topic~ and task~ Markdown owners without error
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    unmatched = str(uuid4())
+    (export_dir / "conversations-000.json").write_text(json.dumps([{"id": unmatched, "title": "Exported"}]))
+    (export_dir / "export_manifest.json").write_text(json.dumps({"logical_files": {"conversations.json": {"files": ["conversations-000.json"], "shard_count": 1}}}))
+    rec = CliRunner().invoke(b.reconcile_app, ["--export-dir", str(export_dir), "--markdown-dir", str(output), "--format", "jsonl"])
+    assert rec.exit_code == 0, rec.output
+    assert [json.loads(line)["id"] for line in rec.stdout.splitlines()] == [unmatched]

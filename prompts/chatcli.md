@@ -9,6 +9,8 @@ agy --mode auto --model gemini-4-carbon --effort medium
 Find why this failed and fix.
 Also, ensure that a `.md` extension at the end is ignored, so `chatcli open 'TDS 2026 09 GA6 Grading.md'` would work - and similarly for `claudecli open`.
 
+<!-- agy --conversation=428d1bbe-6a2e-4255-a358-a8bbd0ef6950 -->
+
 <!--
 cd ~/code/scripts
 agy

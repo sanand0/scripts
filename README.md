@@ -91,13 +91,13 @@ Here are the setup details for my laptops.
 - [callprompt](callprompt) matches audio to automatic Google Meet captions in `~/Documents/data/anand-chrome-tools/meetcaptions/` and legacy Meet and Teams exports in `~/Downloads/` or `~/Documents/`. Run `callprompt --dry-run` to preview the matches, then use `callprompt` to update `~/Downloads/transcribe.sh`. Use `callprompt --audio IITM --caption gkz-nrnj-vhr` to select a transcript by filename or header, or pass its full path with `--caption`.
 - [chars](chars) lists non-ASCII characters in files.
 - [chatcli](chatcli) opens ChatGPT through a CDP browser, prepares prompts with optional files, model URL, project, connector mentions, reasoning selection, submit/no-submit modes, and `--save [TARGET]` Markdown capture. Use `chatcli --inspect --format json | jaq .` before relying on current UI labels; examples: `chatcli --save "Draft this"`, `chatcli --file report.pdf --project "Transcripts" "Analyze this"`, `cat prompt.md | chatcli --connector "Google Drive" --format json`.
-  - `chatcli backup --verbose` updates `~/Documents/chatgpt/*.md` from `~/Documents/data/anand-chrome-tools/chatgpt-raw/`. It runs in `daily-activities`.
-  - `chatcli backup --sync` scans the full local inventory, latest 10 chats at a time.
+  - `chatcli backup --verbose` updates `~/Documents/chatgpt/*.md` from `~/Documents/data/anand-chrome-tools/chatgpt-raw/` (including Dot chats, `Dot *.md` activity topics, and `Task *.md` scheduled tasks). It runs in `daily-activities`.
+  - `chatcli backup --sync` scans the full local inventory, refreshing the latest `--limit` pending chats, incomplete Dot topics, and partial scheduled tasks in a background Edge tab.
   - `chatcli backup --reconvert --dry-run` previews safe same-version Markdown reconversion; remove `--dry-run` to apply, archiving old bytes.
   - `chatcli reconcile-export [--export-dir DIR]` lists official export UUIDs missing from the Markdown archive. It scans all shards on disk and reports manifest discrepancies without writing files.
   - `chatcli open "AI Tools"` opens the latest saved conversation with a case-insensitive title match in the default Markdown app.
 - [claudecli](claudecli) sends prompts and optional files through the signed-in Claude browser at CDP port 9222. Use `--no-submit` to leave a draft or `--save TARGET` to save the reply as Markdown.
-  - `claudecli backup --verbose` updates `~/Documents/claude/*.md` from `~/Documents/data/anand-chrome-tools/claude-raw/`. It runs in `daily-activities`.
+  - `claudecli backup --verbose` updates `~/Documents/claude/*.md` from `~/Documents/data/anand-chrome-tools/claude-raw/` (including `Duet *.md` channels, tasks, threads, and routines). Add `--sync` to open uncaptured Duet channels and task threads in a background Edge tab. It runs in `daily-activities`.
   - `claudecli open "AI Tools"` opens the latest saved Claude conversation with a case-insensitive title match.
 - [chatgpt-export](chatgpt-export) exports ChatGPT data dumps avoiding the 3-minute OpenAI server timeout via HTTP ranges in an authenticated Edge tab. Copy the export link from email, then run: `chatgpt-export`. <!-- https://chatgpt.com/c/6aed288f-c17c-83e8-91de-bc294d1654f9 -->
 - [clean_markdown.py](clean_markdown.py) normalizes Markdown list spacing (removes extra blank lines inside lists while preserving paragraph breaks). Supports file, clipboard (`--xclip`), and self-tests (`--test`).
@@ -185,7 +185,7 @@ Here are the setup details for my laptops.
 - [opencodelog.jq](opencodelog.jq) converts OpenCode session logs to Markdown (from `opencode export sessionID`) but I rarely use it since I don't use OpenCode much.
 - [codextools.py](codextools.py) lists tools used by Codex
 - [codexerrors.py](codexerrors.py) lists tool errors by Codex
-- [music-intro](music-intro) makes an RJ-style Tamil intro for a song in `~/Music`, as long as the facts Gemini finds deserve (or about `--seconds N`): Gemini with Google Search writes the film scene, trivia and credits, Gemini TTS voices it (alternating female/male), saved as a mono `~/Music/Intro/Film.Song.Intro N.mp3` with the script as its lyrics and the sources in a comment. Takes several songs at once and prints what each cost (~$0.01-0.02, mostly the voice). `--must-search` thinks, retries and saves nothing unless Gemini cites a search; `--text-only` prints just the script. Examples: `music-intro 'oru paadhi'`, `music-intro 'oru paadhi' 'nila athu'`, `music-intro 'oru paadhi' --seconds 60 --must-search`, `music-intro 'nila athu' --text-only`.
+- [music-intro](music-intro) makes an RJ-style Tamil intro for a song in `~/Music`, saved as `~/Music/Intro/Film.Song.Intro N.mp3` with script in lyrics. Cost: ~1c/song. `--text-only` prints the script (very cheap).
 - [podcast.py](podcast.py) renders speaker-labeled Markdown into a compact MP3 or Opus podcast with Gemini TTS, cached per segment for cheap resumes. Examples: `podcast.py notes.md --dry-run`, `podcast.py notes.md --output episode.mp3`, `podcast.py notes.md --parallel 8`.
 
 ## jq scripts

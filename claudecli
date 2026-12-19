@@ -27,6 +27,9 @@ from pathlib import Path
 import re
 import sys
 from tempfile import NamedTemporaryFile
+import time
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 import typer
 
@@ -42,6 +45,10 @@ MARKDOWN_DIR = Path.home() / "Documents/claude"
 CACHE_DIR = Path.home() / ".cache/sanand-scripts/claudecli"
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 LINK = rf"https://claude\.(?:ai|com)/(?:project/{UUID}/)?chat/({UUID})"
+DUET_LINK = (r"https://claude\.(?:ai|com)/duet(?:/(chan_[A-Za-z0-9_-]+)"
+             r"|\?pane=tasks&task=([A-Za-z0-9_-]+)(?:&in=chan_[A-Za-z0-9_-]+)?"
+             r"|\?trigger=(trig_[A-Za-z0-9_-]+))")
+SAFE_DUET_ID = r"[A-Za-z0-9_-]{4,128}"
 ROOTS = {None, "", "00000000-0000-4000-8000-000000000000", "00000000-0000-0000-0000-000000000000"}
 HASH = r"[0-9a-f]{64}"
 MESSAGE_BODY = ("text", "attachments", "files", "files_v2")
@@ -298,9 +305,16 @@ def read_markdown(path: Path) -> tuple[str, dict, str] | None:
         return None
     header = re.split(rb"\r?\n(?=[^\r\n])(?!- )", data, maxsplit=1)[0].decode("utf-8", errors="replace")
     if link := re.search(rf"^- Link: {LINK}\s*$", header, re.M):
-        fields = dict(re.findall(r"^- (Updated|Account|Organization|Capture SHA-256|Renderer): ([^\r\n]+)", header, re.M))
+        fields = dict(re.findall(r"^- (Updated|Account|Organization|Capture SHA-256|Coverage|Renderer): ([^\r\n]+)", header, re.M))
         title = header.splitlines()[0].removeprefix("# ").strip()
         return link[1], fields, title
+    if duet := re.search(rf"^- Link: {DUET_LINK}\s*$", header, re.M):
+        owner = (f"duet-channel~{duet[1]}" if duet[1]
+                 else f"duet-task~{duet[2]}" if duet[2]
+                 else f"duet-trigger~{duet[3]}")
+        fields = dict(re.findall(r"^- (Updated|Account|Organization|Capture SHA-256|Coverage|Renderer): ([^\r\n]+)", header, re.M))
+        title = header.splitlines()[0].removeprefix("# ").strip()
+        return owner, fields, title
     return None
 
 
@@ -419,7 +433,7 @@ def read_capture_info(path: Path) -> dict:
     if not re.fullmatch(UUID, cid):
         raise ValueError("Invalid observation conversation UUID")
     verify_info(info, org, cid)
-    return dict(id=cid, **{key: info.get(key) for key in ("hash", "path", "coverage", "updateTime", "cache")})
+    return dict(id=cid, **{key: info.get(key) for key in ("hash", "path", "coverage", "updateTime", "cache", "accountId")})
 
 
 def save_markdown(path: Path, replacement: bytes, org: str, cid: str, old: bytes | None) -> None:
@@ -514,8 +528,9 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, latest: int | flo
                  f"- Updated: {stamp(when)}", f"- Capture SHA-256: {info['hash']}"]
         if isinstance(created, str) and "\n" not in created and "\r" not in created:
             lines.append(f"- Created: {created}")
-        if matches and (account := matches[0][1].get("Account")):
-            lines.append(f"- Account: {account}")
+        account = (matches and matches[0][1].get("Account")) or info.get("accountId")
+        if isinstance(account, str) and account.strip() and "\n" not in account and "\r" not in account:
+            lines.append(f"- Account: {account.strip()}")
         content = "\n\n".join(map(turn, rows)) + "\n"
         replacement = ("\n".join(lines) + "\n- Renderer: 2\n\n" + content).encode()
     if not dry_run:
@@ -528,16 +543,574 @@ def publish(folder: Path, org: str, cid: str, selected: tuple, latest: int | flo
     return dict(result, status=status)
 
 
+def verified_duet_file(path: Path) -> tuple[dict, dict]:
+    data = path.read_bytes()
+    info = read_object(path.with_suffix(".backup.json").read_bytes())
+    when = info.get("updateTime")
+    if (info.get("format") != 1 or not re.fullmatch(HASH, info.get("hash") or "")
+            or checksum(data) != info["hash"] or info.get("coverage") not in {"branch", "tree", "partial"}
+            or (when is not None and (type(when) not in (int, float) or not math.isfinite(when) or when < 0))):
+        raise ValueError(f"Invalid Duet capture metadata or hash mismatch: {path.name}")
+    return read_object(data), info
+
+
+def render_duet_message(row: dict, heading: str = "##") -> str:
+    if not isinstance(row, dict):
+        return ""
+    raw_body = row.get("body")
+    body_parts = []
+    if isinstance(raw_body, str) and raw_body.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(raw_body)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("kind"), str):
+            kind = parsed["kind"]
+            if kind == "suggested_replies" and not row.get("attached_outputs") and not row.get("attachments"):
+                return ""
+            if kind == "aibo_task_thread":
+                label = parsed.get("text") or parsed.get("task_id") or "Task"
+                body_parts.append(f"Task thread: **{label}**")
+            elif kind == "status":
+                body_parts.append(details("Status update", str(parsed.get("text") or fence(parsed, "json"))))
+            elif kind == "activity":
+                label = str(parsed.get("text_named") or parsed.get("text") or "Activity").strip()
+                thing = parsed.get("thing_name")
+                body_parts.append(f"_{label} `{thing}`_" if thing else f"_{label}_")
+            elif kind == "message_routed":
+                body_parts.append(f"_{parsed.get('text') or 'Routed to thread.'}_")
+            elif kind == "session_rating":
+                resp = f" (`{parsed['response']}`)" if parsed.get("response") else ""
+                body_parts.append(f"_{parsed.get('text') or 'Task rating'}_{resp}")
+            elif kind == "widget":
+                inp = parsed.get("input") if isinstance(parsed.get("input"), dict) else {}
+                w_name = " — ".join(filter(None, [inp.get("integration_name"), inp.get("mcp_tool_name")])) or parsed.get("family") or "Widget"
+                body_parts.append(details(f"Widget: {w_name}", fence(inp or parsed, "json")))
+            elif kind != "suggested_replies":
+                body_parts.append(details(f"Event: {kind}", fence(parsed, "json")))
+        elif isinstance(raw_body, str) and raw_body.strip():
+            body_parts.append(raw_body.rstrip("\n"))
+    elif isinstance(raw_body, str) and raw_body.strip():
+        body_parts.append(raw_body.rstrip("\n"))
+
+    for card in row.get("cards") or []:
+        if isinstance(card, dict):
+            c_text = card.get("question") or card.get("title") or card.get("facts") or ""
+            if isinstance(c_text, str) and c_text.strip():
+                body_parts.append(f"> **Card:** {c_text.strip()}")
+
+    outputs = []
+    for out in row.get("attached_outputs") or []:
+        if isinstance(out, dict):
+            name = str(out.get("filename") or out.get("title") or out.get("href") or "Output").strip()
+            href = out.get("href")
+            outputs.append(f"- [{name}]({href})" if isinstance(href, str) and href.startswith("http") else f"- {name}")
+    for att in row.get("attachments") or []:
+        if isinstance(att, dict):
+            name = str(att.get("file_name") or att.get("filename") or att.get("name") or "Attachment").strip()
+            outputs.append(f"- Attachment: {name}")
+    if outputs:
+        body_parts.append("\n".join(outputs))
+
+    if not body_parts:
+        return ""
+    role = "User" if row.get("author_account_id") else "System" if row.get("server_notice") else "Assistant"
+    created = row.get("created_at")
+    prefix = [f"{heading} {role}"]
+    if isinstance(created, str) and created.strip() and "\n" not in created:
+        prefix.append(f"_{created.strip()}_")
+    return "\n\n".join([*prefix, *body_parts])
+
+
+def sort_duet_rows(rows: list) -> list[dict]:
+    valid = [r for r in rows if isinstance(r, dict)]
+    return sorted(valid, key=lambda r: (version(str(r.get("created_at") or "")), str(r.get("id") or "")))
+
+
+def render_duet_channel(chan_id: str, chan_name: str, value: dict, threads_by_root: dict[str, dict]) -> tuple[str, str, int]:
+    title = f"Duet — {chan_name}" if chan_name else f"Duet — {chan_id}"
+    rows = sort_duet_rows(value.get("data") or [])
+    turns = []
+    msg_count = 0
+    for row in rows:
+        rendered = render_duet_message(row, "##")
+        if rendered:
+            turns.append(rendered)
+            msg_count += 1
+        mid = row.get("id")
+        if isinstance(mid, str) and mid in threads_by_root:
+            t_rows = sort_duet_rows(threads_by_root[mid].get("data") or [])
+            for t_row in t_rows:
+                if t_row.get("id") == mid:
+                    continue
+                sub = render_duet_message(t_row, "### Thread —")
+                if sub:
+                    turns.append(sub)
+                    msg_count += 1
+    return title, ("\n\n".join(turns) + "\n") if turns else "", msg_count
+
+
+def render_duet_task(task_id: str, chan_id: str, chan_name: str, value: dict,
+                     thread_value: dict | None, channel_names: dict[str, str],
+                     *, prior_thread_value: dict | None = None,
+                     channel_messages: list[dict] | None = None) -> tuple[str, str, int]:
+    data = value.get("data") if isinstance(value.get("data"), dict) else value
+    raw_title = str(data.get("title") or (value.get("card") or {}).get("title") or task_id).strip()
+    moved_to_task = data.get("movedToTaskId")
+    moved_to_chan = data.get("movedToRoomId")
+    suffix = f" ({chan_name or chan_id})" if moved_to_task and (chan_name or chan_id) else " (moved)" if moved_to_task else ""
+    title = f"Duet — {raw_title}{suffix}"
+
+    sections = []
+    meta_lines = []
+    status_parts = ["Done" if data.get("done") else str(data.get("section") or "open")]
+    if data.get("retired"):
+        status_parts.append("retired")
+    t_state = (data.get("threadState") or {}).get("status") if isinstance(data.get("threadState"), dict) else None
+    if t_state:
+        status_parts.append(str(t_state))
+    meta_lines.append(f"- **Status:** {', '.join(status_parts)}")
+    if chan_name or chan_id:
+        label = f"{chan_name} (`{chan_id}`)" if chan_name and chan_id and chan_name != chan_id else (chan_name or chan_id)
+        meta_lines.append(f"- **Channel:** {label}")
+    session_id = value.get("thread_own_session_id") or data.get("threadOwnSessionId")
+    if isinstance(session_id, str) and session_id:
+        meta_lines.append(f"- **Session:** `{session_id}`")
+    if moved_to_task:
+        dest = channel_names.get(str(moved_to_chan or ""), str(moved_to_chan or ""))
+        meta_lines.append(f"- **Moved to:** `{moved_to_task}`" + (f" in {dest}" if dest else ""))
+    if data.get("priorTaskId"):
+        src = channel_names.get(str(data.get("priorChannelId") or ""), str(data.get("priorChannelId") or ""))
+        meta_lines.append(f"- **Moved from:** `{data['priorTaskId']}`" + (f" in {src}" if src else ""))
+    sections.append("## Overview\n\n" + "\n".join(meta_lines))
+
+    found = data.get("found") if isinstance(data.get("found"), dict) else {}
+    desc_blocks = []
+    if isinstance(data.get("description"), str) and data["description"].strip():
+        desc_blocks.append(data["description"].strip())
+    elif isinstance(found.get("summary"), str) and found["summary"].strip():
+        desc_blocks.append(found["summary"].strip())
+    if isinstance(found.get("why"), str) and found["why"].strip() and found["why"].strip() != (data.get("description") or "").strip():
+        desc_blocks.append(f"**Why:** {found['why'].strip()}")
+    if isinstance(data.get("outcome"), str) and data["outcome"].strip():
+        desc_blocks.append(f"**Outcome:** {data['outcome'].strip()}")
+    card = value.get("card") if isinstance(value.get("card"), dict) else {}
+    needs = data.get("needsYou") if isinstance(data.get("needsYou"), dict) else {}
+    question = needs.get("question") or card.get("question")
+    if isinstance(question, str) and question.strip():
+        desc_blocks.append(f"**Prompt / Question:** {question.strip()}")
+    if isinstance(card.get("facts"), str) and card["facts"].strip():
+        desc_blocks.append(f"**Facts:** {card['facts'].strip()}")
+    note_next = (data.get("note") or {}).get("next") if isinstance(data.get("note"), dict) else None
+    res_msg = data.get("resultMessage")
+    res_step = res_msg.get("step") if isinstance(res_msg, dict) else res_msg if isinstance(res_msg, str) else None
+    latest_note = note_next or res_step
+    if isinstance(latest_note, str) and latest_note.strip():
+        desc_blocks.append(f"**Latest status:** {latest_note.strip()}")
+    if desc_blocks:
+        sections.append("\n\n".join(desc_blocks))
+
+    steps = data.get("steps") or found.get("suggestedSteps")
+    if isinstance(steps, list) and steps:
+        step_lines = []
+        for item in steps:
+            if not isinstance(item, dict):
+                continue
+            done_box = "[x]" if item.get("state") in {"completed", "done"} or item.get("done") else "[ ]"
+            s_title = str(item.get("step") or item.get("title") or "").strip()
+            s_res = str(item.get("result") or "").strip()
+            s_content = str(item.get("content") or "").strip()
+            if s_title and s_res and s_res != s_title:
+                step_lines.append(f"- {done_box} **{s_title}** — {s_res}")
+            elif s_title and s_content and s_content != s_title and not s_content.startswith(f"{s_title}:"):
+                step_lines.append(f"- {done_box} **{s_title}** — {s_content}")
+            elif s_content:
+                step_lines.append(f"- {done_box} {s_content}")
+            elif s_title:
+                step_lines.append(f"- {done_box} {s_title}")
+        if step_lines:
+            sections.append("## Steps\n\n" + "\n".join(step_lines))
+
+    noted = data.get("noted") if isinstance(data.get("noted"), dict) else {}
+    update_lines = []
+    for res in noted.get("resources") or []:
+        if isinstance(res, dict) and res.get("name"):
+            detail_str = f" ({res['detail']})" if res.get("detail") else ""
+            update_lines.append(f"- Resource: **{res['name']}**{detail_str}")
+    for upd in [*(noted.get("updates") or []), *(found.get("updates") or [])]:
+        if isinstance(upd, dict) and upd.get("text"):
+            prefix = f" _{upd['at']}_:" if upd.get("at") else f" **{upd['label']}**:" if upd.get("label") else ""
+            update_lines.append(f"-{prefix} {str(upd['text']).strip()}")
+    if update_lines:
+        sections.append("## Notes & Resources\n\n" + "\n".join(update_lines))
+
+    msg_count = 1
+    if isinstance(prior_thread_value, dict) and isinstance(prior_thread_value.get("data"), list):
+        p_turns = [render_duet_message(r, "###") for r in sort_duet_rows(prior_thread_value["data"])]
+        p_turns = [t for t in p_turns if t]
+        if p_turns:
+            sections.append("## Earlier Thread\n\n" + "\n\n".join(p_turns))
+            msg_count += len(p_turns)
+
+    thread_root = data.get("threadRootId")
+    if isinstance(thread_value, dict) and isinstance(thread_value.get("data"), list):
+        raw_t_rows = [*(thread_value.get("earlier_turns") or []), *thread_value["data"]]
+        seen_ids = set()
+        deduped = []
+        for r in sort_duet_rows(raw_t_rows):
+            rid = r.get("id")
+            if rid and rid in seen_ids:
+                continue
+            if rid:
+                seen_ids.add(rid)
+            deduped.append(r)
+        t_turns = [render_duet_message(r, "###") for r in deduped]
+        t_turns = [t for t in t_turns if t]
+        if t_turns:
+            sections.append("## Thread\n\n" + "\n\n".join(t_turns))
+            msg_count += len(t_turns)
+    else:
+        if channel_messages:
+            c_turns = [render_duet_message(r, "###") for r in sort_duet_rows(channel_messages)]
+            c_turns = [t for t in c_turns if t]
+            if c_turns:
+                sections.append("## Channel Updates\n\n" + "\n\n".join(c_turns))
+                msg_count += len(c_turns)
+        if isinstance(thread_root, str) and thread_root and not moved_to_task:
+            sections.append(f"_Thread `{thread_root}` has not been opened in the browser yet._")
+
+    return title, "\n\n".join(sections) + "\n", msg_count
+
+
+def render_duet_trigger(trig_id: str, value: dict, channel_names: dict[str, str]) -> tuple[str, str, int]:
+    raw_name = str(value.get("name") or value.get("title") or trig_id).strip()
+    title = f"Duet — {raw_name}"
+    lines = [
+        f"- **Enabled:** {'Yes' if value.get('enabled') else 'No'}",
+    ]
+    if value.get("cron_expression"):
+        lines.append(f"- **Cron:** `{value['cron_expression']}`")
+    chan_id = value.get("hearth_channel_id")
+    if isinstance(chan_id, str) and chan_id:
+        c_name = channel_names.get(chan_id)
+        lines.append(f"- **Channel:** {f'{c_name} (`{chan_id}`)' if c_name else f'`{chan_id}`'}")
+    if value.get("next_run_at"):
+        lines.append(f"- **Next run:** {value['next_run_at']}")
+    last_run = value.get("last_run") if isinstance(value.get("last_run"), dict) else {}
+    if last_run:
+        status = last_run.get("status") or last_run.get("state") or "unknown"
+        when_str = last_run.get("finished_at") or last_run.get("fired_at") or ""
+        sess = f" (`{last_run['session_id']}`)" if last_run.get("session_id") else ""
+        lines.append(f"- **Last run:** {status}{f' at {when_str}' if when_str else ''}{sess}")
+    sections = ["## Schedule\n\n" + "\n".join(lines)]
+    prompt = (value.get("derived_state") or {}).get("prompt") if isinstance(value.get("derived_state"), dict) else None
+    if not prompt and isinstance(value.get("job_config"), dict):
+        prompt = value["job_config"].get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        sections.append("## Prompt\n\n" + prompt.strip())
+    return title, "\n\n".join(sections) + "\n", 1
+
+
+def collect_duet_specs(folder: Path) -> list[dict]:
+    duet_dir = folder / "duet"
+    if not duet_dir.is_dir():
+        return []
+    org = folder.name
+    channel_names: dict[str, str] = {}
+    chan_cat_path = duet_dir / "channels" / "catalog.json"
+    if chan_cat_path.is_file():
+        try:
+            for cid, entry in read_object(chan_cat_path.read_bytes()).items():
+                if isinstance(entry, dict) and isinstance(entry.get("title"), str) and entry["title"].strip():
+                    channel_names[cid] = entry["title"].strip()
+        except (OSError, ValueError):
+            pass
+    for entry in scan(duet_dir / "channels", "-meta.json"):
+        if entry.name.endswith(".backup.json"):
+            continue
+        try:
+            meta_val, _ = verified_duet_file(Path(entry.path))
+            ch = meta_val.get("channel") if isinstance(meta_val.get("channel"), dict) else meta_val
+            if isinstance(ch.get("id"), str) and isinstance(ch.get("name"), str) and ch["name"].strip():
+                channel_names[ch["id"]] = ch["name"].strip()
+        except (OSError, ValueError):
+            pass
+
+    task_threads: dict[str, tuple[Path, dict]] = {}
+    discussion_threads: dict[str, list[tuple[Path, dict]]] = defaultdict(list)
+    for entry in scan(duet_dir / "threads", ".json"):
+        if entry.name.endswith(".backup.json"):
+            continue
+        p = Path(entry.path)
+        t_id = p.stem
+        if not re.fullmatch(SAFE_DUET_ID, t_id):
+            continue
+        try:
+            t_info = read_object(p.with_suffix(".backup.json").read_bytes())
+        except (OSError, ValueError):
+            continue
+        task_threads[t_id] = (p, t_info)
+        if not t_info.get("taskId") and isinstance(t_info.get("channelId"), str):
+            discussion_threads[t_info["channelId"]].append((p, t_info))
+
+    specs = []
+    channel_timelines: dict[str, tuple[Path, dict[str, dict]]] = {}
+    # 1. Channels
+    for entry in scan(duet_dir / "channels", ".json"):
+        name = entry.name
+        if name == "catalog.json" or name.endswith((".backup.json", "-meta.json", "-artifacts.json")):
+            continue
+        p = Path(entry.path)
+        chan_id = p.stem
+        if not re.fullmatch(r"chan_[A-Za-z0-9_-]+", chan_id):
+            continue
+        try:
+            c_val = read_object(p.read_bytes())
+            c_by_id = {m["id"]: m for m in (c_val.get("data") or []) if isinstance(m, dict) and isinstance(m.get("id"), str)}
+            channel_timelines[chan_id] = (p, c_by_id)
+        except (OSError, ValueError):
+            pass
+        extra_paths = [tp for tp, _ in discussion_threads.get(chan_id, [])]
+        stamps = [[p.name, file_stamp(p), file_stamp(p.with_suffix(".backup.json"))],
+                  *[[tp.name, file_stamp(tp), file_stamp(tp.with_suffix(".backup.json"))] for tp in extra_paths]]
+        try:
+            info = read_object(p.with_suffix(".backup.json").read_bytes())
+            latest = max([info.get("updateTime") or 0, *[ti.get("updateTime") or 0 for _, ti in discussion_threads.get(chan_id, [])]])
+        except (OSError, ValueError):
+            info, latest = None, 0
+        specs.append(dict(
+            kind="duet-channel", org=org, owner=f"duet-channel~{chan_id}", public_id=chan_id,
+            link=f"{URL}/duet/{chan_id}", primary=p, extra=extra_paths, stamps=stamps,
+            chan_name=channel_names.get(chan_id, ""), channel_names=channel_names, latest=latest,
+        ))
+
+    # 2. Tasks
+    task_cat: dict = {}
+    task_cat_path = duet_dir / "tasks" / "catalog.json"
+    if task_cat_path.is_file():
+        try:
+            task_cat = read_object(task_cat_path.read_bytes())
+        except (OSError, ValueError):
+            task_cat = {}
+    raw_tasks_by_id: dict[str, dict] = {}
+    for entry in scan(duet_dir / "tasks", ".json"):
+        name = entry.name
+        if name in {"catalog.json", "request-cards.json"} or name.endswith((".backup.json", "-tasks.json")):
+            continue
+        p = Path(entry.path)
+        if re.fullmatch(SAFE_DUET_ID, p.stem):
+            try:
+                raw_tasks_by_id[p.stem] = read_object(p.read_bytes())
+            except (OSError, ValueError):
+                pass
+    duplicate_task_titles: set[str] = set()
+    seen_task_titles: dict[str, str] = {}
+    for tid, raw_t in raw_tasks_by_id.items():
+        d = raw_t.get("data") if isinstance(raw_t.get("data"), dict) else raw_t
+        if d.get("movedToTaskId"):
+            continue
+        t_str = str(d.get("title") or (raw_t.get("card") or {}).get("title") or tid).strip().casefold()
+        if t_str in seen_task_titles:
+            duplicate_task_titles.add(t_str)
+        else:
+            seen_task_titles[t_str] = tid
+
+    for entry in scan(duet_dir / "tasks", ".json"):
+        name = entry.name
+        if name in {"catalog.json", "request-cards.json"} or name.endswith((".backup.json", "-tasks.json")):
+            continue
+        p = Path(entry.path)
+        task_id = p.stem
+        if not re.fullmatch(SAFE_DUET_ID, task_id):
+            continue
+        cat_entry = task_cat.get(task_id) if isinstance(task_cat.get(task_id), dict) else {}
+        try:
+            info = read_object(p.with_suffix(".backup.json").read_bytes())
+        except (OSError, ValueError):
+            info = None
+        chan_id = str((info or {}).get("channelId") or cat_entry.get("channelId") or "")
+        raw_task = raw_tasks_by_id.get(task_id) or {}
+        t_data = raw_task.get("data") if isinstance(raw_task.get("data"), dict) else raw_task
+        thread_root = cat_entry.get("threadRootId") or t_data.get("threadRootId")
+        prior_root = t_data.get("priorThreadRootId")
+        thread_pair = task_threads.get(str(thread_root)) if thread_root else None
+        if not thread_pair:
+            thread_pair = next(((tp, ti) for tp, ti in task_threads.values() if ti.get("taskId") == task_id), None)
+        prior_pair = task_threads.get(str(prior_root)) if prior_root and str(prior_root) != str(thread_root) else None
+        extra_paths = [pair[0] for pair in (thread_pair, prior_pair) if pair]
+        stamps = [[p.name, file_stamp(p), file_stamp(p.with_suffix(".backup.json"))],
+                  *[[tp.name, file_stamp(tp), file_stamp(tp.with_suffix(".backup.json"))] for tp in extra_paths]]
+        chan_msgs: list[dict] = []
+        if not thread_pair and chan_id in channel_timelines:
+            c_path, c_by_id = channel_timelines[chan_id]
+            want_ids = []
+            for cand in [t_data.get("originMessageId"),
+                         *((r.get("messageId") for r in (t_data.get("reports") or []) if isinstance(r, dict))),
+                         (t_data.get("resultMessage") or {}).get("messageId") if isinstance(t_data.get("resultMessage"), dict) else None,
+                         (t_data.get("found") or {}).get("toldInMessageId") if isinstance(t_data.get("found"), dict) else None]:
+                if isinstance(cand, str) and cand in c_by_id and cand not in want_ids:
+                    want_ids.append(cand)
+            if want_ids:
+                chan_msgs = [c_by_id[mid] for mid in want_ids]
+                stamps.append([c_path.name, file_stamp(c_path)])
+        latest = max([
+            (info or {}).get("updateTime") or 0,
+            (thread_pair[1].get("updateTime") or 0) if thread_pair else 0,
+            (prior_pair[1].get("updateTime") or 0) if prior_pair else 0,
+        ])
+        link = f"{URL}/duet?pane=tasks&task={task_id}&in={chan_id}" if chan_id else f"{URL}/duet?pane=tasks&task={task_id}"
+        t_title_norm = str(t_data.get("title") or (raw_task.get("card") or {}).get("title") or task_id).strip().casefold()
+        specs.append(dict(
+            kind="duet-task", org=org, owner=f"duet-task~{task_id}", public_id=task_id,
+            link=link, primary=p, extra=extra_paths,
+            thread_path=thread_pair[0] if thread_pair else None,
+            prior_thread_path=prior_pair[0] if prior_pair else None,
+            thread_root=str(thread_root or ""), prior_root=str(prior_root or ""),
+            prior_task_id=str(t_data.get("priorTaskId") or ""),
+            prior_chan_id=str(t_data.get("priorChannelId") or ""),
+            moved_to_task_id=str(t_data.get("movedToTaskId") or ""),
+            chan_msgs=chan_msgs, disambiguate_chan=t_title_norm in duplicate_task_titles,
+            stamps=stamps, chan_id=chan_id,
+            chan_name=channel_names.get(chan_id, ""), channel_names=channel_names, latest=latest,
+        ))
+
+    # 3. Triggers / Routines
+    for entry in scan(duet_dir / "triggers", ".json"):
+        name = entry.name
+        if name == "catalog.json" or name.endswith(".backup.json"):
+            continue
+        p = Path(entry.path)
+        trig_id = p.stem
+        if not re.fullmatch(r"trig_[A-Za-z0-9_-]+", trig_id):
+            continue
+        try:
+            info = read_object(p.with_suffix(".backup.json").read_bytes())
+            latest = info.get("updateTime") or 0
+        except (OSError, ValueError):
+            latest = 0
+        specs.append(dict(
+            kind="duet-trigger", org=org, owner=f"duet-trigger~{trig_id}", public_id=trig_id,
+            link=f"{URL}/duet?trigger={trig_id}", primary=p, extra=[],
+            stamps=[[p.name, file_stamp(p), file_stamp(p.with_suffix(".backup.json"))]],
+            channel_names=channel_names, latest=latest,
+        ))
+    return specs
+
+
+def publish_duet_spec(output: Path, spec: dict, matches: list, dry_run: bool) -> tuple[dict, list[str]]:
+    warnings: list[str] = []
+    org, owner, kind = spec["org"], spec["owner"], spec["kind"]
+    val, info = verified_duet_file(spec["primary"])
+    hash_parts = [info["hash"]]
+    latest = info.get("updateTime") or 0
+    created = None
+    if kind == "duet-channel":
+        threads_map = {}
+        for tp in spec["extra"]:
+            try:
+                t_val, t_info = verified_duet_file(tp)
+                threads_map[tp.stem] = t_val
+                hash_parts.append(f"{tp.stem}:{t_info['hash']}")
+                latest = max(latest, t_info.get("updateTime") or 0)
+            except (OSError, ValueError) as exc:
+                warnings.append(str(exc))
+        title, body, count = render_duet_channel(spec["public_id"], spec["chan_name"], val, threads_map)
+        if not body:
+            return dict(title=title, kind=kind, status="deferred", reason="No Duet channel messages captured."), warnings
+    elif kind == "duet-task":
+        t_val = prior_val = None
+        if spec.get("thread_path"):
+            try:
+                t_val, t_info = verified_duet_file(spec["thread_path"])
+                hash_parts.append(f"thread:{t_info['hash']}")
+                latest = max(latest, t_info.get("updateTime") or 0)
+            except (OSError, ValueError) as exc:
+                warnings.append(str(exc))
+        if spec.get("prior_thread_path"):
+            try:
+                prior_val, p_info = verified_duet_file(spec["prior_thread_path"])
+                hash_parts.append(f"prior:{p_info['hash']}")
+                latest = max(latest, p_info.get("updateTime") or 0)
+            except (OSError, ValueError) as exc:
+                warnings.append(str(exc))
+        if spec.get("chan_msgs") and t_val is None:
+            hash_parts.append("chan:" + checksum(json.dumps(spec["chan_msgs"], sort_keys=True).encode()))
+        data = val.get("data") if isinstance(val.get("data"), dict) else val
+        created = data.get("createdAt")
+        title, body, count = render_duet_task(
+            spec["public_id"], spec["chan_id"], spec["chan_name"], val, t_val, spec["channel_names"],
+            prior_thread_value=prior_val, channel_messages=spec.get("chan_msgs"),
+        )
+        if spec.get("disambiguate_chan") and not data.get("movedToTaskId") and (spec["chan_name"] or spec["chan_id"]):
+            title = f"{title} ({spec['chan_name'] or spec['chan_id']})"
+    else:
+        created = val.get("created_at")
+        title, body, count = render_duet_trigger(spec["public_id"], val, spec["channel_names"])
+
+    title = " ".join(title.split()) or spec["public_id"]
+    combined_hash = hash_parts[0] if len(hash_parts) == 1 else checksum("|".join(hash_parts).encode())
+    coverage = info["coverage"]
+    when = latest or info.get("finishedAt") or 0
+    path = markdown_path(output, title, owner, org, matches)
+    result = dict(title=title, kind=kind, source="current", file=path.name, messages=count)
+    if len(matches) > 1:
+        return dict(result, status="held", warning="Conflicting Markdown paths"), warnings
+    previous_path = matches[0][0] if matches else None
+    if previous_path and previous_path != path and os.path.lexists(path):
+        return dict(result, status="held", warning=f"Target already exists: {path.name}"), warnings
+
+    if matches:
+        metadata = matches[0][1]
+        previous_ver = version(metadata.get("Updated", ""))
+        if not previous_ver:
+            return dict(result, status="held", warning=f"Unknown update time in {path.name}"), warnings
+        prev_cov = metadata.get("Coverage")
+        if previous_ver > when + 0.001 or (coverage == "partial" and prev_cov not in {None, "partial"} and previous_ver >= when - 0.001):
+            changed = sync_mtime(previous_path, max(updated_milliseconds(metadata.get("Updated", "")), when), dry_run) if when else False
+            return dict(result, file=previous_path.name, status="would-update" if dry_run and changed else "done" if changed else "up-to-date"), warnings
+        if (abs(previous_ver - when) <= 0.001 and metadata.get("Capture SHA-256") == combined_hash
+                and metadata.get("Renderer") == "3" and matches[0][2] == title and previous_path == path):
+            changed = sync_mtime(path, when, dry_run) if when else False
+            return dict(result, status="would-update" if dry_run and changed else "done" if changed else "up-to-date"), warnings
+
+    lines = [
+        f"# {title}", "",
+        f"- Link: {spec['link']}",
+        f"- Organization: {org}",
+    ]
+    if when:
+        lines.append(f"- Updated: {stamp(when)}")
+    lines.append(f"- Capture SHA-256: {combined_hash}")
+    if coverage == "partial":
+        lines.append("- Coverage: partial")
+    if isinstance(created, str) and created.strip() and "\n" not in created and "\r" not in created:
+        lines.append(f"- Created: {created.strip()}")
+    account = (matches and matches[0][1].get("Account")) or info.get("accountId")
+    if isinstance(account, str) and account.strip() and "\n" not in account and "\r" not in account:
+        lines.append(f"- Account: {account.strip()}")
+    replacement = ("\n".join(lines) + "\n- Renderer: 3\n\n" + body).encode()
+    if not dry_run:
+        old = previous_path.read_bytes() if previous_path else None
+        save_markdown(path, replacement, org, owner, old)
+        if when:
+            sync_mtime(path, when, dry_run)
+        if previous_path and previous_path != path:
+            previous_path.unlink()
+    status = ("would-update" if matches else "would-create") if dry_run else "done"
+    return dict(result, status=status, _hash=combined_hash, _when=when), warnings
+
+
 def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) -> int:
     scope = checksum(json.dumps([str(raw), str(output)]).encode())
     cache_path = CACHE_DIR / f"raw-{scope}.json"
     revision = cache_version(Path(__file__), Path(conversation_renames.__file__))
     previous = load_cache(cache_path, revision)
-    state = dict(version=revision, markdown={}, observations={}, sidecars={}, catalogs={}, renames={}, chats={})
+    state = dict(version=revision, markdown={}, observations={}, sidecars={}, catalogs={}, renames={}, chats={}, duet={})
     renames = conversation_renames.captured_renames(
         raw / "events", "claude", previous.get("renames", {}), state["renames"]
     )
     inputs = []
+    duet_specs = []
     scopes = defaultdict(set)
     folders = {p for p in raw.iterdir() if re.fullmatch(UUID, p.name) and p.is_dir()}
     for folder in sorted(folders | {raw / org for org, _ in renames}):
@@ -576,11 +1149,16 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
             inputs.append((latest, folder, cid, info, eligible, warning, catalog.get(cid),
                            file_stamp(capture) if info else None))
             scopes[cid].add(folder.name)
-    if not inputs:
+        for spec in collect_duet_specs(folder):
+            duet_specs.append(spec)
+            scopes[spec["owner"]].add(folder.name)
+    if not inputs and not duet_specs:
         raise ValueError(f"No Claude conversation snapshots in {raw}. Enable Claude backups in anand-chrome-tools.")
     # Sort by the timestamp reported in each status row, placing unknown dates last.
     inputs.sort(key=lambda item: item[0] or math.inf)
+    duet_specs.sort(key=lambda item: (item["latest"] or math.inf, item["org"], item["owner"]))
     update_times = {(folder.name, cid): latest for latest, folder, cid, *_ in inputs if latest}
+    update_times.update({(spec["org"], spec["owner"]): spec["latest"] for spec in duet_specs if spec["latest"]})
     normalize_markdown_mtimes(output, dry_run, previous.get("markdown", {}), state["markdown"],
                               update_times, scopes)
     index = markdown_index(output, scopes, previous.get("markdown", {}), state["markdown"])
@@ -703,12 +1281,197 @@ def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) 
             typer.echo(f"{icon} {label:<{width}}\t{cid}\t{row['updated'] or '—'}\t{row['title']}")
         elif not severity:
             typer.echo(f"{cid}\t{row['status']}\t{row['title']}")
+
+    for spec in duet_specs:
+        org, owner, public_id = spec["org"], spec["owner"], spec["public_id"]
+        matches = [m for m in index[owner] if m[1].get("Organization") == org or
+                   (not m[1].get("Organization") and len(scopes[owner]) == 1)]
+        key = dict(
+            stamps=spec["stamps"],
+            markdown=[[p.name, state["markdown"][p.name][0]] for p, _, _ in matches],
+        )
+        name = f"{org}/{owner}"
+        saved = previous.get("duet", {}).get(name)
+        if saved and key == saved[0]:
+            state["duet"][name] = saved
+            row, severity = saved[1:]
+        else:
+            warnings = []
+            try:
+                res, w_list = publish_duet_spec(output, spec, matches, dry_run)
+                warnings.extend(w_list)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                res = dict(title=public_id, kind=spec["kind"], status="error")
+                warnings.append(str(exc))
+            written_hash = res.pop("_hash", None)
+            written_when = res.pop("_when", spec["latest"])
+            if res.get("warning"):
+                warnings.append(res["warning"])
+            severity = None
+            if res["status"] == "error":
+                failures += 1
+            if warnings:
+                severity = "error" if res["status"] == "error" else "warning"
+                res[severity] = " ".join(" ".join(dict.fromkeys(warnings)).splitlines())
+            row = dict(organizationId=org, conversationId=public_id,
+                       updated=stamp(written_when) if written_when else None, **res)
+            if not warnings and res["status"] in {"up-to-date", "deferred", "held"}:
+                state["duet"][name] = [key, row, severity]
+            elif res["status"] == "done" and not warnings and "file" in row:
+                path = output / row["file"]
+                try:
+                    match = cached_file(path, {}, state["markdown"], read_markdown)
+                except OSError:
+                    match = None
+                if match and match[0] == owner and written_hash and match[1].get("Capture SHA-256") == written_hash:
+                    key["markdown"] = [[path.name, state["markdown"][path.name][0]]]
+                    state["duet"][name] = [key, dict(row, status="up-to-date"), None]
+        if severity:
+            typer.echo(f"{severity}[claudecli-backup]: {public_id} {row[severity]}", err=True)
+        preview = row["status"].startswith("would-")
+        if not (severity or verbose or preview):
+            continue
+        if verbose:
+            icon, label = "🟢", row["status"] if preview else "done"
+            if severity:
+                icon, label = "🔴", "check"
+            elif row["status"] in {"deferred", "stale"}:
+                icon, label = "🟡", "part" if row["status"] == "deferred" else "stale"
+            row = dict(row, label=label, title=" ".join(row["title"].split()))
+        if format == "jsonl":
+            typer.echo(json.dumps(row, ensure_ascii=False))
+        elif verbose:
+            width = len("would-update" if dry_run else "missing")
+            typer.echo(f"{icon} {label:<{width}}\t{public_id}\t{row['updated'] or '—'}\t{row['title']}")
+        elif not severity:
+            typer.echo(f"{public_id}\t{row['status']}\t{row['title']}")
+
     if not dry_run and state != previous:
         try:
             atomic(cache_path, json.dumps(state, separators=(",", ":")).encode())
         except OSError:
             pass  # A disposable cache must not block publication.
     return failures
+
+
+def find_pending_duet_targets(raw: Path) -> list[dict]:
+    """Return missing Duet channel timelines and uncaptured Duet task threads, newest first."""
+    targets: list[dict] = []
+    folders = [p for p in sorted(raw.iterdir()) if re.fullmatch(UUID, p.name) and p.is_dir()]
+    for folder in folders:
+        duet_dir = folder / "duet"
+        if not duet_dir.is_dir():
+            continue
+        channels_dir = duet_dir / "channels"
+        threads_dir = duet_dir / "threads"
+        chan_cat = {}
+        if (channels_dir / "catalog.json").is_file():
+            try:
+                chan_cat = read_object((channels_dir / "catalog.json").read_bytes())
+            except (OSError, ValueError):
+                chan_cat = {}
+        for cid, entry in chan_cat.items():
+            if not re.fullmatch(r"chan_[A-Za-z0-9_-]+", str(cid)):
+                continue
+            target_file = channels_dir / f"{cid}.json"
+            if not target_file.is_file():
+                when = entry.get("updateTime") if isinstance(entry, dict) else 0
+                targets.append(dict(
+                    kind="duet-channel", id=cid, title=str((entry or {}).get("title") or cid),
+                    url=f"{URL}/duet/{cid}", wait_path=target_file,
+                    when=when if isinstance(when, (int, float)) else 0,
+                ))
+        for spec in collect_duet_specs(folder):
+            if spec["kind"] != "duet-task" or spec.get("moved_to_task_id"):
+                continue
+            if spec.get("thread_root") and not spec.get("thread_path"):
+                wait_file = threads_dir / f"{spec['thread_root']}.json"
+                if not any(t["wait_path"] == wait_file for t in targets):
+                    targets.append(dict(
+                        kind="duet-task", id=spec["public_id"], title=spec["public_id"],
+                        url=spec["link"], wait_path=wait_file, when=spec.get("latest") or 0,
+                    ))
+    targets.sort(key=lambda t: (-(t["when"] or 0), t["id"]))
+    return targets
+
+
+def sync_duet_targets(targets: list[dict], cdp_url: str, dry_run: bool) -> None:
+    if not targets:
+        return
+    if dry_run:
+        for item in targets:
+            typer.echo(f"Sync: Would visit {item['url']} -> {item['wait_path'].name}", err=True)
+        return
+    from playwright.sync_api import sync_playwright
+
+    parsed = urlsplit(cdp_url if "://" in cdp_url else f"http://{cdp_url}")
+    http_base = f"http://{parsed.netloc or parsed.path}"
+    with urlopen(f"{http_base}/json/version", timeout=5) as resp:
+        browser_ws = json.load(resp)["webSocketDebuggerUrl"]
+
+    refreshed = 0
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(browser_ws, timeout=15000)
+        browser_cdp = browser.new_browser_cdp_session()
+        target_id = browser_cdp.send("Target.createTarget", {"url": "about:blank", "background": True})["targetId"]
+        try:
+            page = None
+            for _ in range(25):
+                for ctx in browser.contexts:
+                    for p in ctx.pages:
+                        s = ctx.new_cdp_session(p)
+                        try:
+                            tid = s.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+                        finally:
+                            s.detach()
+                        if tid == target_id:
+                            page = p
+                            break
+                    if page:
+                        break
+                if page:
+                    break
+                time.sleep(0.1)
+            if not page:
+                raise RuntimeError("Could not attach to background CDP tab for Duet sync")
+            cdp = page.context.new_cdp_session(page)
+            try:
+                cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            except Exception:
+                pass
+            for idx, item in enumerate(targets, 1):
+                wait_path: Path = item["wait_path"]
+                if wait_path.is_file() and wait_path.with_suffix(".backup.json").is_file():
+                    refreshed += 1
+                    continue
+                typer.echo(f"Sync: [{idx}/{len(targets)}] Opening {item['url']}", err=True)
+                try:
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=30000)
+                except Exception as exc:
+                    typer.echo(f"Sync: [{idx}/{len(targets)}] navigation error: {exc}", err=True)
+                    continue
+                deadline = time.monotonic() + 12.0
+                captured = False
+                while time.monotonic() < deadline:
+                    if wait_path.is_file() and wait_path.with_suffix(".backup.json").is_file():
+                        try:
+                            verified_duet_file(wait_path)
+                            captured = True
+                            break
+                        except (OSError, ValueError):
+                            pass
+                    time.sleep(0.35)
+                if captured:
+                    refreshed += 1
+                    typer.echo(f"Sync: [{idx}/{len(targets)}] captured {wait_path.name}", err=True)
+                else:
+                    typer.echo(f"Sync: [{idx}/{len(targets)}] timed out waiting for {wait_path.name}", err=True)
+        finally:
+            try:
+                browser_cdp.send("Target.closeTarget", {"targetId": target_id})
+            except Exception:
+                pass
+    typer.echo(f"Sync: {refreshed}/{len(targets)} Duet captures refreshed", err=True)
 
 
 @backup_app.command()
@@ -718,6 +1481,9 @@ def backup(
     dry_run: bool = typer.Option(False, help="Preview changes without writing files."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Report every conversation status."),
     format: str = typer.Option("text", help="Output format: text (TSV) or jsonl."),
+    sync: bool = typer.Option(False, "--sync", help="Open uncaptured Duet channels and task threads in a background CDP tab."),
+    limit: int = typer.Option(30, "--limit", "-n", min=1, help="Maximum uncaptured Duet items to visit with --sync."),
+    cdp_url: str = typer.Option(CDP_URL, envvar="CLAUDECLI_CDP_URL", help="Chrome DevTools Protocol endpoint for --sync."),
 ) -> None:
     """Back up complete Claude replies from passively saved conversation snapshots.
 
@@ -726,6 +1492,7 @@ def backup(
 
     Examples:
       claudecli backup --dry-run -v
+      claudecli backup --sync --limit 30 -v
       claudecli backup -v --format jsonl | jaq .
       claudecli backup --markdown-dir /tmp/claude-preview
     """
@@ -735,11 +1502,15 @@ def backup(
     try:
         if not raw.is_dir() or output.is_relative_to(raw) or raw.is_relative_to(output):
             raise ValueError("Choose an existing raw directory and a separate Markdown directory")
+        if sync:
+            pending_targets = find_pending_duet_targets(raw)[:limit]
+            if pending_targets:
+                sync_duet_targets(pending_targets, cdp_url, dry_run)
         if not dry_run:
             output.mkdir(mode=0o700, parents=True, exist_ok=True)
         with nullcontext() if dry_run else lock_archive(output):
             failed = archive(raw, output, dry_run, verbose, format)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         typer.echo(f"error[claudecli-backup]: {exc}", err=True)
         raise typer.Exit(1) from exc
     if failed:
@@ -793,7 +1564,7 @@ def prompt_command(
         typer.echo(json.dumps(dict(name="claudecli", default_cdp_url=CDP_URL,
             prompt=dict(input=["arguments", "stdin"], flags=["--file", "--no-submit", "--dry-run", "--save", "--cdp-url", "--format"], formats=["text", "json"]),
             open=dict(arguments=["text"], description="Open the newest saved conversation matching the title."),
-            backup=dict(flags=["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format"], formats=["text", "jsonl"]))))
+            backup=dict(flags=["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format", "--sync", "--limit", "--cdp-url"], formats=["text", "jsonl"]))))
         return
     if format not in {"text", "json"}:
         raise typer.BadParameter("--format must be text or json")

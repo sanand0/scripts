@@ -190,16 +190,27 @@ def file_id(path: Path) -> str:
     return identity(path.stem.rsplit(" [", 1)[-1].removesuffix("]"))
 
 
+SAFE_ENTITY_ID_RE = r"[A-Za-z0-9_~.-]{4,160}"
+ENTITY_SOURCE_RE = re.compile(
+    r"^https://chatgpt\.com/(?:dots(?:/[A-Za-z0-9_~.-]+)?#topic=([A-Za-z0-9_~.-]+)|scheduled#task=([A-Za-z0-9_~.-]+))$"
+)
+
+
 def markdown_owner(path: Path) -> str | None:
     """Read identity only from export metadata or scraper frontmatter, never message bodies."""
     if path.is_symlink():
         return None
     with path.open("rb") as stream:
-        header = stream.read(8192).decode("utf-8-sig", errors="replace")
-    header = re.split(r"\n#+ (?:User|Assistant|ChatGPT)\s*\r?\n", header, maxsplit=1)[0]
+        header = stream.read(8192).decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+    if header.startswith("---\n"):
+        header = header.split("\n---", 1)[0]
+    else:
+        header = re.split(r"\n#+ (?:User|Assistant|ChatGPT)\s*\n", header, maxsplit=1)[0]
     match = re.search(r'^(?:- Link: |source: ")(https://chatgpt\.com/[^\s"]+)', header, re.M)
     if not match:
         return None
+    if entity := ENTITY_SOURCE_RE.fullmatch(match[1]):
+        return f"dot-topic~{entity[1]}" if entity[1] else f"task~{entity[2]}"
     try:
         return identity(match[1])
     except ValueError:
@@ -827,6 +838,296 @@ for await (const mode of readline.createInterface({input: process.stdin})) {
         stop()
 
 
+def verified_entity_snapshot(path: Path) -> tuple[dict, dict]:
+    data = path.read_bytes()
+    info = json.loads(path.with_suffix(".backup.json").read_bytes())
+    value = json.loads(data)
+    when = info.get("updateTime") if isinstance(info, dict) else None
+    if (not isinstance(value, dict) or not isinstance(info, dict)
+            or info.get("hash") != hashlib.sha256(data).hexdigest()
+            or info.get("coverage") not in {"branch", "tree", "partial"}
+            or (when is not None and (type(when) not in (int, float) or not math.isfinite(when) or when < 0))):
+        raise ValueError(f"Invalid entity snapshot or sidecar hash mismatch: {path.name}")
+    return value, info
+
+
+def entity_frontmatter_meta(path: Path) -> tuple[str | None, str | None]:
+    with path.open("rb") as stream:
+        header = stream.read(8192).decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+    if not header.startswith("---\n"):
+        return None, None
+    front = header.split("\n---", 1)[0]
+    sha = re.search(r'^capture_sha256: "([0-9a-f]{64})"$', front, re.M)
+    cov = re.search(r'^coverage: "([a-z]+)"$', front, re.M)
+    return sha[1] if sha else None, cov[1] if cov else None
+
+
+def parse_unix_seconds(raw_val) -> float:
+    if type(raw_val) in (int, float) and math.isfinite(raw_val) and raw_val > 0:
+        return raw_val / 1000 if raw_val > 1e12 else float(raw_val)
+    if isinstance(raw_val, str) and raw_val.strip():
+        try:
+            d = dt.datetime.fromisoformat(raw_val.strip().replace("Z", "+00:00"))
+            return d.timestamp() if d.tzinfo else 0.0
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def format_iso_seconds(seconds: float) -> str:
+    return dt.datetime.fromtimestamp(seconds, dt.UTC).isoformat().replace("+00:00", "Z")
+
+
+def render_chatgpt_entity_markdown(title: str, source_url: str, when: float, combined_hash: str,
+                                   coverage: str, account_id: str | None, body: str) -> bytes:
+    lines = [
+        "---",
+        f"title: {json.dumps(title, ensure_ascii=False)}",
+        f"date: {format_iso_seconds(when)}",
+        f'source: "{source_url}"',
+        f'capture_sha256: "{combined_hash}"',
+    ]
+    if coverage == "partial":
+        lines.append('coverage: "partial"')
+    if isinstance(account_id, str) and account_id.strip() and "\n" not in account_id:
+        lines.append(f"account: {json.dumps(account_id.strip(), ensure_ascii=False)}")
+    lines.extend(["---", "", body.rstrip() + "\n"])
+    return "\n".join(lines).encode()
+
+
+def render_dot_topic_body(topic: dict, dot_name: str, items_val: dict | None,
+                          msgs_val: dict | None, room_msgs: list[dict]) -> tuple[str, str]:
+    raw_title = str(topic.get("title") or topic.get("id") or "Untitled Topic").strip()
+    title = f"Dot — {raw_title}"
+    meta = []
+    if dot_name:
+        meta.append(f"- **Dot:** {dot_name}")
+    if topic.get("status"):
+        meta.append(f"- **Status:** {topic['status']}")
+    cadence = topic.get("scheduled_cadence_label") or topic.get("scheduled_cadence_detail_label") or topic.get("timing_mode")
+    if cadence:
+        meta.append(f"- **Cadence:** {cadence}")
+    if topic.get("scheduled_next_run_at"):
+        meta.append(f"- **Next run:** {topic['scheduled_next_run_at']}")
+    if topic.get("automation_id"):
+        meta.append(f"- **Automation ID:** `{topic['automation_id']}`")
+    if topic.get("created_at"):
+        meta.append(f"- **Created:** {topic['created_at']}")
+    if topic.get("last_activity_at"):
+        meta.append(f"- **Last activity:** {topic['last_activity_at']}")
+    sections = ["## Overview\n\n" + "\n".join(meta)]
+    desc = topic.get("description")
+    if isinstance(desc, str) and desc.strip():
+        sections.append(desc.strip())
+
+    if isinstance(items_val, dict):
+        summary_lines = []
+        start_obj = items_val.get("start")
+        if isinstance(start_obj, dict) and start_obj.get("label"):
+            s_when = start_obj.get("created_at")
+            summary_lines.append(f"- {f'{s_when}: ' if s_when else ''}**{str(start_obj['label']).strip()}**")
+        rows = items_val.get("data") or items_val.get("items") or []
+        if isinstance(rows, list) and rows:
+            ordered = sorted(
+                [r for r in rows if isinstance(r, dict)],
+                key=lambda r: (parse_unix_seconds(r.get("completed_at") or r.get("updated_at") or r.get("created_at")), str(r.get("id") or "")),
+            )
+            for row in ordered:
+                stamp_str = row.get("completed_at") or row.get("updated_at") or row.get("created_at")
+                item_title = str(row.get("title") or row.get("kind") or row.get("type") or "").strip()
+                text = row.get("summary") or row.get("description") or row.get("text")
+                if not text and isinstance(row.get("content"), dict):
+                    text = row["content"].get("text")
+                body_str = str(text).strip() if isinstance(text, str) and text.strip() else ""
+                prefix = f"- {stamp_str}: " if stamp_str else "- "
+                if item_title and body_str:
+                    sep = " " if item_title.endswith((".", "!", "?")) else ". "
+                    summary_lines.append(f"{prefix}**{item_title}**{sep}{body_str}")
+                elif item_title:
+                    summary_lines.append(f"{prefix}**{item_title}**")
+                elif body_str:
+                    summary_lines.append(f"{prefix}{body_str}")
+                else:
+                    summary_lines.append(f"{prefix}`{json.dumps(row, ensure_ascii=False)}`")
+                for att in row.get("attachments") or []:
+                    if isinstance(att, dict) and (att.get("name") or att.get("title") or att.get("url")):
+                        a_name = str(att.get("name") or att.get("title") or att.get("url")).strip()
+                        a_url = att.get("url")
+                        summary_lines.append(f"  - [{a_name}]({a_url})" if isinstance(a_url, str) and a_url.startswith("http") else f"  - {a_name}")
+        if summary_lines:
+            sections.append("## Summary\n\n" + "\n".join(summary_lines))
+
+    msg_rows = []
+    if isinstance(msgs_val, dict):
+        raw_m = msgs_val.get("messages") or msgs_val.get("items") or msgs_val.get("data") or []
+        if isinstance(raw_m, list):
+            msg_rows.extend([m for m in raw_m if isinstance(m, dict)])
+    seen_mids = {m.get("id") for m in msg_rows if m.get("id")}
+    for rm in room_msgs:
+        if rm.get("id") not in seen_mids:
+            msg_rows.append(rm)
+    if msg_rows:
+        msg_rows.sort(key=lambda m: (parse_unix_seconds(m.get("at") or m.get("created_at") or m.get("create_time")), str(m.get("id") or "")))
+        turns = []
+        assistant_label = dot_name if dot_name and dot_name != "Dot" else "ChatGPT"
+        for m in msg_rows:
+            speaker = str(m.get("speaker") or "").lower()
+            role = str((m.get("author") or {}).get("role") or m.get("role") or "").lower()
+            label = "User" if (speaker in {"owner", "user", "human"} or role == "user") else assistant_label
+            parts = (m.get("content") or {}).get("parts") if isinstance(m.get("content"), dict) else None
+            txt = "\n\n".join(str(p) for p in parts if isinstance(p, str)) if isinstance(parts, list) else (m.get("text") or (m.get("content") or {}).get("text") or "")
+            att_lines = []
+            for att in m.get("attachments") or ((m.get("metadata") or {}).get("attachments") if isinstance(m.get("metadata"), dict) else None) or []:
+                if isinstance(att, dict) and (att.get("name") or att.get("title")):
+                    att_lines.append(f"- Attachment: {att.get('name') or att.get('title')}")
+            full_txt = "\n\n".join(filter(None, [txt.strip() if isinstance(txt, str) else "", "\n".join(att_lines)]))
+            if full_txt:
+                raw_when = m.get("created_at")
+                if not raw_when:
+                    sec = parse_unix_seconds(m.get("at") or m.get("create_time"))
+                    raw_when = format_iso_seconds(sec) if sec else ""
+                turns.append(f"### {label}\n\n" + (f"_{raw_when}_\n\n" if raw_when else "") + full_txt)
+        if turns:
+            sections.append("## Messages\n\n" + "\n\n".join(turns))
+    elif isinstance(items_val, dict) and items_val.get("has_visible_messages"):
+        sections.append("_Topic messages have not been captured yet; run `chatcli backup --sync` or click a progress step in the Dot drawer._")
+    elif not isinstance(items_val, dict):
+        sections.append("_Topic summary and messages have not been captured yet; run `chatcli backup --sync` or open this task in the Dot drawer._")
+    return title, "\n\n".join(sections)
+
+
+def render_chatgpt_task_body(raw_val: dict, coverage: str) -> tuple[str, str]:
+    task = raw_val.get("automation") if isinstance(raw_val.get("automation"), dict) else raw_val
+    raw_title = str(task.get("title") or task.get("display_title") or task.get("name") or task.get("id") or "Untitled Task").strip()
+    title = f"Task — {raw_title}"
+    meta = []
+    if isinstance(task.get("is_enabled"), bool):
+        status = "enabled" if task["is_enabled"] else (str(task.get("status")) if task.get("status") else "paused")
+    else:
+        status = str(task.get("status") or "unknown")
+    meta.append(f"- **Status:** {status}")
+    owner = task.get("owner") if isinstance(task.get("owner"), dict) else {}
+    if owner.get("display_name"):
+        meta.append(f"- **Owner:** {owner['display_name']}")
+    if task.get("executor"):
+        meta.append(f"- **Executor:** {task['executor']}")
+    if task.get("default_timezone"):
+        meta.append(f"- **Timezone:** {task['default_timezone']}")
+    comp = task.get("schedule_components") if isinstance(task.get("schedule_components"), dict) else None
+    sched = task.get("schedule")
+    if task.get("display_schedule"):
+        meta.append(f"- **Schedule:** {task['display_schedule']}")
+    elif comp and comp.get("frequency"):
+        by_day = f" ({comp['by_day']})" if comp.get("by_day") else ""
+        hr = comp.get("by_hour")
+        mn = comp.get("by_minute") or 0
+        at_hm = f" at {hr:02d}:{mn:02d}" if isinstance(hr, int) else ""
+        meta.append(f"- **Schedule:** {comp['frequency']}{by_day}{at_hm}")
+    elif isinstance(sched, dict) and sched.get("frequency"):
+        meta.append(f"- **Schedule:** {sched['frequency']}")
+    if task.get("last_run_time"):
+        meta.append(f"- **Last run:** {task['last_run_time']}")
+    next_runs = task.get("next_run_times")
+    next_run = (next_runs[0] if isinstance(next_runs, list) and next_runs else None) or task.get("target_time_utc") or (sched.get("next_run_at") if isinstance(sched, dict) else None)
+    if next_run:
+        meta.append(f"- **Next run:** {next_run}")
+    conv_id = task.get("conversation_id")
+    if isinstance(conv_id, str) and re.fullmatch(UUID_PATTERN, conv_id):
+        meta.append(f"- **Conversation:** https://chatgpt.com/c/{conv_id}")
+    sections = ["## Overview\n\n" + "\n".join(meta)]
+    if isinstance(sched, str) and sched.strip():
+        sections.append(f"## Schedule Rule\n\n```\n{sched.strip()}\n```")
+    prompt = task.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        sections.append("## Prompt\n\n" + prompt.strip())
+    elif coverage == "partial":
+        sections.append("_Summary capture only; open Scheduled Tasks in ChatGPT to capture the full task prompt._")
+    return title, "\n\n".join(sections)
+
+
+def collect_chatgpt_entities(raw_dir: Path) -> list[dict]:
+    specs = []
+    dots_dir = raw_dir / "dots"
+    dots_cat = {}
+    if (dots_dir / "catalog.json").is_file():
+        try:
+            dots_cat = json.loads((dots_dir / "catalog.json").read_text())
+        except (OSError, ValueError):
+            dots_cat = {}
+
+    room_topic_msgs: dict[str, list[dict]] = defaultdict(list)
+    room_stamps: dict[str, tuple] = {}
+    for dot_entry in (dots_cat.values() if isinstance(dots_cat, dict) else []):
+        room_id = dot_entry.get("roomId") if isinstance(dot_entry, dict) else None
+        room_path = raw_dir / f"{room_id}.json" if isinstance(room_id, str) and re.fullmatch(UUID_PATTERN, room_id) else None
+        if room_path and room_path.is_file():
+            try:
+                room_val = json.loads(room_path.read_text())
+                for m in room_val.get("messages") or []:
+                    tid = (m.get("metadata") or {}).get("activity_topic_id") if isinstance(m, dict) else None
+                    if isinstance(tid, str) and tid:
+                        room_topic_msgs[tid].append(m)
+                        room_stamps[tid] = (room_path.name, file_stamp(room_path))
+            except (OSError, ValueError):
+                pass
+
+    topics_dir = dots_dir / "topics"
+    if topics_dir.is_dir():
+        topics_cat = {}
+        if (topics_dir / "catalog.json").is_file():
+            try:
+                topics_cat = json.loads((topics_dir / "catalog.json").read_text())
+            except (OSError, ValueError):
+                topics_cat = {}
+        for path in sorted(topics_dir.glob("*.json")):
+            name = path.name
+            if name == "catalog.json" or name.endswith((".backup.json", "-header.json", "-items.json", "-messages.json")):
+                continue
+            topic_id = path.stem
+            if not re.fullmatch(SAFE_ENTITY_ID_RE, topic_id):
+                continue
+            cat_entry = topics_cat.get(topic_id) if isinstance(topics_cat.get(topic_id), dict) else {}
+            dot_id = str(cat_entry.get("dotId") or "")
+            if not dot_id and path.with_suffix(".backup.json").is_file():
+                try:
+                    info_peek = json.loads(path.with_suffix(".backup.json").read_text())
+                    m_dot = re.match(r"^/backend-api/tbo/([^/]+)/activity/topics", str(info_peek.get("path") or ""))
+                    if m_dot:
+                        dot_id = m_dot[1]
+                except (OSError, ValueError):
+                    pass
+            dot_name = str((dots_cat.get(dot_id) or {}).get("title") or "Dot") if isinstance(dots_cat, dict) and dot_id else "Dot"
+            items_p = topics_dir / f"{topic_id}-items.json"
+            msgs_p = topics_dir / f"{topic_id}-messages.json"
+            extras = [ep for ep in (items_p, msgs_p) if ep.is_file()]
+            stamps = [[path.name, file_stamp(path), file_stamp(path.with_suffix(".backup.json"))],
+                      *[[ep.name, file_stamp(ep), file_stamp(ep.with_suffix(".backup.json"))] for ep in extras]]
+            if topic_id in room_stamps:
+                stamps.append(list(room_stamps[topic_id]))
+            source_url = f"https://chatgpt.com/dots/{dot_id}#topic={topic_id}" if dot_id else f"https://chatgpt.com/dots#topic={topic_id}"
+            specs.append(dict(
+                kind="dot-topic", owner=f"dot-topic~{topic_id}", public_id=topic_id, dot_id=dot_id,
+                source_url=source_url, primary=path, items_path=items_p if items_p.is_file() else None,
+                msgs_path=msgs_p if msgs_p.is_file() else None, dot_name=dot_name,
+                room_msgs=room_topic_msgs.get(topic_id, []), stamps=stamps,
+            ))
+
+    tasks_dir = raw_dir / "tasks"
+    if tasks_dir.is_dir():
+        for path in sorted(tasks_dir.glob("*.json")):
+            if path.name == "catalog.json" or path.name.endswith(".backup.json"):
+                continue
+            task_id = path.stem
+            if not re.fullmatch(SAFE_ENTITY_ID_RE, task_id):
+                continue
+            specs.append(dict(
+                kind="chatgpt-task", owner=f"task~{task_id}", public_id=task_id,
+                source_url=f"https://chatgpt.com/scheduled#task={task_id}", primary=path,
+                stamps=[[path.name, file_stamp(path), file_stamp(path.with_suffix(".backup.json"))]],
+            ))
+    return specs
+
+
 def preserves_transcript(path: Path, rendered: bytes) -> bool:
     """A stream replay may extend existing Markdown only if the visible prefix agrees."""
     original = path.read_bytes().replace(b"\r\n", b"\n")
@@ -862,7 +1163,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                             CONVERTER, CONVERTER.with_name("scraper-format.js"), CONVERTER.with_name("rich-to-markdown.js"),
                             CONVERTER.with_name("package-lock.json")) + [reconvert]
     previous = load_cache(cache_path, version)
-    current = dict(version=version, markdown={}, streams={}, observations={}, renames={}, chats={})
+    current = dict(version=version, markdown={}, streams={}, observations={}, renames={}, chats={}, entities={})
     index = {
         path: cached_file(path, previous.get("markdown", {}), current["markdown"], markdown_owner)
         for path in sorted(markdown_dir.glob("*.md"))
@@ -1190,6 +1491,135 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
             elif selected:
                 checked = {cid: capture_state(cid) for cid, _ in selected}
                 asyncio.run(sync_pending(selected, check))
+            entity_targets = find_pending_chatgpt_entities(raw_dir, limit)
+            if entity_targets["dot_topics"] or entity_targets["scheduled_tasks"]:
+                if dry_run:
+                    for item in entity_targets["dot_topics"]:
+                        sync_log(f"Would sync Dot topic {item['id']} {item['title']}")
+                    if entity_targets["scheduled_tasks"]:
+                        sync_log(f"Would visit /scheduled for {len(entity_targets['scheduled_tasks'])} partial task(s)")
+                else:
+                    asyncio.run(sync_chatgpt_entities(raw_dir, entity_targets))
+
+        entity_tmp = Path(tmp) / "entity.md"
+        for spec in collect_chatgpt_entities(raw_dir):
+            owner_id = spec["owner"]
+            public_id = spec["public_id"]
+            matches = owned[owner_id]
+            key = [spec["stamps"], [[p.name, current["markdown"][p.name][0]] for p in matches]]
+            saved_key, saved_row = previous.get("entities", {}).get(owner_id, (None, None))
+            if key == saved_key and saved_row is not None:
+                current["entities"][owner_id] = [key, saved_row]
+                row, latest_update, title = saved_row
+                status = row["status"]
+            else:
+                row = dict(conversationId=public_id, kind=spec["kind"])
+                latest_update = 0.0
+                title = public_id
+                try:
+                    val, info = verified_entity_snapshot(spec["primary"])
+                    hash_parts = [info["hash"]]
+                    coverage = info["coverage"]
+                    account_id = info.get("accountId")
+                    latest_update = parse_unix_seconds(info.get("updateTime")) or parse_unix_seconds(info.get("finishedAt"))
+                    if spec["kind"] == "dot-topic":
+                        items_val = msgs_val = None
+                        items_complete = False
+                        msgs_complete = False
+                        if spec["items_path"]:
+                            items_val, i_info = verified_entity_snapshot(spec["items_path"])
+                            hash_parts.append(f"items:{i_info['hash']}")
+                            latest_update = max(latest_update, parse_unix_seconds(i_info.get("updateTime")))
+                            items_complete = i_info["coverage"] != "partial"
+                        if spec["msgs_path"]:
+                            msgs_val, m_info = verified_entity_snapshot(spec["msgs_path"])
+                            hash_parts.append(f"msgs:{m_info['hash']}")
+                            latest_update = max(latest_update, parse_unix_seconds(m_info.get("updateTime")))
+                            msgs_complete = m_info["coverage"] != "partial"
+                        if spec["room_msgs"]:
+                            hash_parts.append(f"room:{digest(spec['room_msgs'])}")
+                        needs_msgs = not isinstance(items_val, dict) or items_val.get("has_visible_messages") is not False
+                        coverage = "branch" if (items_complete and (not needs_msgs or msgs_complete)) else "partial"
+                        title, body = render_dot_topic_body(val, spec["dot_name"], items_val, msgs_val, spec["room_msgs"])
+                    else:
+                        title, body = render_chatgpt_task_body(val, coverage)
+
+                    combined_hash = hash_parts[0] if len(hash_parts) == 1 else hashlib.sha256("|".join(hash_parts).encode()).hexdigest()
+                    when_sec = latest_update or (time.time())
+                    md_bytes = render_chatgpt_entity_markdown(title, spec["source_url"], when_sec, combined_hash, coverage, account_id, body)
+                    entity_tmp.write_bytes(md_bytes)
+                    if markdown_owner(entity_tmp) != owner_id:
+                        raise ValueError("Rendered entity Markdown identity mismatch")
+
+                    versions = [markdown_version(p) for p in matches]
+                    existing_metas = [entity_frontmatter_meta(p) for p in matches]
+                    blocks = any(markdown_blocks(v, when_sec, native=True) for v in versions)
+                    replace_same = None
+                    if blocks and len(matches) == 1 and versions[0][0] is not None and abs(versions[0][0] - when_sec) <= 0.001:
+                        prev_sha, prev_cov = existing_metas[0]
+                        if prev_sha and prev_sha != combined_hash and not (coverage == "partial" and prev_cov is None):
+                            replace_same = matches[0].read_bytes()
+                            blocks = False
+                    if blocks:
+                        rename_time = versions[0][0] if len(versions) == 1 and versions[0][0] is not None else when_sec
+                        res = publish_markdown(entity_tmp, owner_id, title, markdown_dir, index, {},
+                                               source_time=rename_time, rename_only=True, dry_run=dry_run)
+                        if res["changed"]:
+                            status = "would-rename" if dry_run else "renamed"
+                            row["file"] = res["file"]
+                            if not dry_run:
+                                written_path = markdown_dir / res["file"]
+                                if written_path.is_file():
+                                    owned[owner_id] = [written_path]
+                                    current["markdown"][written_path.name] = [file_stamp(written_path), owner_id]
+                        else:
+                            status = "up-to-date" if all(t is not None for t, _ in versions) else "unknown-markdown-version"
+                    elif dry_run:
+                        res = publish_markdown(entity_tmp, owner_id, title, markdown_dir, index, {},
+                                               source_time=when_sec, dry_run=True)
+                        status = "would-update" if matches else "would-create"
+                        row["file"] = res["file"]
+                    else:
+                        res = publish_markdown(entity_tmp, owner_id, title, markdown_dir, index, {},
+                                               source_time=when_sec, native=True, replace_same=replace_same)
+                        status = "up-to-date" if res.get("held") else "updated" if matches else "created"
+                        if res.get("file"):
+                            row["file"] = res["file"]
+                            written_path = markdown_dir / res["file"]
+                            if written_path.is_file():
+                                stat = written_path.stat()
+                                os.utime(written_path, ns=(stat.st_atime_ns, round(when_sec * 1_000_000_000)))
+                                owned[owner_id] = [written_path]
+                                current["markdown"][written_path.name] = [file_stamp(written_path), owner_id]
+                except (ValueError, OSError) as exc:
+                    failures += 1
+                    status = "error"
+                    row["error"] = str(exc)
+                row["status"] = status
+                if status == "up-to-date":
+                    key = [spec["stamps"], [[p.name, current["markdown"][p.name][0]] for p in owned[owner_id] if p.name in current["markdown"]]]
+                    current["entities"][owner_id] = [key, [row, latest_update, title]]
+                elif status in {"created", "updated", "renamed"} and not dry_run and "file" in row:
+                    key = [spec["stamps"], [[p.name, current["markdown"][p.name][0]] for p in owned[owner_id] if p.name in current["markdown"]]]
+                    current["entities"][owner_id] = [key, [dict(row, status="up-to-date"), latest_update, title]]
+
+            severity = "error" if "error" in row else "warning" if "warning" in row else None
+            if severity:
+                print(f"{severity}[chatcli-backup]: {public_id} {' '.join(row[severity].splitlines())}", file=sys.stderr, flush=True)
+            if not (severity or verbose or (dry_run and status.startswith("would-"))):
+                continue
+            out_row = dict(row)
+            if verbose:
+                icon, label = ("🔴", "check") if severity else ("🟢", status if status.startswith("would-") else "done")
+                updated_at = format_iso_seconds(latest_update) if latest_update else None
+                out_row.update(label=label, updatedAt=updated_at, title=" ".join(title.split()))
+            if output_format == "jsonl":
+                print(encoded(out_row), flush=True)
+            elif verbose:
+                fname = out_row.get("file") or (matches[0].name if matches else f"[UNSAVED] {out_row['title']}")
+                print(f"{icon} {out_row['label']:<{label_width}}\t{public_id}\t{out_row.get('updatedAt') or '—'}\t{fname}", flush=True)
+            elif not severity:
+                print(f"{public_id}\t{status}\t{out_row.get('file', '')}", flush=True)
     if actions:
         print()
         for action, meaning in BACKUP_ACTIONS.items():
@@ -1528,6 +1958,236 @@ async def sync_pending(targets: list[tuple[str, str]], check) -> None:
                 sync_log(f"[{attempted}/{len(targets)}] {cid} {outcome}")
     finally:
         sync_log(f"{refreshed} refreshed, {attempted - refreshed} unresolved, {len(targets) - attempted} unvisited")
+
+
+def find_pending_chatgpt_entities(raw_dir: Path, limit: int) -> dict:
+    dot_topics = []
+    scheduled_tasks = []
+    for spec in collect_chatgpt_entities(raw_dir):
+        try:
+            val, info = verified_entity_snapshot(spec["primary"])
+        except (OSError, ValueError):
+            continue
+        when = parse_unix_seconds(info.get("updateTime")) or parse_unix_seconds(info.get("finishedAt"))
+        if spec["kind"] == "dot-topic" and spec.get("dot_id"):
+            items_ok = False
+            needs_msgs = True
+            msgs_ok = False
+            if spec["items_path"]:
+                try:
+                    i_val, i_info = verified_entity_snapshot(spec["items_path"])
+                    items_ok = i_info["coverage"] != "partial"
+                    needs_msgs = i_val.get("has_visible_messages") is not False
+                except (OSError, ValueError):
+                    items_ok = False
+            if spec["msgs_path"]:
+                try:
+                    _, m_info = verified_entity_snapshot(spec["msgs_path"])
+                    msgs_ok = m_info["coverage"] != "partial"
+                except (OSError, ValueError):
+                    msgs_ok = False
+            if not (items_ok and (not needs_msgs or msgs_ok)):
+                title_str = str(val.get("title") or "").strip()
+                if title_str:
+                    dot_topics.append(dict(
+                        id=spec["public_id"], dot_id=spec["dot_id"], title=title_str,
+                        when=when, need_items=not items_ok, need_msgs=needs_msgs and not msgs_ok,
+                    ))
+        elif spec["kind"] == "chatgpt-task":
+            if info["coverage"] == "partial":
+                scheduled_tasks.append(spec["public_id"])
+    dot_topics.sort(key=lambda t: (-t["when"], t["id"]))
+    return dict(dot_topics=dot_topics[:limit], scheduled_tasks=scheduled_tasks)
+
+
+async def sync_chatgpt_entities(raw_dir: Path, entity_targets: dict) -> None:
+    topics_dir = raw_dir / "dots" / "topics"
+    tasks_dir = raw_dir / "tasks"
+    by_dot: dict[str, list[dict]] = defaultdict(list)
+    for item in entity_targets["dot_topics"]:
+        by_dot[item["dot_id"]].append(item)
+
+    async with owned_page("http://localhost:9222", inspect=False) as page:
+        try:
+            await page.command("Emulation.setFocusEmulationEnabled", enabled=True, timeout=5)
+        except Exception:
+            pass
+        for dot_id, items in by_dot.items():
+            url = f"https://chatgpt.com/dots/{dot_id}"
+            sync_log(f"Opening Dot {url} for {len(items)} incomplete topic(s)")
+            nav = await page.command("Page.navigate", url=url, timeout=25)
+            if nav.get("errorText"):
+                sync_log(f"Dot navigation failed: {nav['errorText']}")
+                continue
+            summary_ready = False
+            for _ in range(30):
+                await asyncio.sleep(0.6)
+                if await page.evaluate('() => !!document.querySelector(\'button[aria-label="Summary"]\')', timeout=5):
+                    summary_ready = True
+                    break
+            if not summary_ready:
+                sync_log("Dot Summary button did not appear; skipping Dot sync")
+                continue
+            await page.evaluate('() => { document.querySelector(\'button[aria-label="Summary"]\')?.click(); return true; }', timeout=5)
+            for _ in range(15):
+                await asyncio.sleep(0.5)
+                if await page.evaluate(r"() => [...document.querySelectorAll('ul button[aria-label]')].length > 0", timeout=5):
+                    break
+            # Scroll the Activity list down briefly so topics beyond the initial 25 are rendered too, then return to top
+            for _ in range(5):
+                scrolled = await page.evaluate(r'''() => {
+                  const btn = [...document.querySelectorAll('ul button[aria-label]')].find(b => b.offsetParent !== null);
+                  let scroller = btn?.closest('ul')?.parentElement;
+                  while (scroller && scroller !== document.body && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+                  if (!scroller) return false;
+                  const before = scroller.scrollTop;
+                  scroller.scrollTop = scroller.scrollHeight;
+                  return scroller.scrollTop > before;
+                }''', timeout=5)
+                if not scrolled:
+                    break
+                await asyncio.sleep(0.8)
+            await page.evaluate(r'''() => {
+              const btn = [...document.querySelectorAll('ul button[aria-label]')].find(b => b.offsetParent !== null);
+              let scroller = btn?.closest('ul')?.parentElement;
+              while (scroller && scroller !== document.body && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+              if (scroller) scroller.scrollTop = 0;
+            }''', timeout=5)
+            await asyncio.sleep(0.4)
+
+            title_counts: dict[str, int] = defaultdict(int)
+            clicked_titles: dict[str, int] = defaultdict(int)
+            for it in items:
+                title_counts[it["title"].strip()] += 1
+
+            refreshed_topics = 0
+            for idx, item in enumerate(items, 1):
+                tid = item["id"]
+                t_title = item["title"]
+                occ = clicked_titles[t_title.strip()]
+                clicked_titles[t_title.strip()] += 1
+                items_file = topics_dir / f"{tid}-items.json"
+                msgs_file = topics_dir / f"{tid}-messages.json"
+                clicked = False
+                for direction in (0, 1, -1):
+                    clicked = await page.evaluate(
+                        r'''({title, occ}) => {
+                          const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+                          const want = norm(title);
+                          const matches = [...document.querySelectorAll('ul button[aria-label], button[aria-label]')].filter(b => norm(b.getAttribute('aria-label')) === want);
+                          const btn = matches[occ] || matches[0];
+                          if (btn) {
+                            btn.scrollIntoView({ block: 'center' });
+                            btn.click();
+                            return true;
+                          }
+                          return false;
+                        }''',
+                        dict(title=t_title, occ=occ),
+                        timeout=5,
+                    )
+                    if clicked:
+                        break
+                    for _ in range(6):
+                        moved = await page.evaluate(
+                            r'''dir => {
+                              const btn = [...document.querySelectorAll('ul button[aria-label]')].find(b => b.offsetParent !== null);
+                              let scroller = btn?.closest('ul')?.parentElement;
+                              while (scroller && scroller !== document.body && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+                              if (!scroller) return false;
+                              const before = scroller.scrollTop;
+                              scroller.scrollTop += (dir >= 0 ? 1 : -1) * Math.max(250, scroller.clientHeight * 0.8);
+                              return scroller.scrollTop !== before;
+                            }''',
+                            direction,
+                            timeout=5,
+                        )
+                        await asyncio.sleep(0.35)
+                        clicked = await page.evaluate(
+                            r'''({title, occ}) => {
+                              const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+                              const matches = [...document.querySelectorAll('ul button[aria-label], button[aria-label]')].filter(b => norm(b.getAttribute('aria-label')) === norm(title));
+                              const btn = matches[occ] || matches[0];
+                              if (!btn) return false;
+                              btn.scrollIntoView({ block: 'center' });
+                              btn.click();
+                              return true;
+                            }''',
+                            dict(title=t_title, occ=occ),
+                            timeout=5,
+                        )
+                        if clicked or not moved:
+                            break
+                    if clicked:
+                        break
+                if not clicked:
+                    sync_log(f"[{idx}/{len(items)}] Dot topic button not found in drawer: {t_title}")
+                    continue
+                deadline = time.monotonic() + 8.0
+                items_val = None
+                while time.monotonic() < deadline:
+                    if items_file.is_file() and items_file.with_suffix(".backup.json").is_file():
+                        try:
+                            items_val, _ = verified_entity_snapshot(items_file)
+                            break
+                        except (OSError, ValueError):
+                            pass
+                    await asyncio.sleep(0.3)
+                has_msgs = not isinstance(items_val, dict) or items_val.get("has_visible_messages") is not False
+                if has_msgs and not (msgs_file.is_file() and msgs_file.with_suffix(".backup.json").is_file()):
+                    trigger_count = 0
+                    for _ in range(10):
+                        trigger_count = await page.evaluate("() => document.querySelectorAll('button[data-activity-chat-trigger]').length", timeout=5)
+                        if trigger_count:
+                            break
+                        await asyncio.sleep(0.3)
+                    order = [*range(1, trigger_count), 0] if trigger_count > 1 else [0] if trigger_count == 1 else []
+                    for t_idx in order:
+                        await page.evaluate(f"() => document.querySelectorAll('button[data-activity-chat-trigger]')[{t_idx}]?.click()", timeout=5)
+                        m_deadline = time.monotonic() + 3.0
+                        got = False
+                        while time.monotonic() < m_deadline:
+                            if msgs_file.is_file() and msgs_file.with_suffix(".backup.json").is_file():
+                                try:
+                                    verified_entity_snapshot(msgs_file)
+                                    got = True
+                                    break
+                                except (OSError, ValueError):
+                                    pass
+                            await asyncio.sleep(0.25)
+                        if got:
+                            break
+                got_items = items_file.is_file()
+                got_msgs = msgs_file.is_file() or not has_msgs
+                if got_items and got_msgs:
+                    refreshed_topics += 1
+                    sync_log(f"[{idx}/{len(items)}] Synced Dot topic: {t_title}")
+                else:
+                    sync_log(f"[{idx}/{len(items)}] Partial Dot topic ({'items' if got_items else 'no-items'}, {'msgs' if got_msgs else 'no-msgs'}): {t_title}")
+                # Return to Activity topic list for the next topic
+                await page.evaluate('''() => {
+                  const back = document.querySelector('button[aria-label="Back to activity"]');
+                  if (back) { back.click(); return 'back'; }
+                  const act = [...document.querySelectorAll('button')].find(b => (b.innerText || '').trim() === 'Activity');
+                  if (act) { act.click(); return 'activity'; }
+                  return null;
+                }''', timeout=5)
+                await asyncio.sleep(0.5)
+            sync_log(f"Dot topics synced: {refreshed_topics}/{len(items)}")
+
+        if entity_targets["scheduled_tasks"]:
+            before_partial = len(entity_targets["scheduled_tasks"])
+            sync_log(f"Opening https://chatgpt.com/scheduled for {before_partial} partial task(s)")
+            nav = await page.command("Page.navigate", url="https://chatgpt.com/scheduled", timeout=25)
+            if not nav.get("errorText"):
+                s_deadline = time.monotonic() + 10.0
+                while time.monotonic() < s_deadline:
+                    rem = find_pending_chatgpt_entities(raw_dir, 1)["scheduled_tasks"]
+                    if not rem:
+                        break
+                    await asyncio.sleep(0.5)
+                after_partial = len(find_pending_chatgpt_entities(raw_dir, 1)["scheduled_tasks"])
+                sync_log(f"Scheduled tasks upgraded: {max(0, before_partial - after_partial)}/{before_partial}")
 
 
 async def sweep(page, sidebar: bool, direction: int, max_steps: int, checkpoint=None, anchor_previous=None) -> dict:
