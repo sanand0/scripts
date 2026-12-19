@@ -279,6 +279,8 @@ def test_open_dispatch_opens_latest_title_match(cli, archive, tmp_path, monkeypa
     (folder / "Other.md").write_text("# Other\n\n- Updated: 2026-12-11T08:00:00Z\n\n## User\nAI Tools:")
     fallback = folder / "Older export.md"
     fallback.write_text("## User\nAn older export with no title metadata.")
+    grading = folder / "TDS 2026 09 GA6 Grading.md"
+    grading.write_text('---\ntitle: "TDS 2026-09 GA6 Grading"\ndate: 2026-12-19T01:30:40Z\n---\n')
     (folder / "AI Tools Directory.md").mkdir()
     revision = folder / ".revisions"
     revision.mkdir()
@@ -288,13 +290,25 @@ def test_open_dispatch_opens_latest_title_match(cli, archive, tmp_path, monkeypa
     opened = []
     monkeypatch.setattr(subprocess, "run", lambda args, *, check: opened.append((args, check)))
 
-    for query, status in [("ai tools:", 0), ("older export", 0), ("missing title", 1), (" ", 2)]:
+    cases = [
+        ("ai tools:", 0, latest),
+        ("AI Tools Review.md", 0, latest),
+        ("TDS 2026 09", 0, grading),
+        ("TDS 2026 09 GA6 Grading", 0, grading),
+        ("TDS 2026 09 GA6 Grading.md", 0, grading),
+        ("TDS 2026-09 GA6 Grading.MD", 0, grading),
+        ("older export", 0, fallback),
+        ("missing title", 1, None),
+        (" ", 2, None),
+        (".md", 2, None),
+    ]
+    for query, status, _ in cases:
         monkeypatch.setattr(sys, "argv", [str(ROOT / cli), "open", query])
         with pytest.raises(SystemExit) as exit_status:
             runpy.run_path(str(ROOT / cli), run_name="__main__")
         assert exit_status.value.code == status, capsys.readouterr()
 
-    assert opened == [(["xdg-open", str(path)], True) for path in (latest, fallback)]
+    assert opened == [(["xdg-open", str(path)], True) for _, _, path in cases if path]
 
 
 # Current ChatGPT markup (Dec 2026): one [data-turn-key] holds the prompt and its final response.

@@ -2,6 +2,15 @@
 
 <!--
 cd ~/code/scripts
+agy --mode auto --model gemini-4-carbon --effort medium
+-->
+
+`chatcli open 'TDS 2026 09'` and `chatcli open 'TDS 2026 09 GA6 Grading'` both failed with "No conversation title matching ..." - despite `~/Documents/chatgpt/TDS 2026 09 GA6 Grading.md`.
+Find why this failed and fix.
+Also, ensure that a `.md` extension at the end is ignored, so `chatcli open 'TDS 2026 09 GA6 Grading.md'` would work - and similarly for `claudecli open`.
+
+<!--
+cd ~/code/scripts
 agy
 -->
 

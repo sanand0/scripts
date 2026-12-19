@@ -48,9 +48,11 @@ def open_app(directory: Path, prog_name: str, args: list[str]) -> None:
     app = typer.Typer(add_completion=False)
 
     @app.command()
-    def open_conversation(text: str = typer.Argument(help="Case-insensitive substring of the title.")) -> None:
+    def open_conversation(
+        text: str = typer.Argument(help="Case-insensitive substring of the title or filename."),
+    ) -> None:
         """Open the most recently updated matching Markdown conversation."""
-        query = text.strip().casefold()
+        query = text.strip().casefold().removesuffix(".md").strip()
         if not query:
             raise typer.BadParameter("Enter part of a conversation title.", param_hint="TEXT")
         try:
@@ -58,7 +60,7 @@ def open_app(directory: Path, prog_name: str, args: list[str]) -> None:
             for path in directory.glob("*.md"):
                 if path.is_file():
                     title, date = read_metadata(path)
-                    if query in title.casefold():
+                    if query in title.casefold() or query in path.stem.casefold():
                         matches.append((updated_at(date, path), path))
             if not matches:
                 typer.echo(f"No conversation title matching {text!r} in {directory}.", err=True)
