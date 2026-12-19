@@ -1,0 +1,535 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#   "httpx>=0.27",
+#   "mutagen>=1.47",
+#   "python-dotenv>=1.0.1",
+#   "tenacity>=8.3",
+#   "typer>=0.12",
+# ]
+# ///
+"""Make a short RJ-style Tamil intro for a song in ~/Music, saved in ~/Music/Intro/.
+
+Finds the best case-insensitive match for QUERY, has Gemini (with Google Search)
+research the film scene and trivia and write a spoken Tamil script (as long as the
+material deserves, or about --seconds), voices it with Gemini TTS, and saves a mono,
+voice-compressed "Intro/<Film>.<Song>.Intro N.mp3" with the script as its lyrics and the sources
+in a comment. Prints what each intro cost. Gemini usually searches; with
+--must-search it thinks first, retries, and saves nothing if it still hasn't searched.
+
+Examples:
+  music-intro 'oru paadhi'
+  music-intro 'oru paadhi' --seconds 60 --must-search
+  music-intro 'oru paadhi' 'nila athu' 'vennilavae'
+  music-intro 'oru paadhi' --dry-run
+  music-intro 'oru paadhi' --text-only
+  music-intro 'nila athu' --voice Achird --format json | jaq .script
+  music-intro 'vennilavae' --model gemini-3.5-flash --music-dir ~/Music
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+import difflib
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+import typer
+from dotenv import load_dotenv
+from mutagen.id3 import COMM, ID3, USLT
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+
+PROMPT_VERSION = 9
+# Search is the model's choice. With the "tags may be wrong, search first" prompt, 3.5-flash-lite
+# searched in 7 of 10 calls (3.1-flash-lite rarely did). --must-search adds thinking, which raised
+# that to 8 in 10 at ~4k extra tokens a call, and retries until a reply has sources.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+SEARCH_ATTEMPTS = 3
+THINKING = {"thinkingConfig": {"thinkingLevel": "medium"}}
+# USD per 1M tokens (input, output) on the paid tier, from aistudio.google.com/docs/pricing on 19 Dec 2026.
+# Output includes thinking tokens; TTS output is audio (~25 tokens a second, so voice costs most).
+PRICES = {"gemini-3.5-flash-lite": (0.30, 2.50), "gemini-3.1-flash-tts-preview": (1.00, 20.00)}
+FREE_SEARCHES = 5000  # A month, shared by Gemini 3+ models, then SEARCH_PRICE per search query
+SEARCH_PRICE = 14 / 1000
+# --seconds auto sizes the intro by the facts Gemini found. Calibrated on 22 of your songs: asking for a
+# 15-60 s range gave lengths that varied as much between reruns of a song as between songs. Counting facts
+# gave 12-42 s (mean 22 s): ~13 s for credits only, ~30-35 s for songs with a story like Nila Athu.
+# Raising these word counts didn't make intros longer, so the facts, not the numbers, set the length.
+AUTO_WORDS = {"setup": 30, "per_fact": 35, "max_facts": 5}
+WORDS_PER_SECOND = 2.2  # Measured on the brisk TTS style: 70 words = 33.6 s, 57 words = 24.8 s
+# 3.5-flash-lite doesn't write the words it's asked for. Asking 1.3x the words a length needs gave a mean of
+# 24 s for --seconds 30 and 44 s for 60; asking 1.7x gave 37 s and 49 s. 1.5x splits the difference, so
+# fixed lengths are rough: expect long targets to come out short.
+WORD_STRETCH = 1.5
+INTRO_DIR = "Intro"
+DEFAULT_TTS_MODEL = "gemini-3.1-flash-tts-preview"
+DEFAULT_MUSIC_DIR = Path("~/Music").expanduser()
+DEFAULT_CACHE_DIR = Path("~/.cache/sanand-scripts/music-intro").expanduser()
+API = "https://generativelanguage.googleapis.com/v1beta/models"
+VOICES = {"Sulafat": "female", "Achird": "male"}  # Alternate female / male intros
+INTRO_RE = re.compile(r"\.Intro (\d+)\.mp3$", re.IGNORECASE)
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+# Grounding sources come as Google redirect links that may expire; resolve them to the pages themselves.
+REDIRECT_HOST = "vertexaisearch.cloud.google.com"
+# gemini-3.1/2.5 TTS treat this lead-in as direction and don't speak it. 3.8 reads it aloud.
+TTS_STYLE = "Say warmly and briskly, at a lively pace, like a Tamil FM radio host introducing the next song: "
+
+SYSTEM_PROMPT = """You are a Tamil FM radio host. Write a spoken intro{duration} to play just before a song.
+
+Research first, always, even for songs you think you know: use Google Search to confirm the film, year, director and lead actors, the scene where the song plays, the composer, singers and lyricist, and one surprising, specific piece of trivia about the song (how it was made, recorded, written or received).
+
+Then write the intro:
+- Mostly colloquial spoken Tamil in Tamil script. A few English words are fine where a Chennai RJ would use them.
+- {length}, one flowing paragraph, brisk and warm.
+- Set up the story around the song: who is in the scene and what is happening. Assume the listener may not have seen the film.
+- Add the trivia nugget.
+- Name the composer, the singer(s) and the lyricist naturally in the flow.
+- Do NOT end by announcing the song's name. End on a line that sets the mood or builds anticipation.
+- Use only facts you verified. Leave out anything you are unsure of.
+- Output only the words to be spoken: no title, quotes, labels, stage directions or translation."""
+
+app = typer.Typer(add_completion=False, no_args_is_help=True, help=__doc__)
+
+
+def load_environment(script_dir: Path | None = None) -> None:
+    """Load ./.env, then the script directory's .env if GEMINI_API_KEY is still missing."""
+    load_dotenv(Path.cwd() / ".env")
+    if not os.environ.get("GEMINI_API_KEY"):
+        load_dotenv((script_dir or Path(__file__).resolve().parent) / ".env")
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def normalize(text: str) -> str:
+    """Lowercase and collapse punctuation so 'Oru-Paadhi' matches 'oru paadhi'."""
+    return " ".join(re.sub(r"[^0-9a-z]+", " ", text.lower()).split())
+
+
+def song_files(music_dir: Path) -> list[Path]:
+    """Top-level MP3s, excluding intros (older ones were saved next to their songs)."""
+    return sorted(p for p in music_dir.glob("*.mp3") if not INTRO_RE.search(p.name))
+
+
+def match_score(query: str, stem: str) -> float:
+    """Score a filename stem: whole-phrase hits beat word-prefix hits beat fuzzy similarity."""
+    q, s = normalize(query), normalize(stem)
+    if not q:
+        return 0.0
+    words = s.split()
+    if re.search(rf"(^| ){re.escape(q)}( |$)", s):
+        return 3.0 - (s.find(q) + len(s)) / 1000  # Prefer earlier, shorter phrase hits
+    if q in s:
+        return 2.5 - (s.find(q) + len(s)) / 1000
+    if all(any(w.startswith(t) for w in words) for t in q.split()):
+        return 2.0 - len(s) / 1000
+    # Fuzzy: compare with every run of as many words as the query, e.g. "vennilave" ~ "vennilavae"
+    n = len(q.split())
+    windows = [" ".join(words[i:i + n]) for i in range(max(1, len(words) - n + 1))] + [s]
+    return max(difflib.SequenceMatcher(None, q, w).ratio() for w in windows)
+
+
+def find_song(query: str, music_dir: Path, cutoff: float = 0.6) -> Path:
+    """Return the best-matching song or fail with the closest names."""
+    songs = song_files(music_dir)
+    if not songs:
+        raise typer.BadParameter(f"No MP3s in {music_dir}")
+    ranked = sorted(songs, key=lambda p: match_score(query, p.stem), reverse=True)
+    if match_score(query, ranked[0].stem) < cutoff:
+        close = ", ".join(p.name for p in ranked[:5])
+        raise typer.BadParameter(f"No good match for {query!r}. Closest: {close}")
+    return ranked[0]
+
+
+def intro_files(music_dir: Path, pattern: str = "*.mp3") -> list[Path]:
+    """Intros in Intro/, plus any older ones saved next to the songs."""
+    return [p for folder in (music_dir / INTRO_DIR, music_dir) for p in folder.glob(pattern)
+            if INTRO_RE.search(p.name)]
+
+
+def intro_path(song: Path) -> Path:
+    """Return 'Intro/<stem>.Intro N.mp3' with N one past the highest existing intro."""
+    taken = [int(INTRO_RE.search(p.name).group(1))
+             for p in intro_files(song.parent, f"{glob_escape(song.stem)}.Intro *.mp3")]
+    return song.parent / INTRO_DIR / f"{song.stem}.Intro {max(taken, default=0) + 1}.mp3"
+
+
+def glob_escape(text: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", text)
+
+
+def pick_voice(music_dir: Path) -> str:
+    """Alternate voices across all intros in the folder, so consecutive intros switch."""
+    count = len(intro_files(music_dir))
+    return list(VOICES)[count % len(VOICES)]
+
+
+def song_tags(song: Path) -> dict[str, str]:
+    """Return film/title/composer/singers/year from musicdump.csv when present."""
+    dump = song.parent / "musicdump.csv"
+    film, _, title = song.stem.partition(".")
+    tags = {"film": film, "song": title or film}
+    if dump.exists():
+        with dump.open(newline="", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                if row.get("filename") == song.name:
+                    names = {"TALB": "film", "TIT2": "song", "TCOM": "composer", "TPE1": "singers",
+                             "TEXT": "lyricist", "TDRC": "year", "TCON": "language"}
+                    tags.update({names[k]: v for k, v in row.items() if k in names and v})
+                    break
+    return tags
+
+
+def parse_seconds(value: str | int) -> int | str:
+    """'auto' or a whole number of seconds from 10 to 180."""
+    if str(value).strip().lower() == "auto":
+        return "auto"
+    if not str(value).strip().isdigit() or not 10 <= int(value) <= 180:
+        raise typer.BadParameter("--seconds must be auto or a whole number from 10 to 180")
+    return int(value)
+
+
+def length_rules(seconds: int | str) -> dict[str, str]:
+    """Prompt text for the intro's length: fixed, or sized to how much is worth saying."""
+    if seconds == "auto":
+        w = AUTO_WORDS
+        return {"duration": "", "length": (
+            "Length follows the material. First count the genuinely interesting facts you verified about the scene, "
+            f"the making of the song and how it was received (at most {w['max_facts']}). Then use about {w['setup']} "
+            f"words to set the scene and about {w['per_fact']} words for each fact. A song with one good fact gets a "
+            "short intro; never pad")}
+    low, high = word_range(seconds)
+    return {"duration": f" of about {seconds} seconds", "length": f"{low} to {high} words"}
+
+
+def ask_words(seconds: int) -> int:
+    """Words to ask Gemini for, so the spoken intro lasts about this many seconds."""
+    return round(seconds * WORDS_PER_SECOND * WORD_STRETCH)
+
+
+def word_range(seconds: int) -> tuple[int, int]:
+    words = ask_words(seconds)
+    return round(words * 0.9), round(words * 1.1)
+
+
+def build_script_payload(tags: dict[str, str], voice: str, seconds: int | str = "auto",
+                         think: bool = False) -> dict[str, Any]:
+    """Gemini request that researches with Google Search and returns the spoken script."""
+    facts = "\n".join(f"- {k}: {v}" for k, v in tags.items())
+    q = f"{tags.get('film', '')} {tags.get('song', '')} song".strip()
+    # With complete-looking tags the model often skips search, so tell it they can't be trusted.
+    user = (f"My music tags are often wrong or incomplete, and your memory may be out of date. Search Google "
+            f"first, e.g. \"{q} singers lyricist\", \"{q} scene\" and \"{q} trivia\", and write only "
+            f"from what the results confirm.\n\nSong details from my music tags:\n{facts}\n\n"
+            f"The host's voice is {VOICES[voice]}.")
+    payload: dict[str, Any] = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT.format(**length_rules(seconds))}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "tools": [{"google_search": {}}],
+    }
+    if think:
+        payload["generationConfig"] = THINKING
+    return payload
+
+
+def build_tts_payload(text: str, voice: str) -> dict[str, Any]:
+    return {
+        "contents": [{"role": "user", "parts": [{"text": TTS_STYLE + text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+        },
+    }
+
+
+def is_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in RETRYABLE_STATUS_CODES
+    return isinstance(exc, httpx.TransportError)
+
+
+@retry(retry=retry_if_exception(is_retryable), stop=stop_after_attempt(3),
+       wait=wait_exponential(multiplier=1, min=2, max=10), reraise=True)
+def gemini(model: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST one generateContent request and return the JSON response."""
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        raise typer.BadParameter("GEMINI_API_KEY is not set in the environment, ./.env or the script's .env")
+    response = httpx.post(f"{API}/{model}:generateContent", json=payload, timeout=300,
+                          headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+    if response.is_error:
+        log(f"🔴 {model} HTTP {response.status_code}: {response.text[:1000]}")
+    response.raise_for_status()
+    return response.json()
+
+
+def parse_script(result: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
+    """Return the spoken text and the web sources Gemini grounded it on."""
+    candidate = result["candidates"][0]
+    text = "".join(part.get("text", "") for part in candidate.get("content", {}).get("parts", []))
+    text = " ".join(text.replace("*", "").split()).strip().strip('"“”')
+    if not text:
+        raise RuntimeError(f"Gemini returned no script: {json.dumps(result)[:1000]}")
+    chunks = candidate.get("groundingMetadata", {}).get("groundingChunks", [])
+    sources = [{"title": c["web"].get("title", ""), "uri": c["web"].get("uri", "")} for c in chunks if "web" in c]
+    return text, sources
+
+
+def call_record(kind: str, model: str, result: dict[str, Any]) -> dict[str, Any]:
+    """What one Gemini call used: tokens, and how many Google searches it ran."""
+    candidate = (result.get("candidates") or [{}])[0]
+    searches = (candidate.get("groundingMetadata") or {}).get("webSearchQueries") or []
+    return {"kind": kind, "model": model, "usage": result.get("usageMetadata", {}), "searches": len(searches)}
+
+
+def call_cost(call: dict[str, Any]) -> float | None:
+    """USD for one call's tokens, or None if the model's price isn't in PRICES."""
+    if call["model"] not in PRICES:
+        return None
+    usage, (price_in, price_out) = call["usage"], PRICES[call["model"]]
+    tokens_in = usage.get("promptTokenCount", 0) + usage.get("toolUsePromptTokenCount", 0)
+    tokens_out = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+    return (tokens_in * price_in + tokens_out * price_out) / 1e6
+
+
+def cost_summary(calls: list[dict[str, Any]]) -> dict[str, Any]:
+    """Token cost by kind (script, voice), searches run, and models with no known price."""
+    summary: dict[str, Any] = {"usd": 0.0, "script_usd": 0.0, "voice_usd": 0.0, "searches": 0, "unpriced": []}
+    for call in calls:
+        cost = call_cost(call)
+        summary["searches"] += call["searches"]
+        if cost is None:
+            summary["unpriced"].append(call["model"])
+            continue
+        summary["usd"] += cost
+        summary[f"{call['kind']}_usd"] += cost
+    return summary
+
+
+def describe_cost(summary: dict[str, Any]) -> str:
+    text = f"${summary['usd']:.4f} (script ${summary['script_usd']:.4f}, voice ${summary['voice_usd']:.4f})"
+    if summary["searches"]:
+        text += (f", {summary['searches']} searches (free up to {FREE_SEARCHES:,} a month, "
+                 f"then ${summary['searches'] * SEARCH_PRICE:.3f})")
+    if summary["unpriced"]:
+        text += f", plus {', '.join(sorted(set(summary['unpriced'])))} at an unknown price"
+    return text
+
+
+def resolve_url(uri: str) -> str:
+    """Return where a Google grounding redirect link points, or the link itself if that fails."""
+    if urlparse(uri).hostname != REDIRECT_HOST:
+        return uri
+    try:  # Read the redirect without following it, so the source page itself is never downloaded
+        response = httpx.get(uri, follow_redirects=False, timeout=10)
+    except httpx.HTTPError:
+        return uri
+    location = response.headers.get("location", "")
+    return location if response.is_redirect and location.startswith(("http://", "https://")) else uri
+
+
+def resolve_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
+    with ThreadPoolExecutor(8) as pool:
+        uris = list(pool.map(resolve_url, [s["uri"] for s in sources]))
+    return [{**source, "uri": uri} for source, uri in zip(sources, uris)]
+
+
+def parse_audio(result: dict[str, Any]) -> bytes:
+    try:
+        data = result["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError(f"Gemini TTS returned no audio: {json.dumps(result)[:1000]}") from exc
+    return base64.b64decode(data)
+
+
+def cached(path: Path, make):
+    """Return cached JSON at path, or make it, store it and return it."""
+    if path.exists():
+        log(f"🟢 cache hit {path.name}")
+        return json.loads(path.read_text(encoding="utf-8"))
+    value = make()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+    return value
+
+
+def key(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()[:24]
+
+
+def encode_mp3(pcm: bytes, output: Path, tags: dict[str, str], number: int, bitrate: str,
+               script: str = "", sources: list[dict[str, str]] | None = None) -> None:
+    """Encode Gemini's 24 kHz mono PCM as a small mono MP3, loudness-matched to music.
+
+    The script goes in the ID3 lyrics frame (USLT) and the sources in a comment (COMM). ffmpeg can't
+    write a real USLT frame (its "lyrics" metadata becomes a custom TXXX frame players ignore), so
+    mutagen adds both after encoding.
+    """
+    if not pcm or len(pcm) % 2:
+        raise ValueError("TTS audio must contain whole 16-bit samples")
+    with tempfile.TemporaryDirectory(prefix=".music-intro-", dir=output.parent) as temp:
+        staged = Path(temp) / "intro.mp3"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-f", "s16le", "-ar", "24000", "-ac", "1",
+             "-i", "-", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ac", "1", "-ar", "22050",
+             "-c:a", "libmp3lame", "-b:a", bitrate,
+             "-metadata", f"title={tags.get('song', '')} (Intro {number})", "-metadata", f"album={tags.get('film', '')}",
+             "-metadata", "genre=Intro", str(staged)],
+            input=pcm, check=True)
+        id3 = ID3(staged)
+        if script:
+            id3.add(USLT(encoding=3, lang="tam", desc="", text=script))
+        if sources:
+            id3.add(COMM(encoding=3, lang="eng", desc="Sources",
+                         text="\n".join(f"{s['title']}: {s['uri']}" for s in sources)))
+        id3.save(staged)
+        os.replace(staged, output)  # Never leave a half-written intro in ~/Music
+
+
+def write_script(model: str, tags: dict[str, str], voice: str, seconds: int | str,
+                 must_search: bool) -> dict[str, Any]:
+    """Ask Gemini for a script. With must_search, think and retry until it cites Google Search, or give up."""
+    attempts = SEARCH_ATTEMPTS if must_search else 1
+    calls: list[dict[str, Any]] = []
+    for attempt in range(1, attempts + 1):
+        try:
+            raw = gemini(model, build_script_payload(tags, voice, seconds, must_search))
+        except httpx.HTTPStatusError as exc:
+            if not must_search or exc.response.status_code != 400:
+                raise
+            # Models without thinking levels reject THINKING; ask plainly instead.
+            raw = gemini(model, build_script_payload(tags, voice, seconds))
+        calls.append(call_record("script", model, raw))
+        text, sources = parse_script(raw)
+        if sources:
+            return {"text": text, "sources": resolve_sources(sources), "attempts": attempt, "calls": calls}
+        if must_search:
+            log(f"🟡 attempt {attempt}/{attempts}: {model} answered without searching the web")
+    if must_search:
+        raise RuntimeError(f"{model} didn't search the web in {attempts} tries, so I saved nothing "
+                           f"(spent {describe_cost(cost_summary(calls))}). Rerun, or try --model gemini-3.5-flash.")
+    log("🟡 Gemini didn't search the web, so check the trivia (or rerun with --must-search)")
+    return {"text": text, "sources": [], "attempts": attempts, "calls": calls}
+
+
+def make_intro(query: str, music_dir: Path, model: str, tts_model: str, voice: str | None,
+               cache_dir: Path, dry_run: bool, text_only: bool, bitrate: str,
+               seconds: int | str = "auto", must_search: bool = False) -> dict[str, Any]:
+    song = find_song(query, music_dir)
+    output = intro_path(song)
+    number = int(INTRO_RE.search(output.name).group(1))
+    voice = voice or pick_voice(music_dir)
+    if voice not in VOICES:
+        raise typer.BadParameter(f"--voice must be one of {', '.join(VOICES)}")
+    tags = song_tags(song)
+    result: dict[str, Any] = {"status": "dry-run", "song": str(song), "output": str(output), "voice": voice,
+                              "model": model, "tts_model": tts_model, "seconds_target": seconds, "tags": tags}
+    log(f"🟢 {song.name} -> {INTRO_DIR}/{output.name} ({voice}, {seconds if seconds == 'auto' else f'~{seconds} s'})")
+    if dry_run:
+        return result
+
+    # Cache per intro number, so Intro 2 gets a fresh script rather than Intro 1's.
+    script_path = cache_dir / f"script-{key(PROMPT_VERSION, model, song.name, tags, voice, number, seconds)}.json"
+    fresh = not script_path.exists()
+    script = cached(script_path, lambda: write_script(model, tags, voice, seconds, must_search))
+    spent = list(script.get("calls", [])) if fresh else []  # Cached work cost nothing this time
+    words = len(script["text"].split())
+    result.update(status="text-only", script=script["text"], sources=script["sources"], words=words)
+    log(f"🟢 script: {words} words (~{words / WORDS_PER_SECOND:.0f} s spoken), {len(script['sources'])} sources")
+    if text_only:
+        return finish_cost(result, spent)
+
+    pcm_path = cache_dir / f"tts-{key(tts_model, voice, TTS_STYLE, script['text'])}.pcm"
+    if pcm_path.exists():
+        log(f"🟢 cache hit {pcm_path.name}")
+    else:
+        pcm_path.parent.mkdir(parents=True, exist_ok=True)
+        raw = gemini(tts_model, build_tts_payload(script["text"], voice))
+        spent.append(call_record("voice", tts_model, raw))
+        pcm_path.write_bytes(parse_audio(raw))
+    pcm = pcm_path.read_bytes()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    encode_mp3(pcm, output, tags, number, bitrate, script["text"], script["sources"])
+    result.update(status="ok", seconds=round(len(pcm) / 48000, 1), bytes=output.stat().st_size)
+    log(f"🟢 saved {INTRO_DIR}/{output.name} ({result['seconds']} s, {result['bytes'] // 1024} KB)")
+    return finish_cost(result, spent)
+
+
+def finish_cost(result: dict[str, Any], spent: list[dict[str, Any]]) -> dict[str, Any]:
+    result["cost"] = cost_summary(spent)
+    log(f"🟢 cost: {describe_cost(result['cost'])}")
+    return result
+
+
+@app.command()
+def main(
+    queries: list[str] = typer.Argument(..., help="Part of each song's filename, any case, e.g. 'oru paadhi'."),
+    music_dir: Path = typer.Option(DEFAULT_MUSIC_DIR, "--music-dir", help="Folder to search. Intros go in its Intro/."),
+    seconds: str = typer.Option("auto", "--seconds",
+                                help="Rough length in seconds (e.g. 15, 30, 60), or auto: as long as the material deserves."),
+    model: str = typer.Option(DEFAULT_MODEL, "--model", help="Gemini model that researches and writes the script."),
+    tts_model: str = typer.Option(DEFAULT_TTS_MODEL, "--tts-model", help="Gemini TTS model."),
+    voice: str | None = typer.Option(None, "--voice", help="Sulafat (female) or Achird (male). Default: alternate."),
+    bitrate: str = typer.Option("16k", "--bitrate", help="MP3 bitrate for the mono voice track."),
+    cache_dir: Path = typer.Option(DEFAULT_CACHE_DIR, "--cache-dir", help="Cache for scripts and raw audio."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show the match, output and voice. No API calls."),
+    text_only: bool = typer.Option(False, "--text-only", help="Print the script only: no audio, nothing saved."),
+    must_search: bool = typer.Option(False, "--must-search",
+                                     help="Think first, retry, and save nothing unless Gemini cites Google Search."),
+    output_format: str = typer.Option("text", "--format", help="text or json."),
+) -> None:
+    """Make a Tamil RJ intro for each song, saved in Intro/.
+
+    Examples:
+      music-intro 'oru paadhi'
+      music-intro 'oru paadhi' --seconds 60 --must-search
+      music-intro 'oru paadhi' 'nila athu' 'vennilavae'
+      music-intro 'oru paadhi' --dry-run
+      music-intro 'oru paadhi' --text-only
+      music-intro 'nila athu' --voice Achird --format json | jaq .script
+    """
+    if output_format not in {"text", "json"}:
+        raise typer.BadParameter("--format must be text or json")
+    load_environment()
+    seconds_value = parse_seconds(seconds)
+    failed, total = 0, []
+    for query in queries:
+        try:  # One song failing shouldn't stop the rest
+            result = make_intro(query, music_dir.expanduser(), model, tts_model, voice, cache_dir.expanduser(),
+                                dry_run, text_only, bitrate, seconds_value, must_search)
+        except (RuntimeError, typer.BadParameter, httpx.HTTPError) as exc:
+            log(f"🔴 {query}: {exc}")
+            failed += 1
+            continue
+        total.append(result.get("cost"))
+        if output_format == "json":
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        elif "script" in result and result["status"] == "text-only":
+            print(f"# {Path(result['song']).name}\n{result['script']}" if len(queries) > 1 else result["script"])
+        else:
+            print(f"{result['status']}\t{result['output']}")
+    costs = [c for c in total if c]
+    if len(queries) > 1 and costs:
+        summary = {k: sum(c[k] for c in costs) for k in ("usd", "script_usd", "voice_usd", "searches")}
+        summary["unpriced"] = [m for c in costs for m in c["unpriced"]]
+        log(f"🟢 total for {len(costs)} songs: {describe_cost(summary)}")
+    if failed:
+        log(f"🔴 {failed} of {len(queries)} songs failed")
+        raise typer.Exit(1)
+
+
+if __name__ == "__main__":
+    app()

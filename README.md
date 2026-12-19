@@ -185,6 +185,7 @@ Here are the setup details for my laptops.
 - [opencodelog.jq](opencodelog.jq) converts OpenCode session logs to Markdown (from `opencode export sessionID`) but I rarely use it since I don't use OpenCode much.
 - [codextools.py](codextools.py) lists tools used by Codex
 - [codexerrors.py](codexerrors.py) lists tool errors by Codex
+- [music-intro](music-intro) makes an RJ-style Tamil intro for a song in `~/Music`, as long as the facts Gemini finds deserve (or about `--seconds N`): Gemini with Google Search writes the film scene, trivia and credits, Gemini TTS voices it (alternating female/male), saved as a mono `~/Music/Intro/Film.Song.Intro N.mp3` with the script as its lyrics and the sources in a comment. Takes several songs at once and prints what each cost (~$0.01-0.02, mostly the voice). `--must-search` thinks, retries and saves nothing unless Gemini cites a search; `--text-only` prints just the script. Examples: `music-intro 'oru paadhi'`, `music-intro 'oru paadhi' 'nila athu'`, `music-intro 'oru paadhi' --seconds 60 --must-search`, `music-intro 'nila athu' --text-only`.
 - [podcast.py](podcast.py) renders speaker-labeled Markdown into a compact MP3 or Opus podcast with Gemini TTS, cached per segment for cheap resumes. Examples: `podcast.py notes.md --dry-run`, `podcast.py notes.md --output episode.mp3`, `podcast.py notes.md --parallel 8`.
 
 ## jq scripts
