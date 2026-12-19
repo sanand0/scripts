@@ -417,6 +417,13 @@ run_sync() {
   log '🟢' "SYNC group=$label status=ok"
 }
 
+# Copies under C:\ get read and write for every Windows account (only Anand uses
+# Plutonium). With --no-perms, Cygwin's ACL mapping left some files unreadable;
+# --perms also re-applies the mode to files already there. Documents skips this:
+# its noacl mount already uses Windows' inherited permissions, and Cygwin can't
+# set modes there, so rsync would retry the chmod on every file on every run.
+open_modes=(--perms --chmod=a+rwX)
+
 read -r file_mode <"$work/file-mode"
 log '🟢' "SYNC files=$file_mode"
 run_incremental() {
@@ -463,7 +470,7 @@ then
   fail 2 "Copilot SQLite snapshot failed: $(head -c 500 "$work/sqlite.log")"
 fi
 
-run_sync graphene --relative "$work/./$GRAPHENE_ARCHIVE/" "$remote_drive/"
+run_sync graphene "${open_modes[@]}" --relative "$work/./$GRAPHENE_ARCHIVE/" "$remote_drive/"
 
 # Preserve home-relative destination paths for both dirs and individual files.
 sync_paths=()
@@ -474,17 +481,16 @@ for relative in "${SYNC_FILES[@]}"; do
   sync_paths+=("$HOME/./$relative")
 done
 
-# Grant only group read/traversal on new web-browsable copies, not secrets.
 web_paths=()
 for relative in "${WEB_SYNC_DIRS[@]}"; do
   web_paths+=("$HOME/./$relative/")
 done
 if [[ "$file_mode" == full ]]; then
-  run_sync paths --relative "${sync_paths[@]}" "$remote_drive/"
-  run_sync web-paths --relative --chmod=g+rX "${web_paths[@]}" "$remote_drive/"
+  run_sync paths "${open_modes[@]}" --relative "${sync_paths[@]}" "$remote_drive/"
+  run_sync web-paths "${open_modes[@]}" --relative "${web_paths[@]}" "$remote_drive/"
 else
-  run_incremental paths "$HOME/" "$remote_drive/"
-  run_incremental web-paths --chmod=g+rX "$HOME/" "$remote_drive/"
+  run_incremental paths "${open_modes[@]}" "$HOME/" "$remote_drive/"
+  run_incremental web-paths "${open_modes[@]}" "$HOME/" "$remote_drive/"
 fi
 if [[ "$mode" == apply ]]; then
   mv -- "$work/files.json" "$cache/files.json.new"
