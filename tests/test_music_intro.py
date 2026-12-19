@@ -99,8 +99,9 @@ def test_script_payload_insists_on_search_and_preferences() -> None:
     assert payload["tools"] == [{"google_search": {}}]
     assert "generationConfig" not in payload  # First try is the cheap one, without thinking
     system = payload["systemInstruction"]["parts"][0]["text"]
-    for rule in ("Tamil", "lyricist", "Do NOT end by announcing", "Length follows the material", "count the genuinely interesting facts",
-                 "about 30 words to set the scene", "about 35 words for each fact", "never pad", "always"):
+    for rule in ("Tamil", "Open with the film and the song", "Skip stats and credits", "song beats trivia about the film",
+                 "not on the song's name", "Length follows the material", "count the genuinely interesting trivia",
+                 "about 20 words to name the film and song", "about 35 words for each piece of trivia", "never pad", "always"):
         assert rule in system
     user = payload["contents"][0]["parts"][0]["text"]
     assert "male" in user and "Search Google first" in user and '"Nayagan Nila Athu song trivia"' in user

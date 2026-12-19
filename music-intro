@@ -51,7 +51,7 @@ from dotenv import load_dotenv
 from mutagen.id3 import COMM, ID3, USLT
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-PROMPT_VERSION = 9
+PROMPT_VERSION = 10
 # Search is the model's choice. With the "tags may be wrong, search first" prompt, 3.5-flash-lite
 # searched in 7 of 10 calls (3.1-flash-lite rarely did). --must-search adds thinking, which raised
 # that to 8 in 10 at ~4k extra tokens a call, and retries until a reply has sources.
@@ -67,7 +67,7 @@ SEARCH_PRICE = 14 / 1000
 # 15-60 s range gave lengths that varied as much between reruns of a song as between songs. Counting facts
 # gave 12-42 s (mean 22 s): ~13 s for credits only, ~30-35 s for songs with a story like Nila Athu.
 # Raising these word counts didn't make intros longer, so the facts, not the numbers, set the length.
-AUTO_WORDS = {"setup": 30, "per_fact": 35, "max_facts": 5}
+AUTO_WORDS = {"setup": 20, "per_fact": 35, "max_facts": 5}
 WORDS_PER_SECOND = 2.2  # Measured on the brisk TTS style: 70 words = 33.6 s, 57 words = 24.8 s
 # 3.5-flash-lite doesn't write the words it's asked for. Asking 1.3x the words a length needs gave a mean of
 # 24 s for --seconds 30 and 44 s for 60; asking 1.7x gave 37 s and 49 s. 1.5x splits the difference, so
@@ -88,16 +88,19 @@ TTS_STYLE = "Say warmly and briskly, at a lively pace, like a Tamil FM radio hos
 
 SYSTEM_PROMPT = """You are a Tamil FM radio host. Write a spoken intro{duration} to play just before a song.
 
-Research first, always, even for songs you think you know: use Google Search to confirm the film, year, director and lead actors, the scene where the song plays, the composer, singers and lyricist, and one surprising, specific piece of trivia about the song (how it was made, recorded, written or received).
+Research first, always, even for songs you think you know: use Google Search to dig for trivia:
+surprising, specific, niche stories about how the song was conceived, written, composed, recorded, shot or received.
+Trivia about the song beats trivia about the film. Also check the scene where the song plays.
 
 Then write the intro:
 - Mostly colloquial spoken Tamil in Tamil script. A few English words are fine where a Chennai RJ would use them.
 - {length}, one flowing paragraph, brisk and warm.
-- Set up the story around the song: who is in the scene and what is happening. Assume the listener may not have seen the film.
-- Add the trivia nugget.
-- Name the composer, the singer(s) and the lyricist naturally in the flow.
-- Do NOT end by announcing the song's name. End on a line that sets the mood or builds anticipation.
-- Use only facts you verified. Leave out anything you are unsure of.
+- Open with the film and the song in one short line.
+- Spend most of the intro on trivia. Several nuggets are welcome; put the song's own stories ahead of the film's.
+- Skip stats and credits for their own sake: no roll call of year, director, cast, composer, singers or lyricist. Name a person only where a story or the scene needs them.
+- A line on the scene (who is in it, what is happening) is fine if it helps a listener who hasn't seen the film.
+- If you find no real trivia, keep it short: the scene and the mood are enough. Do not fill the gap with credits.
+- End on a line that sets the mood or builds anticipation, not on the song's name.
 - Output only the words to be spoken: no title, quotes, labels, stage directions or translation."""
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help=__doc__)
@@ -207,10 +210,10 @@ def length_rules(seconds: int | str) -> dict[str, str]:
     if seconds == "auto":
         w = AUTO_WORDS
         return {"duration": "", "length": (
-            "Length follows the material. First count the genuinely interesting facts you verified about the scene, "
-            f"the making of the song and how it was received (at most {w['max_facts']}). Then use about {w['setup']} "
-            f"words to set the scene and about {w['per_fact']} words for each fact. A song with one good fact gets a "
-            "short intro; never pad")}
+            "Length follows the material. First count the genuinely interesting trivia you verified, mostly about "
+            f"the song itself (at most {w['max_facts']}). Then use about {w['setup']} words to name the film and song "
+            f"and set the scene, and about {w['per_fact']} words for each piece of trivia. A song with one good story "
+            "gets a short intro; never pad")}
     low, high = word_range(seconds)
     return {"duration": f" of about {seconds} seconds", "length": f"{low} to {high} words"}
 
@@ -232,7 +235,7 @@ def build_script_payload(tags: dict[str, str], voice: str, seconds: int | str = 
     q = f"{tags.get('film', '')} {tags.get('song', '')} song".strip()
     # With complete-looking tags the model often skips search, so tell it they can't be trusted.
     user = (f"My music tags are often wrong or incomplete, and your memory may be out of date. Search Google "
-            f"first, e.g. \"{q} singers lyricist\", \"{q} scene\" and \"{q} trivia\", and write only "
+            f"first, e.g. \"{q} trivia\", \"{q} making\" and \"{q} scene\", and write only "
             f"from what the results confirm.\n\nSong details from my music tags:\n{facts}\n\n"
             f"The host's voice is {VOICES[voice]}.")
     payload: dict[str, Any] = {

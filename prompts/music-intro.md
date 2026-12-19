@@ -1,6 +1,19 @@
 # music-intro
 
-All prompts below are from one Claude Duet task: https://claude.ai/duet?pane=tasks&task=u040a1b9187ec7ee39da13b11e4196f62
+## Modify prompt
+
+<!--
+cd ~/code/scripts
+claude --model opus --effort medium
+-->
+
+Modify the prompt in music-intro to:
+
+- Mention the film and song concisely first
+- Prioritize the trivia over stats. Multiple trivia is fine. Prefer trivia about the song over film.
+- Skip details of the lyricist, composer, singer just for its own sake unless it's as part of the trivia or fits natuerally there. I don't mind knowing who they are, but not for its own sake
+
+<!-- claude --resume 7c659641-3ae2-4c78-bf7c-739915bfe240 -->
 
 ## Embed the script, several songs, cost, 19 Dec 2026
 
