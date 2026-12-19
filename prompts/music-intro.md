@@ -1,5 +1,27 @@
 # music-intro
 
+<!--
+cd ~/code/scripts
+codex --model gpt-6-luna --config model_reasoning_effort=high
+-->
+
+Modify music-intro to report cost in cents, not dollars. Simplify the logging to be more like:
+
+```
+Don.Bae.mp3 -> Intro/Don.Bae.Intro 1.mp3 (voice: Sulafat, duration: auto)
+🟡 Gemini didn't search. Check trivia or rerun with --must-search
+script: 44 words (~20 s spoken), 2 sources
+🟢 Intro/Don.Bae.Intro 1.mp3 (18.5 s, 38 KB) 0.99c (script $0.05, voice $0.94), 1 searches (free up to 5,000 a month, then $0.014)
+```
+
+No need for the "ok" line.
+
+--- <!-- steering -->
+
+Use this format: 🟢 Intro/Don.Bae.Intro 1.mp3 (18.5 s, 38 KB) 0.99c (script 0.05c, voice 0.94c), 1 searches (free up to 5,000 a month, then 1.4c)
+
+<!-- codex resume 01a28df2-861f-75f2-b211-195f18f152dc -->
+
 ## Modify prompt
 
 <!--

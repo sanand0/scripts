@@ -323,10 +323,11 @@ def cost_summary(calls: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def describe_cost(summary: dict[str, Any]) -> str:
-    text = f"${summary['usd']:.4f} (script ${summary['script_usd']:.4f}, voice ${summary['voice_usd']:.4f})"
+    text = (f"{summary['usd'] * 100:.2f}c (script {summary['script_usd'] * 100:.2f}c, "
+            f"voice {summary['voice_usd'] * 100:.2f}c)")
     if summary["searches"]:
         text += (f", {summary['searches']} searches (free up to {FREE_SEARCHES:,} a month, "
-                 f"then ${summary['searches'] * SEARCH_PRICE:.3f})")
+                 f"then {SEARCH_PRICE * 100:.1f}c)")
     if summary["unpriced"]:
         text += f", plus {', '.join(sorted(set(summary['unpriced'])))} at an unknown price"
     return text
@@ -424,7 +425,7 @@ def write_script(model: str, tags: dict[str, str], voice: str, seconds: int | st
     if must_search:
         raise RuntimeError(f"{model} didn't search the web in {attempts} tries, so I saved nothing "
                            f"(spent {describe_cost(cost_summary(calls))}). Rerun, or try --model gemini-3.5-flash.")
-    log("🟡 Gemini didn't search the web, so check the trivia (or rerun with --must-search)")
+    log("🟡 Gemini didn't search. Check trivia or rerun with --must-search")
     return {"text": text, "sources": [], "attempts": attempts, "calls": calls}
 
 
@@ -440,7 +441,8 @@ def make_intro(query: str, music_dir: Path, model: str, tts_model: str, voice: s
     tags = song_tags(song)
     result: dict[str, Any] = {"status": "dry-run", "song": str(song), "output": str(output), "voice": voice,
                               "model": model, "tts_model": tts_model, "seconds_target": seconds, "tags": tags}
-    log(f"🟢 {song.name} -> {INTRO_DIR}/{output.name} ({voice}, {seconds if seconds == 'auto' else f'~{seconds} s'})")
+    duration = "auto" if seconds == "auto" else f"~{seconds} s"
+    log(f"{song.name} -> {INTRO_DIR}/{output.name} (voice: {voice}, duration: {duration})")
     if dry_run:
         return result
 
@@ -451,9 +453,11 @@ def make_intro(query: str, music_dir: Path, model: str, tts_model: str, voice: s
     spent = list(script.get("calls", [])) if fresh else []  # Cached work cost nothing this time
     words = len(script["text"].split())
     result.update(status="text-only", script=script["text"], sources=script["sources"], words=words)
-    log(f"🟢 script: {words} words (~{words / WORDS_PER_SECOND:.0f} s spoken), {len(script['sources'])} sources")
+    log(f"script: {words} words (~{words / WORDS_PER_SECOND:.0f} s spoken), {len(script['sources'])} sources")
     if text_only:
-        return finish_cost(result, spent)
+        finish_cost(result, spent)
+        log(f"🟢 {describe_cost(result['cost'])}")
+        return result
 
     pcm_path = cache_dir / f"tts-{key(tts_model, voice, TTS_STYLE, script['text'])}.pcm"
     if pcm_path.exists():
@@ -467,13 +471,14 @@ def make_intro(query: str, music_dir: Path, model: str, tts_model: str, voice: s
     output.parent.mkdir(parents=True, exist_ok=True)
     encode_mp3(pcm, output, tags, number, bitrate, script["text"], script["sources"])
     result.update(status="ok", seconds=round(len(pcm) / 48000, 1), bytes=output.stat().st_size)
-    log(f"🟢 saved {INTRO_DIR}/{output.name} ({result['seconds']} s, {result['bytes'] // 1024} KB)")
-    return finish_cost(result, spent)
+    finish_cost(result, spent)
+    log(f"🟢 {INTRO_DIR}/{output.name} ({result['seconds']} s, {result['bytes'] // 1024} KB) "
+        f"{describe_cost(result['cost'])}")
+    return result
 
 
 def finish_cost(result: dict[str, Any], spent: list[dict[str, Any]]) -> dict[str, Any]:
     result["cost"] = cost_summary(spent)
-    log(f"🟢 cost: {describe_cost(result['cost'])}")
     return result
 
 
@@ -522,8 +527,6 @@ def main(
             print(json.dumps(result, indent=2, ensure_ascii=False))
         elif "script" in result and result["status"] == "text-only":
             print(f"# {Path(result['song']).name}\n{result['script']}" if len(queries) > 1 else result["script"])
-        else:
-            print(f"{result['status']}\t{result['output']}")
     costs = [c for c in total if c]
     if len(queries) > 1 and costs:
         summary = {k: sum(c[k] for c in costs) for k in ("usd", "script_usd", "voice_usd", "searches")}

@@ -209,6 +209,20 @@ def test_default_keeps_an_unsourced_script_after_one_call(music: Path, tmp_path:
     assert kept["script"] == "இது ஒரு சோதனை." and kept["sources"] == [] and calls == [("m", False)]
 
 
+def test_audio_logging_is_compact_and_reports_cents(music: Path, tmp_path: Path, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(music_intro, "gemini", fake_gemini(calls))
+    result = RUNNER.invoke(music_intro.app, ["oru paadhi", "--voice", "Sulafat", "--music-dir", str(music),
+                                             "--cache-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert "Thaandavam.Oru Paadhi Kadhavu.mp3 -> Intro/Thaandavam.Oru Paadhi Kadhavu.Intro 1.mp3 " \
+           "(voice: Sulafat, duration: auto)" in result.output
+    assert "script: 3 words (~1 s spoken), 1 sources" in result.output
+    assert "🟢 Intro/Thaandavam.Oru Paadhi Kadhavu.Intro 1.mp3 (1.0 s, " in result.output
+    assert "c (script " in result.output and "c, voice " in result.output
+    assert "ok\t" not in result.output and "🟢 saved" not in result.output and "🟢 cost:" not in result.output
+
+
 def test_must_search_thinks_and_retries_until_gemini_searches(music: Path, tmp_path: Path, monkeypatch) -> None:
     calls: list = []
     monkeypatch.setattr(music_intro, "gemini", fake_gemini(calls, searches=[False, True]))
@@ -237,7 +251,8 @@ def test_cost_counts_only_calls_made_this_run(music: Path, tmp_path: Path, monke
     assert first["usd"] == pytest.approx(0.0014) and first["searches"] == 2 and first["unpriced"] == []
     second = music_intro.make_intro("oru paadhi", **args)["cost"]  # New script, same text, so cached voice
     assert second["usd"] == pytest.approx(0.0008) and second["voice_usd"] == 0
-    assert "$0.0008" in music_intro.describe_cost(second) and "2 searches" in music_intro.describe_cost(second)
+    assert "0.08c (script 0.08c, voice 0.00c)" in music_intro.describe_cost(second)
+    assert "2 searches (free up to 5,000 a month, then 1.4c)" in music_intro.describe_cost(second)
     assert music_intro.cost_summary([{"kind": "script", "model": "new-model", "usage": SCRIPT_USAGE,
                                       "searches": 0}])["unpriced"] == ["new-model"]
 
