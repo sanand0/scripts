@@ -18,6 +18,7 @@ from enum import StrEnum
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Protocol
+from urllib.parse import unquote, urlparse
 
 import typer
 
@@ -30,6 +31,12 @@ TS_MIN = "0001-01-01T00:00:00.000Z"
 TS_MAX = "9999-12-31T23:59:59.999Z"
 LOCAL_COMMAND_RE = re.compile(r"<command-name>/|^<local-command-stdout>", re.IGNORECASE)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+PASTED_CONTENT_RE = re.compile(
+    r'<pasted_content\s+id="([^"]+)">\n?(.*?)\n?</pasted_content(?:\s+id="\1")?>',
+    re.DOTALL,
+)
+CLAUDE_INTERNAL_QUEUE_PREFIXES = ("<task-notification>", "<agent-message", "<event ")
+COPILOT_INJECTED_USER_PREFIXES = ("<skill-context", "<system_notification>")
 
 
 @dataclasses.dataclass
@@ -269,7 +276,7 @@ def _session_header(events: list[SessionEvent], session_id: str, cwd: str = "") 
     end_ts: str | None = None
     files = sorted({event.source.file_path for event in events})
     for event in events:
-        ts = event.raw.get("timestamp")
+        ts = event.raw.get("timestamp") or event.raw.get("created_at")
         if isinstance(ts, str):
             if start_ts is None or ts_key(ts) < ts_key(start_ts):
                 start_ts = ts
@@ -302,12 +309,55 @@ def _parse_kind_filters(values: list[str] | None) -> frozenset[str]:
     return frozenset(kinds)
 
 
+def _unwrap_pasted_content(text: str) -> str:
+    return PASTED_CONTENT_RE.sub(r"\2", text)
+
+
+def _claude_queued_prompt_text(raw: dict[str, Any]) -> str:
+    if raw.get("type") != "attachment" or raw.get("isSidechain") is True:
+        return ""
+    attachment = raw.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return ""
+    if attachment.get("commandMode") not in (None, "prompt"):
+        return ""
+    origin = attachment.get("origin")
+    if isinstance(origin, dict):
+        if origin.get("kind") not in (None, "human"):
+            return ""
+    elif origin not in (None, "human"):
+        return ""
+    prompt = attachment.get("prompt")
+    if not isinstance(prompt, str):
+        return ""
+    text = _unwrap_pasted_content(prompt).strip()
+    if not text or text.startswith(CLAUDE_INTERNAL_QUEUE_PREFIXES):
+        return ""
+    return text
+
+
 def _event_kind(raw: dict[str, Any]) -> str:
     raw_type = raw.get("type")
     if not isinstance(raw_type, str) or not raw_type:
         return "unknown"
+    if _claude_queued_prompt_text(raw):
+        return "user"
     if raw_type in {"user", "assistant", "system"}:
         return raw_type
+    if raw_type == "USER_INPUT":
+        return "user"
+    if raw_type == "PLANNER_RESPONSE":
+        return "assistant"
+    if raw_type == "GENERIC":
+        return "tool"
+    if raw_type == "SYSTEM_MESSAGE":
+        return "system"
+    if raw_type == "ERROR_MESSAGE":
+        return "error"
+    if raw_type == "CHECKPOINT":
+        return "checkpoint"
+    if raw_type in {"CONVERSATION_HISTORY", "SESSION_META"}:
+        return "session"
     if raw_type in {"session.start", "session_meta"}:
         return "session"
     if raw_type == "turn_context":
@@ -503,14 +553,16 @@ class ClaudeBackend:
         if content is None:
             return ""
         if isinstance(content, str):
-            return content
+            return _unwrap_pasted_content(content)
         if isinstance(content, list):
-            return "\n\n".join(
-                item.get("text", "")
-                for item in content
-                if isinstance(item, dict)
-                and item.get("type") == "text"
-                and item.get("text")
+            return _unwrap_pasted_content(
+                "\n\n".join(
+                    item.get("text", "")
+                    for item in content
+                    if isinstance(item, dict)
+                    and item.get("type") == "text"
+                    and item.get("text")
+                )
             )
         return ""
 
@@ -521,15 +573,19 @@ class ClaudeBackend:
         allow_warmup: bool,
         allow_local_commands: bool,
     ) -> str:
-        if (
-            event.get("type") != "user"
-            or event.get("isMeta") is True
-            or event.get("isSidechain") is True
-        ):
-            return ""
-        message = event.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        text = self._normalize_text(content).strip()
+        queued = _claude_queued_prompt_text(event)
+        if queued:
+            text = queued
+        else:
+            if (
+                event.get("type") != "user"
+                or event.get("isMeta") is True
+                or event.get("isSidechain") is True
+            ):
+                return ""
+            message = event.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            text = self._normalize_text(content).strip()
         if not text:
             return ""
         if (not allow_warmup) and is_warmup(text):
@@ -537,6 +593,350 @@ class ClaudeBackend:
         if (not allow_local_commands) and looks_like_local_command(text):
             return ""
         return text
+
+    def _file_mentions_session(self, path: Path, session_id: str) -> bool:
+        needle = session_id.encode("utf-8")
+        overlap = len(needle)
+        tail = b""
+        try:
+            with path.open("rb") as handle:
+                while chunk := handle.read(262144):
+                    if needle in (tail + chunk):
+                        return True
+                    tail = chunk[-overlap:]
+        except OSError:
+            return False
+        return False
+
+    def _stat_jsonl(self, path: Path, stats: Stats) -> os.stat_result | None:
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        if not S_ISREG(info.st_mode):
+            return None
+        stats.files_scanned += 1
+        if info.st_size == 0:
+            stats.files_empty += 1
+            return None
+        return info
+
+    def _session_files(
+        self, root: Path, session_id: str, *, strict: bool, stats: Stats
+    ) -> list[Path]:
+        if not root.exists():
+            return []
+        matched_projects: list[Path] = []
+        for entry in sorted(root.iterdir()):
+            if not entry.is_dir():
+                continue
+            if (entry / f"{session_id}.jsonl").is_file() or (entry / session_id).is_dir():
+                matched_projects.append(entry)
+        if matched_projects:
+            candidates: list[Path] = []
+            seen: set[Path] = set()
+            for project_dir in matched_projects:
+                direct = project_dir / f"{session_id}.jsonl"
+                if direct not in seen and self._stat_jsonl(direct, stats) is not None:
+                    seen.add(direct)
+                    candidates.append(direct)
+                sub_dir = project_dir / session_id
+                if sub_dir.is_dir():
+                    for sub_path in sorted(sub_dir.rglob("*.jsonl")):
+                        if sub_path not in seen and self._stat_jsonl(sub_path, stats) is not None:
+                            seen.add(sub_path)
+                            candidates.append(sub_path)
+                for other in sorted(project_dir.glob("agent-*.jsonl")):
+                    if other in seen:
+                        continue
+                    if self._stat_jsonl(other, stats) is None:
+                        continue
+                    if strict or self._file_mentions_session(other, session_id):
+                        seen.add(other)
+                        candidates.append(other)
+            if candidates:
+                return candidates
+        return [
+            path
+            for path in self._iter_files(root, stats)
+            if strict or self._file_mentions_session(path, session_id)
+        ]
+
+    def _tail_end_ts(self, path: Path, size: int) -> str | None:
+        chunk_size = 65536
+        offset = size
+        carry = b""
+        while offset > 0:
+            read_from = max(0, offset - chunk_size)
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(read_from)
+                    data = handle.read(offset - read_from) + carry
+            except OSError:
+                return None
+            lines = data.splitlines()
+            if read_from > 0 and lines:
+                carry = lines[0]
+                lines = lines[1:]
+            else:
+                carry = b""
+            best: str | None = None
+            for raw_line in reversed(lines):
+                if b'"timestamp"' not in raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line.decode("utf-8"))
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("timestamp"), str):
+                    ts = obj["timestamp"]
+                    if best is None or ts_key(ts) > ts_key(best):
+                        best = ts
+            if best is not None:
+                return best
+            offset = read_from
+        return None
+
+    def _accumulate_session_event(
+        self,
+        sessions: dict[str, SessionSummary],
+        file_sessions: set[str],
+        path_str: str,
+        event: dict[str, Any],
+        *,
+        allow_warmup: bool,
+        allow_local_commands: bool,
+        search_re: SearchPattern | None,
+        width: int,
+    ) -> None:
+        sid = event.get("sessionId")
+        if not isinstance(sid, str) or not sid:
+            return
+        session = sessions.setdefault(
+            sid, SessionSummary(session_id=sid, source_kind="jsonl")
+        )
+        files = getattr(session, "_files", None)
+        if files is None:
+            files = set()
+            session._files = files
+        if path_str not in files:
+            files.add(path_str)
+            session.files_count += 1
+        file_sessions.add(sid)
+        cwd = event.get("cwd")
+        if isinstance(cwd, str) and cwd and not session.cwd:
+            session.cwd = cwd
+        ts = event.get("timestamp")
+        if isinstance(ts, str):
+            if session.start_ts is None or ts_key(ts) < ts_key(session.start_ts):
+                session.start_ts = ts
+            if session.end_ts is None or ts_key(ts) > ts_key(session.end_ts):
+                session.end_ts = ts
+        if not session.first_prompt:
+            session.first_prompt = self._first_prompt(
+                event,
+                allow_warmup=allow_warmup,
+                allow_local_commands=allow_local_commands,
+            )
+        if search_re is not None and _search_event_matches(event, search_re):
+            session._search_matched = True
+            _append_search_preview(
+                session, _extract_matching_lines(event, search_re, width)
+            )
+
+    def _scan_file_summary(
+        self,
+        path: Path,
+        sessions: dict[str, SessionSummary],
+        *,
+        strict: bool,
+        stats: Stats,
+        since: str,
+        until: str,
+        allow_warmup: bool,
+        allow_local_commands: bool,
+        search_re: SearchPattern | None,
+        width: int,
+    ) -> set[str]:
+        file_sessions: set[str] = set()
+        path_str = str(path)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        has_time_filter = since != TS_MIN or until != TS_MAX
+        # Fast path for large logs without regex search: read head metadata + tail timestamp
+        # instead of json.loads()-ing megabytes of middle tool outputs and API blobs.
+        can_fast_head_tail = (not strict) and search_re is None and size > 65536
+        can_prefilter_substr = (
+            (not strict)
+            and search_re is not None
+            and search_re.regex is None
+            and "\\" not in search_re.needle
+        )
+        if can_fast_head_tail:
+            head_sid = ""
+            head_cwd = ""
+            head_start: str | None = None
+            head_end: str | None = None
+            head_prompt = ""
+            is_sidechain_file = path.name.startswith("agent-") or path.parent.name == "subagents"
+            try:
+                with path.open("rt", encoding="utf-8") as handle:
+                    for raw_line in handle:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        stats.events_scanned += 1
+                        if head_sid and head_cwd and head_start and (head_prompt or is_sidechain_file):
+                            break
+                        if (
+                            head_sid
+                            and head_cwd
+                            and head_start
+                            and '"user"' not in line
+                            and '"queued_command"' not in line
+                        ):
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            stats.invalid_json_lines += 1
+                            continue
+                        if not isinstance(obj, dict):
+                            stats.invalid_json_lines += 1
+                            continue
+                        sid = obj.get("sessionId")
+                        if isinstance(sid, str) and sid and not head_sid:
+                            head_sid = sid
+                        cwd = obj.get("cwd")
+                        if isinstance(cwd, str) and cwd and not head_cwd:
+                            head_cwd = cwd
+                        ts = obj.get("timestamp")
+                        if isinstance(ts, str):
+                            if head_start is None or ts_key(ts) < ts_key(head_start):
+                                head_start = ts
+                            if head_end is None or ts_key(ts) > ts_key(head_end):
+                                head_end = ts
+                        if not head_prompt:
+                            head_prompt = self._first_prompt(
+                                obj,
+                                allow_warmup=allow_warmup,
+                                allow_local_commands=allow_local_commands,
+                            )
+            except OSError:
+                stats.read_errors += 1
+                return file_sessions
+            tail_ts = self._tail_end_ts(path, size)
+            if tail_ts is not None and (head_end is None or ts_key(tail_ts) > ts_key(head_end)):
+                head_end = tail_ts
+            if head_sid:
+                if has_time_filter:
+                    if head_end is None or ts_key(head_end) < ts_key(since):
+                        return file_sessions
+                    if head_start is not None and ts_key(head_start) > ts_key(until):
+                        return file_sessions
+                    if not (
+                        head_start is not None
+                        and ts_key(since) <= ts_key(head_start)
+                        and ts_key(head_end) <= ts_key(until)
+                    ):
+                        can_fast_head_tail = False
+                if can_fast_head_tail:
+                    session = sessions.setdefault(
+                        head_sid, SessionSummary(session_id=head_sid, source_kind="jsonl")
+                    )
+                    files = getattr(session, "_files", None)
+                    if files is None:
+                        files = set()
+                        session._files = files
+                    if path_str not in files:
+                        files.add(path_str)
+                        session.files_count += 1
+                    file_sessions.add(head_sid)
+                    if head_cwd and not session.cwd:
+                        session.cwd = head_cwd
+                    if head_start is not None and (
+                        session.start_ts is None or ts_key(head_start) < ts_key(session.start_ts)
+                    ):
+                        session.start_ts = head_start
+                    if head_end is not None and (
+                        session.end_ts is None or ts_key(head_end) > ts_key(session.end_ts)
+                    ):
+                        session.end_ts = head_end
+                    if head_prompt and not session.first_prompt:
+                        session.first_prompt = head_prompt
+                    return file_sessions
+
+        if can_prefilter_substr and search_re is not None and not has_time_filter:
+            needle = search_re.needle
+            have_meta = False
+            tail_ts = self._tail_end_ts(path, size) if size > 65536 else None
+            try:
+                with path.open("rt", encoding="utf-8") as handle:
+                    for raw_line in handle:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        stats.events_scanned += 1
+                        if (
+                            have_meta
+                            and tail_ts is not None
+                            and needle not in line.casefold()
+                            and "\\u" not in line
+                        ):
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except Exception:
+                            stats.invalid_json_lines += 1
+                            continue
+                        if not isinstance(event, dict):
+                            stats.invalid_json_lines += 1
+                            continue
+                        self._accumulate_session_event(
+                            sessions,
+                            file_sessions,
+                            path_str,
+                            event,
+                            allow_warmup=allow_warmup,
+                            allow_local_commands=allow_local_commands,
+                            search_re=search_re,
+                            width=width,
+                        )
+                        sid = event.get("sessionId")
+                        if isinstance(sid, str) and sid in sessions:
+                            s = sessions[sid]
+                            if s.cwd and s.start_ts and s.first_prompt:
+                                have_meta = True
+            except OSError:
+                stats.read_errors += 1
+                return file_sessions
+            if tail_ts is not None:
+                for sid in file_sessions:
+                    s = sessions[sid]
+                    if s.end_ts is None or ts_key(tail_ts) > ts_key(s.end_ts):
+                        s.end_ts = tail_ts
+            return file_sessions
+
+        for _, event in read_jsonl(path, strict=strict, stats=stats):
+            stats.events_scanned += 1
+            ts = event.get("timestamp")
+            if has_time_filter and not in_time_range(
+                ts if isinstance(ts, str) else None, since, until
+            ):
+                continue
+            self._accumulate_session_event(
+                sessions,
+                file_sessions,
+                path_str,
+                event,
+                allow_warmup=allow_warmup,
+                allow_local_commands=allow_local_commands,
+                search_re=search_re,
+                width=width,
+            )
+        return file_sessions
 
     def list_sessions(self, **kwargs: Any) -> tuple[list[SessionSummary], Stats]:
         root: Path = kwargs["root"]
@@ -553,48 +953,19 @@ class ClaudeBackend:
         search_re: SearchPattern | None = kwargs["search_re"]
         stats = Stats()
         sessions: dict[str, SessionSummary] = {}
-        for path in self._iter_files(root, stats):
-            for _, event in read_jsonl(path, strict=strict, stats=stats):
-                stats.events_scanned += 1
-                sid = event.get("sessionId")
-                if not isinstance(sid, str) or not sid:
-                    continue
-                ts = event.get("timestamp")
-                if since != TS_MIN or until != TS_MAX:
-                    if not in_time_range(
-                        ts if isinstance(ts, str) else None, since, until
-                    ):
-                        continue
-                session = sessions.setdefault(
-                    sid, SessionSummary(session_id=sid, source_kind="jsonl")
-                )
-                session.files_count += (
-                    0 if str(path) in getattr(session, "_files", set()) else 1
-                )
-                if not hasattr(session, "_files"):
-                    session._files = set()
-                session._files.add(str(path))
-                cwd = event.get("cwd")
-                if isinstance(cwd, str) and cwd and not session.cwd:
-                    session.cwd = cwd
-                if isinstance(ts, str):
-                    if session.start_ts is None or ts_key(ts) < ts_key(
-                        session.start_ts
-                    ):
-                        session.start_ts = ts
-                    if session.end_ts is None or ts_key(ts) > ts_key(session.end_ts):
-                        session.end_ts = ts
-                if not session.first_prompt:
-                    session.first_prompt = self._first_prompt(
-                        event,
-                        allow_warmup=allow_warmup,
-                        allow_local_commands=allow_local_commands,
-                    )
-                if search_re is not None and _search_event_matches(event, search_re):
-                    session._search_matched = True
-                    _append_search_preview(
-                        session, _extract_matching_lines(event, search_re, width)
-                    )
+        for path in self._iter_files(root, stats, recent_first=True):
+            self._scan_file_summary(
+                path,
+                sessions,
+                strict=strict,
+                stats=stats,
+                since=since,
+                until=until,
+                allow_warmup=allow_warmup,
+                allow_local_commands=allow_local_commands,
+                search_re=search_re,
+                width=width,
+            )
         summaries = []
         for session in sessions.values():
             if cwd_filter and cwd_filter not in session.cwd:
@@ -629,42 +1000,18 @@ class ClaudeBackend:
             emitted: set[str] = set()
             emitted_count = 0
             for path in self._iter_files(root, stats, recent_first=True):
-                file_sessions: set[str] = set()
-                for _, event in read_jsonl(path, strict=strict, stats=stats):
-                    stats.events_scanned += 1
-                    sid = event.get("sessionId")
-                    if not isinstance(sid, str) or not sid:
-                        continue
-                    session = sessions.setdefault(
-                        sid, SessionSummary(session_id=sid, source_kind="jsonl")
-                    )
-                    if not hasattr(session, "_files"):
-                        session._files = set()
-                    files = session._files
-                    if str(path) not in files:
-                        files.add(str(path))
-                        session.files_count += 1
-                    file_sessions.add(sid)
-                    cwd = event.get("cwd")
-                    if isinstance(cwd, str) and cwd and not session.cwd:
-                        session.cwd = cwd
-                    ts = event.get("timestamp")
-                    if isinstance(ts, str):
-                        if session.start_ts is None or ts_key(ts) < ts_key(session.start_ts):
-                            session.start_ts = ts
-                        if session.end_ts is None or ts_key(ts) > ts_key(session.end_ts):
-                            session.end_ts = ts
-                    if not session.first_prompt:
-                        session.first_prompt = self._first_prompt(
-                            event,
-                            allow_warmup=allow_warmup,
-                            allow_local_commands=allow_local_commands,
-                        )
-                    if search_re is not None and _search_event_matches(event, search_re):
-                        session._search_matched = True
-                        _append_search_preview(
-                            session, _extract_matching_lines(event, search_re, width)
-                        )
+                file_sessions = self._scan_file_summary(
+                    path,
+                    sessions,
+                    strict=strict,
+                    stats=stats,
+                    since=TS_MIN,
+                    until=TS_MAX,
+                    allow_warmup=allow_warmup,
+                    allow_local_commands=allow_local_commands,
+                    search_re=search_re,
+                    width=width,
+                )
                 for sid in file_sessions:
                     if sid in emitted:
                         continue
@@ -689,7 +1036,10 @@ class ClaudeBackend:
     ) -> tuple[list[str], Stats]:
         stats = Stats()
         hits: list[str] = []
-        for path in self._iter_files(root, stats):
+        for path in self._session_files(root, session_id, strict=strict, stats=stats):
+            if not strict and path.stem == session_id:
+                hits.append(str(path))
+                continue
             for _, event in read_jsonl(path, strict=strict, stats=stats):
                 if event.get("sessionId") == session_id:
                     hits.append(str(path))
@@ -701,11 +1051,14 @@ class ClaudeBackend:
     ) -> tuple[list[SessionEvent], Stats]:
         stats = Stats()
         events: list[SessionEvent] = []
-        for path in self._iter_files(root, stats):
+        for path in self._session_files(root, session_id, strict=strict, stats=stats):
+            is_primary_session_file = path.stem == session_id
             for line_no, event in read_jsonl(path, strict=strict, stats=stats):
                 stats.events_scanned += 1
-                if event.get("sessionId") != session_id:
-                    continue
+                ev_sid = event.get("sessionId")
+                if ev_sid != session_id:
+                    if not (is_primary_session_file and ev_sid is None):
+                        continue
                 ts = event.get("timestamp")
                 events.append(
                     SessionEvent(
@@ -778,7 +1131,7 @@ class ClaudeBackend:
             )
             message = raw.get("message")
             content = message.get("content") if isinstance(message, dict) else None
-            text = self._normalize_text(content).strip()
+            text = _claude_queued_prompt_text(raw) or self._normalize_text(content).strip()
             extras: list[str] = []
             if details is not Details.NONE and isinstance(content, list):
                 for item in content:
@@ -882,6 +1235,9 @@ class CopilotBackend:
         cwd = data.get("cwd")
         return cwd if isinstance(cwd, str) else ""
 
+    def _is_injected_user_text(self, text: str) -> bool:
+        return text.lstrip().startswith(COPILOT_INJECTED_USER_PREFIXES)
+
     def _legacy_first_prompt(
         self,
         event: dict[str, Any],
@@ -892,11 +1248,13 @@ class CopilotBackend:
         if event.get("type") != "user.message":
             return ""
         data = event.get("data")
-        text = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("source") not in (None, "user"):
+            return ""
+        text = data.get("content")
         if not isinstance(text, str):
             return ""
         text = text.strip()
-        if not text:
+        if not text or self._is_injected_user_text(text):
             return ""
         if (not allow_warmup) and is_warmup(text):
             return ""
@@ -917,14 +1275,20 @@ class CopilotBackend:
 
     def _supplemental_db_events(
         self, *, root: Path, strict: bool, session_id: str, stats: Stats
-    ) -> list[SessionEvent]:
+    ) -> tuple[list[SessionEvent], list[str]]:
         path = self._session_state_events_path(root, session_id)
         if not path.exists():
-            return []
+            return [], []
         supplemental: list[SessionEvent] = []
+        abort_timestamps: list[str] = []
         for line_no, event in read_jsonl(path, strict=strict, stats=stats):
             stats.events_scanned += 1
             raw_type = event.get("type")
+            if raw_type == "abort":
+                ts = event.get("timestamp")
+                if isinstance(ts, str):
+                    abort_timestamps.append(ts)
+                continue
             if raw_type == "assistant.message":
                 data = event.get("data")
                 if not isinstance(data, dict):
@@ -953,7 +1317,7 @@ class CopilotBackend:
                 )
             )
             stats.events_matched += 1
-        return supplemental
+        return supplemental, abort_timestamps
 
     def _db_matches_search(
         self,
@@ -1292,6 +1656,10 @@ class CopilotBackend:
                         },
                     )
                 )
+                supplemental, abort_ts = self._supplemental_db_events(
+                    root=root, strict=strict, session_id=session_id, stats=stats
+                )
+                unanswered_since: str | None = None
                 for row in conn.execute(
                     "select turn_index, user_message, assistant_response, timestamp from turns where session_id = ? order by turn_index asc",
                     (session_id,),
@@ -1301,7 +1669,20 @@ class CopilotBackend:
                     turn_index = int(row["turn_index"])
                     user_message = (row["user_message"] or "").strip()
                     assistant_response = (row["assistant_response"] or "").strip()
-                    if user_message:
+                    if user_message and not self._is_injected_user_text(user_message):
+                        aborted = unanswered_since is not None and any(
+                            ts_key(unanswered_since) <= ts_key(a) <= ts_key(ts)
+                            for a in abort_ts
+                        )
+                        user_raw: dict[str, Any] = {
+                            "type": "user.message",
+                            "timestamp": ts,
+                            "sessionId": session_id,
+                            "turnIndex": turn_index,
+                            "data": {"content": user_message},
+                        }
+                        if unanswered_since is not None and not aborted:
+                            user_raw["steering"] = True
                         events.append(
                             SessionEvent(
                                 session_id=session_id,
@@ -1309,15 +1690,12 @@ class CopilotBackend:
                                 source=SourcePos(
                                     str(self._db_path(root)), turn_index * 2 + 2
                                 ),
-                                raw={
-                                    "type": "user.message",
-                                    "timestamp": ts,
-                                    "sessionId": session_id,
-                                    "turnIndex": turn_index,
-                                    "data": {"content": user_message},
-                                },
+                                raw=user_raw,
                             )
                         )
+                        unanswered_since = None if assistant_response else ts
+                    elif assistant_response:
+                        unanswered_since = None
                     if assistant_response:
                         events.append(
                             SessionEvent(
@@ -1338,11 +1716,7 @@ class CopilotBackend:
                                 },
                             )
                         )
-                events.extend(
-                    self._supplemental_db_events(
-                        root=root, strict=strict, session_id=session_id, stats=stats
-                    )
-                )
+                events.extend(supplemental)
                 events.sort(
                     key=lambda event: (
                         ts_key(event.timestamp),
@@ -2000,41 +2374,859 @@ class CodexBackend:
         return "".join(parts).lstrip()
 
 
+class AgyBackend:
+    name = "agy"
+    default_root = Path("~/.gemini/antigravity-cli").expanduser()
+
+    def _db_path(self, root: Path) -> Path:
+        return root / "conversation_summaries.db"
+
+    def _connect(self, root: Path) -> sqlite3.Connection | None:
+        db_path = self._db_path(root)
+        if not db_path.exists():
+            return None
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _parse_workspace_uris(self, raw: Any) -> str:
+        if not isinstance(raw, str) or not raw.strip():
+            return ""
+        try:
+            items = json.loads(raw)
+        except Exception:
+            items = [raw]
+        if isinstance(items, str):
+            items = [items]
+        if not isinstance(items, list):
+            return ""
+        paths: list[str] = []
+        for item in items:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            parsed = urlparse(item)
+            path = unquote(parsed.path) if parsed.scheme == "file" else item.strip()
+            if path and path not in paths:
+                paths.append(path)
+        return ", ".join(paths)
+
+    def _normalize_db_ts(self, value: Any) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        text = value.strip()
+        if text.startswith("0001-01-01"):
+            return None
+        return text
+
+    def _load_db_metadata(self, root: Path, stats: Stats) -> dict[str, dict[str, Any]]:
+        conn = self._connect(root)
+        if conn is None:
+            return {}
+        meta: dict[str, dict[str, Any]] = {}
+        try:
+            rows = conn.execute(
+                """
+                select
+                    conversation_id,
+                    title,
+                    preview,
+                    step_count,
+                    last_modified_time,
+                    workspace_uris,
+                    status,
+                    source,
+                    project_id,
+                    agent_name,
+                    parent_conversation_id,
+                    nesting_depth,
+                    last_user_input_time,
+                    app_data_dir
+                from conversation_summaries
+                order by last_modified_time desc, conversation_id desc
+                """
+            )
+            for row in rows:
+                stats.db_sessions_scanned += 1
+                cid = str(row["conversation_id"])
+                meta[cid] = {
+                    "conversation_id": cid,
+                    "title": (row["title"] or "").strip(),
+                    "preview": (row["preview"] or "").strip(),
+                    "step_count": int(row["step_count"] or 0),
+                    "end_ts": self._normalize_db_ts(row["last_modified_time"]),
+                    "last_user_input_time": self._normalize_db_ts(row["last_user_input_time"]),
+                    "cwd": self._parse_workspace_uris(row["workspace_uris"]),
+                    "status": (row["status"] or "").strip(),
+                    "source": (row["source"] or "").strip(),
+                    "project_id": (row["project_id"] or "").strip(),
+                    "agent_name": (row["agent_name"] or "").strip(),
+                    "parent_conversation_id": (row["parent_conversation_id"] or "").strip(),
+                    "nesting_depth": int(row["nesting_depth"] or 0),
+                    "app_data_dir": (row["app_data_dir"] or "").strip(),
+                }
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+        return meta
+
+    def _transcript_for_dir(self, session_dir: Path) -> Path | None:
+        logs_dir = session_dir / ".system_generated" / "logs"
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            candidate = logs_dir / name
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _transcript_path(
+        self, root: Path, session_id: str, meta: dict[str, Any] | None = None
+    ) -> Path | None:
+        candidates = [root / "brain" / session_id, root / session_id]
+        app_data_dir = meta.get("app_data_dir") if meta else ""
+        if app_data_dir and app_data_dir != root.name:
+            candidates.append(root.parent / app_data_dir / "brain" / session_id)
+        for session_dir in candidates:
+            path = self._transcript_for_dir(session_dir)
+            if path is not None:
+                return path
+        return None
+
+    def _brain_roots(self, root: Path) -> list[Path]:
+        brain = root / "brain"
+        if brain.is_dir():
+            return [brain]
+        if root.is_dir():
+            return [root]
+        return []
+
+    def _discover_sessions(
+        self, root: Path, stats: Stats
+    ) -> list[tuple[str, Path | None, dict[str, Any] | None]]:
+        db_meta = self._load_db_metadata(root, stats)
+        transcripts: dict[str, tuple[Path, int]] = {}
+        for brain_root in self._brain_roots(root):
+            for entry in brain_root.iterdir():
+                if not entry.is_dir():
+                    continue
+                path = self._transcript_for_dir(entry)
+                if path is None:
+                    continue
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                if not S_ISREG(info.st_mode):
+                    continue
+                stats.files_scanned += 1
+                if info.st_size == 0:
+                    stats.files_empty += 1
+                    continue
+                transcripts.setdefault(entry.name, (path, info.st_mtime_ns))
+        for cid, meta in db_meta.items():
+            if cid in transcripts:
+                continue
+            path = self._transcript_path(root, cid, meta)
+            if path is None:
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            if not S_ISREG(info.st_mode):
+                continue
+            stats.files_scanned += 1
+            if info.st_size == 0:
+                stats.files_empty += 1
+                continue
+            transcripts[cid] = (path, info.st_mtime_ns)
+        all_ids = set(db_meta) | set(transcripts)
+        ordered: list[tuple[tuple[int, str], int, str, Path | None, dict[str, Any] | None]] = []
+        for cid in all_ids:
+            meta = db_meta.get(cid)
+            t_info = transcripts.get(cid)
+            path = t_info[0] if t_info else None
+            mtime_ns = t_info[1] if t_info else 0
+            sort_ts = meta["end_ts"] if meta and meta.get("end_ts") else None
+            if sort_ts is None and mtime_ns:
+                sort_ts = dt.datetime.fromtimestamp(
+                    mtime_ns / 1e9, tz=dt.timezone.utc
+                ).isoformat()
+            ordered.append((ts_key(sort_ts or TS_MIN), mtime_ns, cid, path, meta))
+        ordered.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return [(cid, path, meta) for _, _, cid, path, meta in ordered]
+
+    def _unwrap_tag(self, text: str, tag: str) -> str:
+        match = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", text, re.DOTALL)
+        return match.group(1).strip() if match else text.strip()
+
+    def _user_prompt(
+        self,
+        event: dict[str, Any],
+        *,
+        allow_warmup: bool,
+        allow_local_commands: bool,
+    ) -> str:
+        if event.get("type") != "USER_INPUT":
+            return ""
+        content = event.get("content")
+        if not isinstance(content, str):
+            return ""
+        text = self._unwrap_tag(content, "USER_REQUEST")
+        if not text:
+            return ""
+        if (not allow_warmup) and is_warmup(text):
+            return ""
+        if (not allow_local_commands) and looks_like_local_command(text):
+            return ""
+        return text
+
+    def _db_fts_matches(
+        self, root: Path, session_id: str, width: int, search_re: SearchPattern | None
+    ) -> list[str]:
+        if search_re is None:
+            return []
+        conn = self._connect(root)
+        if conn is None:
+            return []
+        lines: list[str] = []
+        try:
+            for row in conn.execute(
+                "select title, workspace, user_body, agent_body from conversations_fts where conversation_id = ?",
+                (session_id,),
+            ):
+                for col in ("title", "workspace", "user_body", "agent_body"):
+                    val = row[col]
+                    if val:
+                        lines.extend(_extract_matching_lines(val, search_re, width))
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+        return lines
+
+    def _summary_for_session(
+        self,
+        *,
+        root: Path,
+        session_id: str,
+        path: Path | None,
+        meta: dict[str, Any] | None,
+        strict: bool,
+        stats: Stats,
+        cwd_filter: str,
+        since: str,
+        until: str,
+        max_chars: int,
+        include_empty: bool,
+        width: int,
+        allow_warmup: bool,
+        allow_local_commands: bool,
+        search_re: SearchPattern | None,
+    ) -> SessionSummary | None:
+        cwd = meta["cwd"] if meta else ""
+        if cwd_filter and cwd_filter not in cwd:
+            return None
+        if path is not None:
+            rows = read_jsonl(path, strict=strict, stats=stats)
+            if not rows:
+                return None
+            summary = SessionSummary(
+                session_id=session_id,
+                cwd=cwd,
+                files_count=1,
+                source_kind="jsonl",
+            )
+            matched_search = search_re is None
+            if search_re is not None and meta:
+                for field in ("title", "preview", "cwd"):
+                    val = meta.get(field)
+                    if val and _search_text_matches(val, search_re):
+                        matched_search = True
+                        _append_search_preview(
+                            summary, _extract_matching_lines(val, search_re, width)
+                        )
+            for _, event in rows:
+                stats.events_scanned += 1
+                ts = event.get("created_at") or event.get("timestamp")
+                if isinstance(ts, str):
+                    if summary.start_ts is None or ts_key(ts) < ts_key(summary.start_ts):
+                        summary.start_ts = ts
+                    if summary.end_ts is None or ts_key(ts) > ts_key(summary.end_ts):
+                        summary.end_ts = ts
+                if not summary.first_prompt:
+                    summary.first_prompt = self._user_prompt(
+                        event,
+                        allow_warmup=allow_warmup,
+                        allow_local_commands=allow_local_commands,
+                    )
+                if search_re is not None and _search_event_matches(event, search_re):
+                    matched_search = True
+                    _append_search_preview(
+                        summary, _extract_matching_lines(event, search_re, width)
+                    )
+            if summary.end_ts is None and meta and meta.get("end_ts"):
+                summary.end_ts = meta["end_ts"]
+            if not summary.first_prompt and meta:
+                fallback = meta.get("preview") or meta.get("title") or ""
+                if fallback:
+                    if (allow_warmup or not is_warmup(fallback)) and (
+                        allow_local_commands or not looks_like_local_command(fallback)
+                    ):
+                        summary.first_prompt = fallback
+        else:
+            if not meta:
+                return None
+            if meta["step_count"] == 0 and not include_empty:
+                return None
+            first_prompt = meta["preview"] or meta["title"]
+            if first_prompt:
+                if (not allow_warmup) and is_warmup(first_prompt):
+                    first_prompt = ""
+                if (not allow_local_commands) and looks_like_local_command(first_prompt):
+                    first_prompt = ""
+            summary = SessionSummary(
+                session_id=session_id,
+                cwd=cwd,
+                start_ts=meta["end_ts"],
+                end_ts=meta["end_ts"],
+                first_prompt=first_prompt,
+                files_count=0,
+                source_kind="db",
+            )
+            matched_search = search_re is None
+            if search_re is not None:
+                for field in ("title", "preview", "cwd"):
+                    val = meta.get(field)
+                    if val and _search_text_matches(val, search_re):
+                        matched_search = True
+                        _append_search_preview(
+                            summary, _extract_matching_lines(val, search_re, width)
+                        )
+                fts_lines = self._db_fts_matches(root, session_id, width, search_re)
+                if fts_lines:
+                    matched_search = True
+                    _append_search_preview(summary, fts_lines)
+        if since != TS_MIN or until != TS_MAX:
+            if not in_time_range(summary.end_ts or summary.start_ts, since, until):
+                return None
+        if not matched_search:
+            return None
+        if not include_empty and not (summary.search_preview or summary.first_prompt):
+            return None
+        summary.first_prompt = truncate_middle(summary.first_prompt, max_chars)
+        return summary
+
+    def list_sessions(self, **kwargs: Any) -> tuple[list[SessionSummary], Stats]:
+        root: Path = kwargs["root"]
+        strict: bool = kwargs["strict"]
+        cwd_filter: str = kwargs["cwd_filter"]
+        since: str = kwargs["since"]
+        until: str = kwargs["until"]
+        limit: int = kwargs["limit"]
+        max_chars: int = kwargs["max_chars"]
+        include_empty: bool = kwargs["include_empty"]
+        width: int = kwargs["width"]
+        allow_warmup: bool = kwargs["allow_warmup"]
+        allow_local_commands: bool = kwargs["allow_local_commands"]
+        search_re: SearchPattern | None = kwargs["search_re"]
+        stats = Stats()
+        summaries: list[SessionSummary] = []
+        for cid, path, meta in self._discover_sessions(root, stats):
+            summary = self._summary_for_session(
+                root=root,
+                session_id=cid,
+                path=path,
+                meta=meta,
+                strict=strict,
+                stats=stats,
+                cwd_filter=cwd_filter,
+                since=since,
+                until=until,
+                max_chars=max_chars,
+                include_empty=include_empty,
+                width=width,
+                allow_warmup=allow_warmup,
+                allow_local_commands=allow_local_commands,
+                search_re=search_re,
+            )
+            if summary is not None:
+                summaries.append(summary)
+        summaries.sort(
+            key=lambda s: (ts_key(s.end_ts or TS_MIN), s.session_id), reverse=True
+        )
+        if limit > 0:
+            summaries = summaries[:limit]
+        return summaries, stats
+
+    def stream_sessions(self, **kwargs: Any) -> tuple[Iterable[SessionSummary], Stats]:
+        root: Path = kwargs["root"]
+        strict: bool = kwargs["strict"]
+        cwd_filter: str = kwargs["cwd_filter"]
+        since: str = kwargs["since"]
+        until: str = kwargs["until"]
+        limit: int = kwargs["limit"]
+        max_chars: int = kwargs["max_chars"]
+        include_empty: bool = kwargs["include_empty"]
+        width: int = kwargs["width"]
+        allow_warmup: bool = kwargs["allow_warmup"]
+        allow_local_commands: bool = kwargs["allow_local_commands"]
+        search_re: SearchPattern | None = kwargs["search_re"]
+        stats = Stats()
+
+        def iterator() -> Iterable[SessionSummary]:
+            emitted_count = 0
+            for cid, path, meta in self._discover_sessions(root, stats):
+                summary = self._summary_for_session(
+                    root=root,
+                    session_id=cid,
+                    path=path,
+                    meta=meta,
+                    strict=strict,
+                    stats=stats,
+                    cwd_filter=cwd_filter,
+                    since=since,
+                    until=until,
+                    max_chars=max_chars,
+                    include_empty=include_empty,
+                    width=width,
+                    allow_warmup=allow_warmup,
+                    allow_local_commands=allow_local_commands,
+                    search_re=search_re,
+                )
+                if summary is None:
+                    continue
+                emitted_count += 1
+                yield summary
+                if limit > 0 and emitted_count >= limit:
+                    return
+
+        return iterator(), stats
+
+    def resolve_session(
+        self, *, root: Path, strict: bool, session_id: str
+    ) -> tuple[list[str], Stats]:
+        del strict
+        stats = Stats()
+        hits: list[str] = []
+        db_meta = self._load_db_metadata(root, stats)
+        meta = db_meta.get(session_id)
+        if meta is not None:
+            hits.append(str(self._db_path(root)))
+        path = self._transcript_path(root, session_id, meta)
+        if path is not None:
+            stats.files_scanned += 1
+            hits.append(str(path))
+        elif meta is not None:
+            app_dir = (
+                root.parent / meta["app_data_dir"]
+                if meta.get("app_data_dir") and meta["app_data_dir"] != root.name
+                else root
+            )
+            for ext in (".db", ".pb"):
+                conv_file = app_dir / "conversations" / f"{session_id}{ext}"
+                if conv_file.is_file():
+                    hits.append(str(conv_file))
+                    break
+        return hits, stats
+
+    def collect_events(
+        self, *, root: Path, strict: bool, session_id: str
+    ) -> tuple[list[SessionEvent], Stats]:
+        stats = Stats()
+        db_meta = self._load_db_metadata(root, stats)
+        meta = db_meta.get(session_id)
+        path = self._transcript_path(root, session_id, meta)
+        events: list[SessionEvent] = []
+        if path is not None:
+            stats.files_scanned += 1
+            for line_no, event in read_jsonl(path, strict=strict, stats=stats):
+                stats.events_scanned += 1
+                ts = event.get("created_at") or event.get("timestamp")
+                events.append(
+                    SessionEvent(
+                        session_id=session_id,
+                        timestamp=ts if isinstance(ts, str) else TS_MAX,
+                        source=SourcePos(str(path), line_no),
+                        raw=event,
+                    )
+                )
+                stats.events_matched += 1
+        if meta is not None and (events or meta["step_count"] > 0 or meta["title"] or meta["preview"]):
+            first_ts = events[0].timestamp if events else (meta["end_ts"] or TS_MIN)
+            meta_raw: dict[str, Any] = {
+                "type": "SESSION_META",
+                "sessionId": session_id,
+                "created_at": first_ts,
+            }
+            for src_key, dst_key in (
+                ("cwd", "cwd"),
+                ("title", "title"),
+                ("preview", "preview"),
+                ("parent_conversation_id", "parentConversationId"),
+                ("agent_name", "agentName"),
+                ("project_id", "projectId"),
+                ("app_data_dir", "appDataDir"),
+                ("source", "source"),
+            ):
+                if meta.get(src_key):
+                    meta_raw[dst_key] = meta[src_key]
+            if meta.get("nesting_depth"):
+                meta_raw["nestingDepth"] = meta["nesting_depth"]
+            if meta.get("step_count"):
+                meta_raw["stepCount"] = meta["step_count"]
+            events.insert(
+                0,
+                SessionEvent(
+                    session_id=session_id,
+                    timestamp=first_ts,
+                    source=SourcePos(str(self._db_path(root)), 1),
+                    raw=meta_raw,
+                ),
+            )
+            stats.events_matched += 1
+        return events, stats
+
+    def render_markdown(
+        self,
+        *,
+        session_id: str,
+        events: list[SessionEvent],
+        include_meta: bool,
+        details: Details,
+        kind_filter: frozenset[str],
+    ) -> str:
+        cwd = ""
+        title = ""
+        parent_id = ""
+        agent_name = ""
+        has_transcript = any(event.raw.get("type") != "SESSION_META" for event in events)
+        for event in events:
+            raw = event.raw
+            if raw.get("type") == "SESSION_META":
+                cwd = raw.get("cwd", "") or cwd
+                title = raw.get("title", "") or title
+                parent_id = raw.get("parentConversationId", "") or parent_id
+                agent_name = raw.get("agentName", "") or agent_name
+                break
+        parts = [_session_header(events, session_id, cwd)]
+        if title:
+            parts.append(f"\n**title:** {title}\n")
+        if parent_id:
+            parts.append(f"\n**parent:** `{parent_id}`\n")
+        if agent_name:
+            parts.append(f"\n**agent:** `{agent_name}`\n")
+        pending_tools: list[str] = []
+        for event in events:
+            raw = event.raw
+            event_type = raw.get("type")
+            if event_type == "USER_INPUT":
+                pending_tools.clear()
+            elif event_type == "PLANNER_RESPONSE":
+                tool_calls = raw.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for call in tool_calls:
+                        if isinstance(call, dict):
+                            pending_tools.append(str(call.get("name") or ""))
+            tool_name = (
+                pending_tools.pop(0)
+                if event_type == "GENERIC" and pending_tools
+                else ""
+            )
+            if not _matches_kind(event, kind_filter):
+                continue
+            if event_type == "SESSION_META":
+                if not has_transcript:
+                    preview = raw.get("preview") or raw.get("title") or ""
+                    if isinstance(preview, str) and preview.strip():
+                        parts.append(md_heading(2, "session"))
+                        parts.append(preview.strip() + "\n")
+                continue
+            if event_type == "USER_INPUT":
+                text = self._user_prompt(
+                    raw, allow_warmup=True, allow_local_commands=True
+                )
+                if text:
+                    parts.append(md_heading(2, "user"))
+                    parts.append(text + "\n")
+            elif event_type == "PLANNER_RESPONSE":
+                content = raw.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append(md_heading(2, "assistant"))
+                    parts.append(content.rstrip() + "\n")
+                if details is not Details.NONE:
+                    thinking = raw.get("thinking")
+                    if isinstance(thinking, str) and thinking.strip():
+                        parts.append(
+                            md_details("thinking", thinking.rstrip(), details=details)
+                        )
+                    tool_calls = raw.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        for call in tool_calls:
+                            if not isinstance(call, dict):
+                                continue
+                            name = str(call.get("name") or "")
+                            args = call.get("args")
+                            body = ""
+                            if (
+                                name == "run_command"
+                                and isinstance(args, dict)
+                                and isinstance(args.get("CommandLine"), str)
+                            ):
+                                body += md_code("bash", args["CommandLine"])
+                            if args is not None and args != {}:
+                                body += md_code("json", json_pretty(args))
+                            parts.append(
+                                md_details(
+                                    f"tool: {name}".strip(), body, details=details
+                                )
+                            )
+            elif details is Details.NONE:
+                continue
+            elif event_type == "GENERIC":
+                label = f"tool result: {tool_name}".strip() if tool_name else "tool result"
+                exit_code = raw.get("exit_code")
+                error = raw.get("error")
+                if isinstance(exit_code, int) and exit_code != 0:
+                    label += f" (exit {exit_code})"
+                elif error or raw.get("status") == "ERROR":
+                    label += " (error)"
+                body_parts: list[str] = []
+                if isinstance(exit_code, int):
+                    body_parts.append(f"**exit_code:** {exit_code}\n\n")
+                if isinstance(error, str) and error.strip():
+                    body_parts.append(f"**error:** {error.strip()}\n\n")
+                content = raw.get("content")
+                if isinstance(content, str) and content.strip():
+                    body_parts.append(md_code("txt", content))
+                if body_parts:
+                    parts.append(md_details(label, "".join(body_parts), details=details))
+            elif event_type == "SYSTEM_MESSAGE":
+                content = raw.get("content")
+                if isinstance(content, str) and content.strip():
+                    body = self._unwrap_tag(content, "SYSTEM_MESSAGE")
+                    parts.append(md_details("system", body, details=details))
+            elif event_type == "ERROR_MESSAGE":
+                error = raw.get("error") or raw.get("content")
+                if isinstance(error, str) and error.strip():
+                    parts.append(
+                        md_details("error", md_code("txt", error), details=details)
+                    )
+            elif event_type == "CHECKPOINT":
+                content = raw.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append(
+                        md_details("checkpoint", content.rstrip(), details=details)
+                    )
+            if include_meta and details is not Details.NONE:
+                meta = {
+                    key: raw.get(key)
+                    for key in (
+                        "created_at",
+                        "step_index",
+                        "type",
+                        "source",
+                        "status",
+                        "model",
+                        "input_tokens",
+                        "cache_read_tokens",
+                        "output_tokens",
+                        "exit_code",
+                    )
+                    if raw.get(key) is not None
+                }
+                if meta:
+                    parts.append(
+                        md_details(
+                            "meta",
+                            md_code("json", json_pretty(meta)),
+                            details=details,
+                        )
+                    )
+        return "".join(parts).lstrip()
+
+
 BACKENDS: dict[str, Backend] = {
     "claude": ClaudeBackend(),
     "copilot": CopilotBackend(),
     "codex": CodexBackend(),
+    "agy": AgyBackend(),
 }
 
 
-def render_prompts(backend: Backend, events: list[SessionEvent], kind_filter: frozenset[str]) -> str:
-    legacy_user = any(e.raw.get("type") == "event_msg" and _event_kind(e.raw) == "user" for e in events)
-    prompts = []
+def render_prompts(
+    backend: Backend, events: list[SessionEvent], kind_filter: frozenset[str]
+) -> str:
+    legacy_user = any(
+        e.raw.get("type") == "event_msg" and _event_kind(e.raw) == "user"
+        for e in events
+    )
+    prompts: list[tuple[str, bool]] = []
+    # State for steering detection across backends:
+    claude_queue_pending = False
+    claude_queue_saw_work = False
+    copilot_busy = False
+    copilot_saw_user = False
+    codex_seen_turns: set[str] = set()
+    codex_busy = False
+    codex_saw_user = False
+    agy_busy = False
+    agy_saw_user = False
+
     for event in events:
-        if not _matches_kind(event, kind_filter):
-            continue
         raw = event.raw
+        raw_type = raw.get("type")
         text = ""
+        is_steering = False
+
         if isinstance(backend, ClaudeBackend):
-            text = backend._first_prompt(raw, allow_warmup=True, allow_local_commands=True)
-        elif isinstance(backend, CopilotBackend) and raw.get("type") == "user.message":
-            data = raw.get("data")
-            text = data.get("content", "") if isinstance(data, dict) else ""
+            if raw_type == "queue-operation":
+                op = raw.get("operation")
+                content = str(raw.get("content") or "").strip()
+                if op == "enqueue" and content and not content.startswith(CLAUDE_INTERNAL_QUEUE_PREFIXES):
+                    claude_queue_pending = True
+                    claude_queue_saw_work = False
+                elif op == "remove":
+                    claude_queue_pending = False
+                    claude_queue_saw_work = False
+                continue
+            if raw_type == "assistant" and raw.get("isSidechain") is not True:
+                if claude_queue_pending:
+                    claude_queue_saw_work = True
+                continue
+            queued = _claude_queued_prompt_text(raw)
+            if queued:
+                if not looks_like_local_command(queued):
+                    text = queued
+                    is_steering = True
+            elif raw_type == "user":
+                text = backend._first_prompt(
+                    raw, allow_warmup=True, allow_local_commands=False
+                )
+                if text:
+                    is_steering = (raw.get("promptSource") == "queued") or (
+                        claude_queue_pending and claude_queue_saw_work
+                    )
+                    claude_queue_pending = False
+                    claude_queue_saw_work = False
+
+        elif isinstance(backend, CopilotBackend):
+            if raw_type in {"assistant.turn_start", "tool.execution_start"}:
+                if copilot_saw_user:
+                    copilot_busy = True
+                continue
+            if raw_type == "abort":
+                copilot_busy = False
+                continue
+            if raw_type == "assistant.message":
+                data = raw.get("data")
+                if isinstance(data, dict):
+                    if data.get("toolRequests"):
+                        if copilot_saw_user:
+                            copilot_busy = True
+                    elif str(data.get("content") or "").strip():
+                        copilot_busy = False
+                continue
+            if raw_type == "user.message":
+                data = raw.get("data")
+                if isinstance(data, dict) and data.get("source") in (None, "user"):
+                    candidate = data.get("content", "")
+                    if (
+                        isinstance(candidate, str)
+                        and candidate.strip()
+                        and not backend._is_injected_user_text(candidate)
+                        and not looks_like_local_command(candidate)
+                    ):
+                        text = candidate
+                        is_steering = (
+                            bool(raw.get("steering"))
+                            if "turnIndex" in raw
+                            else (bool(raw.get("steering")) or copilot_busy)
+                        )
+                        copilot_saw_user = True
+
         elif isinstance(backend, CodexBackend):
             payload = raw.get("payload")
             if isinstance(payload, dict):
-                if raw.get("type") == "event_msg" and payload.get("type") == "user_message":
-                    text = payload.get("message", "")
-                elif raw.get("type") == "response_item" and not legacy_user:
-                    text = backend._response_message_text(payload, "user")
+                if raw_type == "event_msg":
+                    pt = payload.get("type")
+                    if pt in {"task_started", "agent_reasoning"} and codex_saw_user:
+                        codex_busy = True
+                    elif pt in {"task_complete", "turn_complete", "turn_aborted", "agent_message"}:
+                        codex_busy = False
+                    elif pt == "user_message":
+                        candidate = payload.get("message", "")
+                        if isinstance(candidate, str) and candidate.strip():
+                            text = candidate
+                            is_steering = codex_busy
+                            codex_saw_user = True
+                elif raw_type == "response_item":
+                    pt = payload.get("type")
+                    if pt in {"function_call", "custom_tool_call"} and codex_saw_user:
+                        codex_busy = True
+                    elif pt == "message" and payload.get("role") == "assistant":
+                        codex_busy = False
+                    elif not legacy_user and pt == "message" and payload.get("role") == "user":
+                        candidate = backend._response_message_text(payload, "user")
+                        if candidate:
+                            text = candidate
+                            meta = payload.get("internal_chat_message_metadata_passthrough")
+                            turn_id = meta.get("turn_id") if isinstance(meta, dict) else None
+                            if isinstance(turn_id, str) and turn_id:
+                                is_steering = turn_id in codex_seen_turns
+                                codex_seen_turns.add(turn_id)
+                            else:
+                                is_steering = codex_busy
+                            codex_saw_user = True
+
+        elif isinstance(backend, AgyBackend):
+            if raw.get("status") in {"CANCELED", "CANCELLED"}:
+                agy_busy = False
+                continue
+            if raw_type == "PLANNER_RESPONSE":
+                if raw.get("tool_calls"):
+                    if agy_saw_user:
+                        agy_busy = True
+                elif raw.get("status") != "ERROR":
+                    agy_busy = False
+                continue
+            if raw_type == "GENERIC":
+                if agy_saw_user:
+                    agy_busy = True
+                continue
+            if raw_type == "USER_INPUT":
+                candidate = backend._user_prompt(
+                    raw, allow_warmup=True, allow_local_commands=False
+                )
+                if candidate:
+                    text = candidate
+                    is_steering = (
+                        bool(
+                            raw.get("steering")
+                            or raw.get("is_queued_message")
+                            or raw.get("isQueuedMessage")
+                        )
+                        or agy_busy
+                    )
+                    agy_saw_user = True
+
+        if not _matches_kind(event, kind_filter):
+            continue
         if not isinstance(text, str) or not text.strip():
             continue
         text = text.strip()
         if "---" in text or re.search(r"(?m)^ {0,3}(?:#{1,6}(?:\s|$)|=+\s*$)", text):
-            fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+            fence = "`" * max(
+                3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1
+            )
             text = f"{fence}\n{text}\n{fence}"
-        prompts.append(text)
-    return "\n\n---\n\n".join(prompts)
+        prompts.append((text, is_steering))
+
+    parts: list[str] = []
+    for idx, (text, is_steering) in enumerate(prompts):
+        if idx > 0:
+            parts.append("\n\n--- <!-- steering -->\n\n" if is_steering else "\n\n---\n\n")
+        parts.append(text)
+    return "".join(parts)
 
 
 def build_app(backend: Backend) -> typer.Typer:
@@ -2132,6 +3324,7 @@ def build_app(backend: Backend) -> typer.Typer:
         "claude": "user, assistant, system. Tool calls and thinking are assistant; tool results are user.",
         "codex": "session, context, user, assistant, reasoning, tool.",
         "copilot": "session, user, assistant, tool, skill, hook. Reasoning is assistant.",
+        "agy": "session, user, assistant, tool, system, error, checkpoint. Thinking and tool calls are assistant.",
     }.get(backend.name, "")
 
     @app.command("prompts")
@@ -2178,7 +3371,12 @@ def build_app(backend: Backend) -> typer.Typer:
                     kind_filter=_parse_kind_filters(kind),
                 ).rstrip()
             )
-            commands = {"codex": "codex resume", "claude": "claude --resume", "copilot": "copilot --resume"}
+            commands = {
+                "codex": "codex resume",
+                "claude": "claude --resume",
+                "copilot": "copilot --resume",
+                "agy": "agy --resume",
+            }
             if backend.name in commands:
                 content = "\n\n".join(filter(None, [content, f"<!-- {commands[backend.name]} {events[0].session_id} -->"]))
             markdowns.append(content)

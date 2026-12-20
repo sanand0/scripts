@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agentlog import (
+    AgyBackend,
     ClaudeBackend,
     CopilotBackend,
     CodexBackend,
@@ -272,6 +273,11 @@ def test_md_accepts_multiple_session_ids() -> None:
         {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hidden"}]}},
         {"type": "event_msg", "payload": {"type": "user_message", "message": "# Heading\n```\n---\n```"}},
     ], "codex resume"),
+    (AgyBackend(), [
+        {"type": "USER_INPUT", "content": "<USER_REQUEST>\nFirst\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"},
+        {"type": "PLANNER_RESPONSE", "content": "Hidden"},
+        {"type": "USER_INPUT", "content": "<USER_REQUEST>\n# Heading\n```\n---\n```\n</USER_REQUEST>"},
+    ], "agy --resume"),
 ])
 def test_prompts_and_md_resume(backend, events, command, tmp_path: Path) -> None:
     session_events = [SessionEvent("actual-id", "", SourcePos("log", i), raw) for i, raw in enumerate(events)]
@@ -642,3 +648,657 @@ def test_copilot_md_details_modes(tmp_path: Path, option: list[str]) -> None:
         "hook.start",
     ):
         assert f"{tag}<summary><strong>{label}</strong></summary>" in markdown
+
+
+def _create_agy_db(root: Path, rows: list[tuple[object, ...]]) -> None:
+    conn = sqlite3.connect(root / "conversation_summaries.db")
+    conn.execute(
+        """
+        create table conversation_summaries (
+            conversation_id text primary key,
+            title text not null default '',
+            preview text not null default '',
+            step_count integer not null default 0,
+            last_modified_time datetime not null,
+            workspace_uris text not null,
+            status text not null default '',
+            source text not null default '',
+            project_id text not null default '',
+            agent_name text not null default '',
+            parent_conversation_id text not null default '',
+            nesting_depth integer not null default 0,
+            last_user_input_time datetime not null default '0001-01-01 00:00:00+00:00',
+            app_data_dir text not null default ''
+        )
+        """
+    )
+    conn.executemany(
+        """
+        insert into conversation_summaries (
+            conversation_id, title, preview, step_count, last_modified_time,
+            workspace_uris, agent_name, parent_conversation_id, nesting_depth, app_data_dir
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+    conn.commit()
+    conn.close()
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8"
+    )
+
+
+def test_agy_ls_resolve_dump_and_search(tmp_path: Path) -> None:
+    cli_root = tmp_path / "antigravity-cli"
+    ide_root = tmp_path / "antigravity"
+    cli_root.mkdir()
+    (ide_root / "conversations").mkdir(parents=True)
+    pb_path = ide_root / "conversations" / "ide-session.pb"
+    pb_path.write_bytes(b"pb")
+
+    _create_agy_db(
+        cli_root,
+        [
+            (
+                "full-session",
+                "Full Transcript Title",
+                "Full Transcript Title",
+                4,
+                "2026-12-20 02:58:15.050571098+00:00",
+                json.dumps(["file:///home/user/code/scripts"]),
+                "",
+                "",
+                0,
+                "antigravity-cli",
+            ),
+            (
+                "compact-session",
+                "Compact Fallback",
+                "Compact Fallback",
+                2,
+                "2026-12-19 10:00:00+00:00",
+                json.dumps(["file:///home/user/2026-02%20Workwave", "file:///home/user/other"]),
+                "",
+                "",
+                0,
+                "antigravity-cli",
+            ),
+            (
+                "ide-session",
+                "",
+                "Legacy IDE preview",
+                12,
+                "2026-02-19 13:49:27.909063075+00:00",
+                json.dumps(["file:///home/user/2026-02%20Workwave"]),
+                "",
+                "",
+                0,
+                "antigravity",
+            ),
+            (
+                "empty-session",
+                "",
+                "",
+                0,
+                "0001-01-01 00:00:00+00:00",
+                json.dumps(["file:///home/user/code/scripts"]),
+                "",
+                "",
+                0,
+                "antigravity-cli",
+            ),
+        ],
+    )
+
+    # Full transcript takes precedence over compact transcript.jsonl.
+    full_logs = cli_root / "brain" / "full-session" / ".system_generated" / "logs"
+    _write_jsonl(
+        full_logs / "transcript.jsonl",
+        [{"type": "USER_INPUT", "created_at": "2026-12-20T02:57:00Z", "content": "Truncated prompt"}],
+    )
+    _write_jsonl(
+        full_logs / "transcript_full.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-20T02:57:00Z",
+                "content": "<USER_REQUEST>\nBuild agy support\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-20T02:58:15Z",
+                "content": "Done with special needle token",
+            },
+        ],
+    )
+    # Compact-only fallback when transcript_full.jsonl does not exist.
+    _write_jsonl(
+        cli_root / "brain" / "compact-session" / ".system_generated" / "logs" / "transcript.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-19T10:00:00Z",
+                "content": "Plain user prompt without tags",
+            }
+        ],
+    )
+    # Transcript-only session not indexed in conversation_summaries.db.
+    unindexed_path = (
+        cli_root
+        / "brain"
+        / "unindexed-session"
+        / ".system_generated"
+        / "logs"
+        / "transcript_full.jsonl"
+    )
+    _write_jsonl(
+        unindexed_path,
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-18T08:00:00Z",
+                "content": "<USER_REQUEST>\nUnindexed prompt\n</USER_REQUEST>",
+            }
+        ],
+    )
+    os.utime(unindexed_path, (1797580800, 1797580800))
+
+    app = build_app(AgyBackend())
+    result = RUNNER.invoke(app, ["ls", "--root", str(cli_root)])
+    assert result.exit_code == 0, result.output
+    ids = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("# ")]
+    assert ids == ["full-session", "compact-session", "unindexed-session", "ide-session"]
+    assert "Build agy support" in result.stdout
+    assert "Truncated prompt" not in result.stdout
+    assert "/home/user/2026-02 Workwave, /home/user/other" in result.stdout
+    assert "empty-session" not in result.stdout
+
+    # --cwd decodes %20 and matches multi-root workspaces.
+    result = RUNNER.invoke(app, ["ls", "--root", str(cli_root), "--cwd", "2026-02 Workwave"])
+    assert result.exit_code == 0, result.output
+    ids = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("# ")]
+    assert ids == ["compact-session", "ide-session"]
+
+    # --search finds transcript content and DB previews.
+    result = RUNNER.invoke(app, ["ls", "--root", str(cli_root), "--search", "needle token"])
+    assert result.exit_code == 0, result.output
+    assert "full-session" in result.stdout
+    assert "Done with special needle token" in result.stdout
+    assert "compact-session" not in result.stdout
+
+    # resolve finds full transcript + db for CLI session, and .pb + db for IDE session.
+    result = RUNNER.invoke(app, ["resolve", "full-session", "--root", str(cli_root)])
+    assert result.exit_code == 0, result.output
+    assert str(full_logs / "transcript_full.jsonl") in result.stdout
+    assert str(cli_root / "conversation_summaries.db") in result.stdout
+
+    result = RUNNER.invoke(app, ["resolve", "ide-session", "--root", str(cli_root)])
+    assert result.exit_code == 0, result.output
+    assert str(pb_path) in result.stdout
+
+    # dump --kind user filters cleanly.
+    result = RUNNER.invoke(app, ["dump", "full-session", "--root", str(cli_root), "--kind", "user"])
+    assert result.exit_code == 0, result.output
+    dumped = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [row["type"] for row in dumped] == ["USER_INPUT"]
+
+    # DB-only session renders metadata gracefully in md.
+    result = RUNNER.invoke(app, ["md", "ide-session", "--root", str(cli_root)])
+    assert result.exit_code == 0, result.output
+    assert "## session\n\nLegacy IDE preview" in result.stdout
+
+
+@pytest.mark.parametrize("option", [[], ["--details=none"], ["--details=closed"], ["--details=open"]])
+def test_agy_md_details_kinds_and_subagent(tmp_path: Path, option: list[str]) -> None:
+    root = tmp_path / "antigravity-cli"
+    root.mkdir()
+    _create_agy_db(
+        root,
+        [
+            (
+                "sub-1",
+                "Subagent Investigation",
+                "Subagent Investigation",
+                8,
+                "2026-12-20 03:00:00+00:00",
+                json.dumps(["file:///home/user/repo"]),
+                "research",
+                "parent-0",
+                1,
+                "antigravity-cli",
+            )
+        ],
+    )
+    _write_jsonl(
+        root / "brain" / "sub-1" / ".system_generated" / "logs" / "transcript_full.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-20T02:55:00Z",
+                "content": "<USER_REQUEST>\nCheck status\n</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-20T02:55:05Z",
+                "model": "gemini-4-neon",
+                "thinking": "Run git status first",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "git status"}},
+                    {"name": "read_file", "args": {"Path": "/home/user/repo/README.md"}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "exit_code": 1,
+                "created_at": "2026-12-20T02:55:06Z",
+                "content": "fatal: not a git repo",
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "ERROR",
+                "error": "permission denied",
+                "created_at": "2026-12-20T02:55:07Z",
+                "content": "Encountered error",
+            },
+            {
+                "step_index": 4,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-20T02:55:08Z",
+                "content": "Header\n\n<SYSTEM_MESSAGE>\nTask finished\n</SYSTEM_MESSAGE>",
+            },
+            {
+                "step_index": 5,
+                "type": "ERROR_MESSAGE",
+                "created_at": "2026-12-20T02:55:09Z",
+                "error": "HTTP 503",
+            },
+            {
+                "step_index": 6,
+                "type": "CHECKPOINT",
+                "created_at": "2026-12-20T02:55:10Z",
+                "content": "# Resuming from a compaction\nSummary here",
+            },
+            {
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-20T02:55:11Z",
+                "content": "All checked.",
+            },
+        ],
+    )
+
+    app = build_app(AgyBackend())
+    result = RUNNER.invoke(app, ["md", "sub-1", "--root", str(root), *option])
+    assert result.exit_code == 0, result.output
+    md = result.stdout
+
+    assert "**title:** Subagent Investigation" in md
+    assert "**parent:** `parent-0`" in md
+    assert "**agent:** `research`" in md
+    assert "## user\n\nCheck status" in md
+    assert "## assistant\n\nAll checked." in md
+    assert md.endswith("<!-- agy --resume sub-1 -->")
+
+    if not option or option == ["--details=none"]:
+        assert "<details" not in md
+        assert "Run git status first" not in md
+        return
+
+    tag = "<details open>" if option == ["--details=open"] else "<details>"
+    for label in (
+        "thinking",
+        "tool: run_command",
+        "tool: read_file",
+        "tool result: run_command (exit 1)",
+        "tool result: read_file (error)",
+        "system",
+        "error",
+        "checkpoint",
+    ):
+        assert f"{tag}<summary><strong>{label}</strong></summary>" in md
+    assert "```bash\ngit status\n```" in md
+    assert "Task finished" in md
+
+    # --kind tool alone still preserves paired tool names.
+    tool_only = RUNNER.invoke(
+        app, ["md", "sub-1", "--root", str(root), "--details=closed", "--kind", "tool"]
+    )
+    assert tool_only.exit_code == 0, tool_only.output
+    assert "tool result: run_command (exit 1)" in tool_only.stdout
+    assert "tool result: read_file (error)" in tool_only.stdout
+    assert "## user" not in tool_only.stdout
+
+
+def test_root_app_registers_agy() -> None:
+    result = RUNNER.invoke(build_root_app(), ["agy", "md", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "checkpoint" in result.stdout
+
+
+def test_claude_steering_prompts_and_md_inclusion(tmp_path: Path) -> None:
+    session_id = "e2e920cd-3c49-4a35-af92-9290ca3b8a44"
+    log = tmp_path / "proj" / f"{session_id}.jsonl"
+    _write_jsonl(
+        log,
+        [
+            {
+                "sessionId": session_id,
+                "type": "user",
+                "message": {"content": "<command-name>/effort</command-name>"},
+            },
+            {
+                "sessionId": session_id,
+                "type": "user",
+                "promptSource": "typed",
+                "message": {"content": "Initial battery check"},
+            },
+            {
+                "sessionId": session_id,
+                "type": "attachment",
+                "isSidechain": False,
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "human"},
+                    "prompt": "Implement this in ./flight",
+                },
+            },
+            {
+                "sessionId": session_id,
+                "type": "attachment",
+                "isSidechain": False,
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "task-notification",
+                    "origin": {"kind": "task-notification"},
+                    "prompt": "<task-notification>done</task-notification>",
+                },
+            },
+            {
+                "sessionId": session_id,
+                "type": "attachment",
+                "isSidechain": False,
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "peer"},
+                    "prompt": "[Subagent hand-back] report",
+                },
+            },
+            {
+                "sessionId": session_id,
+                "type": "user",
+                "promptSource": "queued",
+                "message": {"content": "Queued while busy"},
+            },
+            {
+                "sessionId": session_id,
+                "type": "user",
+                "promptSource": "typed",
+                "message": {
+                    "content": '\n\n<pasted_content id="6be7">\nFollow-up pasted prompt\n</pasted_content id="6be7">'
+                },
+            },
+            {
+                "sessionId": session_id,
+                "type": "attachment",
+                "isSidechain": False,
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "prompt": "Legacy mid-turn steering without origin",
+                },
+            },
+        ],
+    )
+    app = build_app(ClaudeBackend())
+    res = RUNNER.invoke(app, ["prompts", session_id, "--root", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    assert res.stdout == (
+        "Initial battery check"
+        "\n\n--- <!-- steering -->\n\n"
+        "Implement this in ./flight"
+        "\n\n--- <!-- steering -->\n\n"
+        "Queued while busy"
+        "\n\n---\n\n"
+        "Follow-up pasted prompt"
+        "\n\n--- <!-- steering -->\n\n"
+        "Legacy mid-turn steering without origin"
+        f"\n\n<!-- claude --resume {session_id} -->"
+    )
+
+    md_res = RUNNER.invoke(app, ["md", session_id, "--root", str(tmp_path), "--kind", "user"])
+    assert md_res.exit_code == 0, md_res.output
+    assert "Implement this in ./flight" in md_res.stdout
+    assert "Subagent hand-back" not in md_res.stdout
+
+
+def test_codex_steering_prompts_current_and_legacy() -> None:
+    backend = CodexBackend()
+
+    def user_item(turn_id: str, text: str) -> dict[str, object]:
+        return {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+                "internal_chat_message_metadata_passthrough": {
+                    "turn_id": turn_id,
+                    "content_item_kinds": ["user.text"],
+                },
+            },
+        }
+
+    current_events = [
+        SessionEvent("cid", "", SourcePos("log", i), raw)
+        for i, raw in enumerate(
+            [
+                user_item("turn-1", "First turn"),
+                user_item("turn-2", "Second turn"),
+                user_item("turn-2", "Steer inside second turn"),
+                user_item("turn-3", "Third turn"),
+            ]
+        )
+    ]
+    backend.collect_events = lambda **_: (current_events, Stats())
+    res = RUNNER.invoke(build_app(backend), ["prompts", "cid"])
+    assert res.exit_code == 0, res.output
+    assert res.stdout == (
+        "First turn\n\n---\n\nSecond turn\n\n--- <!-- steering -->\n\n"
+        "Steer inside second turn\n\n---\n\nThird turn\n\n<!-- codex resume cid -->"
+    )
+
+    legacy_events = [
+        SessionEvent("lid", "", SourcePos("log", i), raw)
+        for i, raw in enumerate(
+            [
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "Start"}},
+                {"type": "event_msg", "payload": {"type": "task_started"}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "Mid-task steer"}},
+                {"type": "event_msg", "payload": {"type": "task_complete"}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "Next turn"}},
+            ]
+        )
+    ]
+    backend.collect_events = lambda **_: (legacy_events, Stats())
+    res = RUNNER.invoke(build_app(backend), ["prompts", "lid"])
+    assert res.exit_code == 0, res.output
+    assert res.stdout == (
+        "Start\n\n--- <!-- steering -->\n\nMid-task steer\n\n---\n\nNext turn\n\n<!-- codex resume lid -->"
+    )
+
+
+def test_copilot_steering_prompts_db_abort_and_legacy(tmp_path: Path) -> None:
+    root = tmp_path / "copilot"
+    root.mkdir()
+    conn = sqlite3.connect(root / "session-store.db")
+    conn.execute(
+        "create table sessions (id text primary key, cwd text, repository text, branch text, summary text, created_at text, updated_at text, host_type text)"
+    )
+    conn.execute(
+        "create table turns (session_id text, turn_index integer, user_message text, assistant_response text, timestamp text)"
+    )
+    conn.execute(
+        "insert into sessions values ('s-db', '/tmp', '', '', '', '2026-12-01T10:00:00Z', '2026-12-01T10:10:00Z', 'cli')"
+    )
+    conn.executemany(
+        "insert into turns values (?, ?, ?, ?, ?)",
+        [
+            ("s-db", 0, "Initial question", None, "2026-12-01T10:01:00Z"),
+            ("s-db", 1, "Mid-turn correction", "Combined answer", "2026-12-01T10:03:00Z"),
+            ("s-db", 2, "<skill-context name=\"code\">injected</skill-context>", None, "2026-12-01T10:04:00Z"),
+            ("s-db", 3, "Aborted prompt", None, "2026-12-01T10:05:00Z"),
+            ("s-db", 4, "Fresh prompt after abort", "Final answer", "2026-12-01T10:07:00Z"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    _write_jsonl(
+        root / "session-state" / "s-db" / "events.jsonl",
+        [
+            {"type": "tool.execution_start", "timestamp": "2026-12-01T10:02:00Z", "data": {"toolName": "bash"}},
+            {"type": "abort", "timestamp": "2026-12-01T10:05:30Z", "data": {}},
+            {"type": "tool.execution_start", "timestamp": "2026-12-01T10:06:30Z", "data": {"toolName": "bash"}},
+        ],
+    )
+    _write_jsonl(
+        root / "session-state" / "s-legacy.jsonl",
+        [
+            {"type": "user.message", "timestamp": "2026-12-01T11:00:00Z", "data": {"content": "Legacy Q1"}},
+            {"type": "assistant.turn_start", "timestamp": "2026-12-01T11:00:01Z", "data": {}},
+            {"type": "user.message", "timestamp": "2026-12-01T11:00:02Z", "data": {"content": "Legacy steer"}},
+            {"type": "assistant.message", "timestamp": "2026-12-01T11:00:05Z", "data": {"content": "Done", "toolRequests": []}},
+            {"type": "user.message", "timestamp": "2026-12-01T11:01:00Z", "data": {"content": "Legacy Q2"}},
+        ],
+    )
+
+    app = build_app(CopilotBackend())
+    res_db = RUNNER.invoke(app, ["prompts", "s-db", "--root", str(root)])
+    assert res_db.exit_code == 0, res_db.output
+    assert res_db.stdout == (
+        "Initial question\n\n--- <!-- steering -->\n\nMid-turn correction"
+        "\n\n---\n\nAborted prompt\n\n---\n\nFresh prompt after abort"
+        "\n\n<!-- copilot --resume s-db -->"
+    )
+
+    res_leg = RUNNER.invoke(app, ["prompts", "s-legacy", "--root", str(root)])
+    assert res_leg.exit_code == 0, res_leg.output
+    assert res_leg.stdout == (
+        "Legacy Q1\n\n--- <!-- steering -->\n\nLegacy steer\n\n---\n\nLegacy Q2"
+        "\n\n<!-- copilot --resume s-legacy -->"
+    )
+
+
+def test_agy_steering_prompts_mid_turn_and_cancelled() -> None:
+    backend = AgyBackend()
+    events = [
+        SessionEvent("aid", "", SourcePos("log", i), raw)
+        for i, raw in enumerate(
+            [
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>\nTask 1\n</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {}}]},
+                {"type": "GENERIC", "status": "DONE", "content": "ok"},
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>\nSteer mid-turn\n</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Finished task 1"},
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>\nTask 2 cancelled\n</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "status": "CANCELED", "tool_calls": [{"name": "run_command", "args": {}}]},
+                {"type": "USER_INPUT", "content": "<USER_REQUEST>\nTask 3 fresh\n</USER_REQUEST>"},
+            ]
+        )
+    ]
+    backend.collect_events = lambda **_: (events, Stats())
+    res = RUNNER.invoke(build_app(backend), ["prompts", "aid"])
+    assert res.exit_code == 0, res.output
+    assert res.stdout == (
+        "Task 1\n\n--- <!-- steering -->\n\nSteer mid-turn"
+        "\n\n---\n\nTask 2 cancelled\n\n---\n\nTask 3 fresh"
+        "\n\n<!-- agy --resume aid -->"
+    )
+
+
+def test_claude_fast_session_lookup_and_large_file_summary(tmp_path: Path) -> None:
+    # Unrelated invalid JSON in another project is not parsed during targeted resolve/collect_events.
+    other = tmp_path / "other-project" / "unrelated.jsonl"
+    other.parent.mkdir(parents=True)
+    other.write_text("{not valid json\n", encoding="utf-8")
+
+    sid = "target-session"
+    target = tmp_path / "my-project" / f"{sid}.jsonl"
+    sub = tmp_path / "my-project" / sid / "subagents" / "agent-1.jsonl"
+    # Exceed 64 KB to exercise head+tail fast summary path in ls / --cwd / --search.
+    big_blob = "x" * 70000
+    _write_jsonl(
+        target,
+        [
+            {
+                "sessionId": sid,
+                "cwd": "/workspace/my-project",
+                "type": "user",
+                "timestamp": "2026-12-20T01:00:00Z",
+                "message": {"content": "Fast target prompt"},
+            },
+            {
+                "sessionId": sid,
+                "type": "assistant",
+                "timestamp": "2026-12-20T01:05:00Z",
+                "message": {"content": [{"type": "text", "text": big_blob + " searchable-token"}]},
+            },
+            {
+                "sessionId": sid,
+                "type": "assistant",
+                "timestamp": "2026-12-20T01:10:00Z",
+                "message": {"content": [{"type": "text", "text": "Final reply"}]},
+            },
+            {"sessionId": sid, "type": "ai-title", "aiTitle": "No timestamp on tail line"},
+        ],
+    )
+    _write_jsonl(
+        sub,
+        [
+            {
+                "sessionId": sid,
+                "isSidechain": True,
+                "agentId": "sub1",
+                "type": "assistant",
+                "timestamp": "2026-12-20T01:06:00Z",
+                "message": {"content": [{"type": "text", "text": "Subagent output"}]},
+            }
+        ],
+    )
+
+    app = build_app(ClaudeBackend())
+    # Targeted resolve & md succeed even with strict=True despite broken JSON in unrelated project!
+    res_resolve = RUNNER.invoke(app, ["resolve", sid, "--root", str(tmp_path), "--strict"])
+    assert res_resolve.exit_code == 0, res_resolve.output
+    assert str(target) in res_resolve.stdout
+    assert str(sub) in res_resolve.stdout
+
+    res_md = RUNNER.invoke(app, ["md", sid, "--root", str(tmp_path), "--strict"])
+    assert res_md.exit_code == 0, res_md.output
+    assert "Subagent output" in res_md.stdout
+
+    # Head+tail fast ls picks up prompt, cwd, and latest timestamp (01:10:00Z) despite trailing non-ts line.
+    res_ls = RUNNER.invoke(app, ["ls", "--root", str(tmp_path), "--cwd", "my-project"])
+    assert res_ls.exit_code == 0, res_ls.output
+    assert "2026-12-20T01:10:00Z" in res_ls.stdout
+    assert "Fast target prompt" in res_ls.stdout
+    assert "files: 2" in res_ls.stdout
+
+    res_search = RUNNER.invoke(app, ["ls", "--root", str(tmp_path), "--search", "searchable-token"])
+    assert res_search.exit_code == 0, res_search.output
+    assert sid in res_search.stdout

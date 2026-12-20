@@ -1,5 +1,24 @@
 # Prompts
 
+## Extend to agy, 20 Dec 2026
+
+<!--
+cd ~/code/scripts
+agy --model gemini-4-neon --effort medium
+-->
+
+`agentlog.py agy` should work with Gemini Antigravity sessions, similar to the codex, claude, copilot subcommands. Enable this, handling all scenarios from the docs as well as logs.
+Write sensible tests and update as you learn.
+
+---
+
+Speed up agentlog.py claude.
+Ensure that steering prompts are captured. For example, ~/code/scripts/prompts/flight.md lists my actual prompts, and steering prompts like "Of course, if it can be done without needing to restart the host, even better." are missing in `agently.py claude prompts e2e920cd-3c49-4a35-af92-9290ca3b8a44`.
+Similarly, check for steering prompts for codex and copilot and agy sessions and ensure they're captured as well.
+Use `--- <!-- steering -->` instead of `---` as the separator for steering prompts.
+
+<!-- agy --conversation=3681dc96-7250-4757-a53d-9ba785a56eec -->
+
 ## Update copilotlog, 27 Nov 2026
 
 <!--
