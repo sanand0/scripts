@@ -16,6 +16,7 @@ Examples:
   uv run weekly.py bench --weeks 8               # recall of accepted entries' sources
   uv run weekly.py view qa --src mail,chat,whatsapp   # question -> my reply pairs
   uv run weekly.py view meta --field questions    # transcript frontmatter items, one per line
+  uv run weekly.py shipped                       # commits grouped by repo, talks, TIL, deeds
   jaq -c 'select(.me)' ~/Documents/data/weekly/2026-12-06/ledger.jsonl | moor
 """
 
@@ -230,10 +231,22 @@ def window(week: str) -> tuple[datetime, datetime]:
     return start, start + timedelta(days=7)
 
 
+def fresh(out: Path, start: datetime, end: datetime) -> bool:
+    """Reuse a week collected after it ended, unless one of its transcripts changed since (e.g. summarize.py added fields).
+    Rebuilding costs ~1-2 minutes; prompts call `view` many times, so rebuilding on every call made them time out."""
+    if not (out / "manifest.json").exists():
+        return False
+    collected = datetime.fromisoformat(json.loads((out / "manifest.json").read_text())["collected"])
+    if collected < end:
+        return False
+    days = {(start + timedelta(days=i)).date().isoformat() for i in range(7)}
+    return all(p.stat().st_mtime <= collected.timestamp() for p in (NOTES / "transcripts").glob("20*.md") if p.name[:10] in days)
+
+
 def build(week: str, refresh: bool = False, refresh_artifacts: bool = True) -> Path:
     start, end = window(week)
     out = OUT / start.date().isoformat()
-    if (out / "manifest.json").exists() and not refresh and datetime.now(TZ) > end + timedelta(days=2):
+    if not refresh and fresh(out, start, end):
         return out
     out.mkdir(parents=True, exist_ok=True)
     stats, sizes, me = Counter(), Counter(), Counter()
@@ -426,6 +439,43 @@ def view(
                 print(json.dumps(dict(ref=r["ref"].rsplit(":", 1)[0], time=r["time"], ctx=r["ctx"], **item), ensure_ascii=False))
         else:
             print(json.dumps(r, ensure_ascii=False))
+
+
+@app.command()
+def shipped(week: str = typer.Option("", help="Sunday YYYY-MM-DD. Default: last completed week"), subjects: int = 6) -> None:
+    """One short line per repo, talk, TIL and deeds entry: what changed this week, for daily deeds and the CIO newsletter.
+    artifacts.jsonl holds every commit (~250 KB); a model skims it and misses things, so group it first."""
+    rows = [r for _, r in jsonl(build(week) / "artifacts.jsonl")]
+    repos, agents = defaultdict(list), Counter()
+    for r in rows:
+        if r["src"] == "git":
+            repos[r["ref"].split("@")[0]].append(r)
+        elif r["src"].endswith("-session"):
+            agents[r.get("ctx") or "?"] += 1
+    print("# Commits by repo, most active first: the parts touched, with commit counts, then recent subjects")
+    seen_hashes: set[str] = set()
+    generic = {"tests", "test", "prompts", "docs", "README.md", "AGENTS.md", "CLAUDE.md", "justfile", "uv.lock", "package.json", ".github"}
+    for repo, rs in sorted(repos.items(), key=lambda kv: -len(kv[1])):
+        hashes = {r["ref"].split("@")[1] for r in rs}
+        if hashes <= seen_hashes:  # a worktree of a repo already listed
+            continue
+        seen_hashes |= hashes
+        parts = Counter()
+        for r in rs:
+            parts.update({f[len(repo) + 1:].split("/")[0] for f in r.get("files", []) if f.startswith(repo + "/")} - generic)
+        recent = list(dict.fromkeys(re.sub(r" \(\d+ files?:.*$", "", r["text"])[:80] for r in sorted(rs, key=lambda r: r["time"], reverse=True)))
+        days = sorted({r["time"][:10] for r in rs})
+        touched = ", ".join(f"{k} {n}" for k, n in parts.most_common(subjects + 2))
+        print(f"- {repo}: {len(rs)} commits, {days[0]}..{days[-1]}. Parts: {touched or '-'}. Recent: {'; '.join(recent[:3])}")
+    for src, title in (("talk-notes", "Talk notes"), ("til", "TIL entries"), ("daily-deeds", "Daily deeds already recorded")):
+        picked = [r for r in rows if r["src"] == src]
+        if picked:
+            print(f"\n# {title}")
+            for r in picked:
+                print(f"- {r['ref']}: {r['text'].splitlines()[0][:160]}")
+    if agents:
+        print("\n# Coding-agent sessions by folder")
+        print("; ".join(f"{ctx} {n}" for ctx, n in agents.most_common(15)))
 
 
 if __name__ == "__main__":

@@ -60,3 +60,43 @@ def test_unknown_view_is_rejected(tmp_path, monkeypatch):
 def test_meta_field_of_plain_strings_is_wrapped(tmp_path, monkeypatch):
     (row,) = run(tmp_path, monkeypatch, "meta", "--field", "summary")
     assert row == {"ref": T, "time": "2026-12-07", "ctx": "Demo", "summary": "s"}
+
+
+def test_finished_week_is_reused_until_one_of_its_transcripts_changes(tmp_path, monkeypatch):
+    import os
+    from datetime import datetime, timedelta
+
+    start = datetime(2026, 12, 13, tzinfo=weekly.TZ)
+    end = start + timedelta(days=7)
+    notes, out = tmp_path / "notes", tmp_path / "week"
+    (notes / "transcripts").mkdir(parents=True)
+    out.mkdir()
+    monkeypatch.setattr(weekly, "NOTES", notes)
+    t = notes / "transcripts" / "2026-12-15 Call.md"
+    t.write_text("x")
+    os.utime(t, (start.timestamp() + 3600,) * 2)
+    assert not weekly.fresh(out, start, end)  # nothing collected yet
+    (out / "manifest.json").write_text(json.dumps({"collected": (start + timedelta(days=3)).isoformat()}))
+    assert not weekly.fresh(out, start, end)  # collected mid-week
+    (out / "manifest.json").write_text(json.dumps({"collected": (end + timedelta(hours=1)).isoformat()}))
+    assert weekly.fresh(out, start, end)
+    os.utime(t, (end.timestamp() + 7200,) * 2)  # summarize.py added fields after collection
+    assert not weekly.fresh(out, start, end)
+
+
+def test_shipped_groups_commits_by_part_and_skips_worktree_copies(tmp_path, monkeypatch):
+    def commit(repo, h, day, subject, files):
+        return dict(ref=f"{repo}@{h}", src="git", time=f"2026-12-{day}T10:00:00+08:00", files=[f"{repo}/{f}" for f in files],
+                    text=f"{subject} ({len(files)} files: x)")
+
+    rows = [
+        commit("~/code/scripts", "a1", "15", "music-intro: first cut", ["music-intro", "tests/test_music_intro.py"]),
+        commit("~/code/scripts", "a2", "16", "music-intro: log cost", ["music-intro"]),
+        commit("~/code/scripts-wt", "a1", "15", "music-intro: first cut", ["music-intro"]),
+        dict(ref="~/code/til/til.md:5-5", src="til", time="15 Dec 2026", text="- 15 Dec 2026. Learnt X"),
+    ]
+    (tmp_path / "artifacts.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(weekly, "build", lambda week, refresh=False: tmp_path)
+    out = CliRunner().invoke(weekly.app, ["shipped"]).stdout
+    assert "~/code/scripts: 2 commits, 2026-12-15..2026-12-16. Parts: music-intro 2. Recent: music-intro: log cost; music-intro: first cut" in out
+    assert "scripts-wt" not in out and "Learnt X" in out

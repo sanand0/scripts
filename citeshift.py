@@ -8,10 +8,13 @@
 summarize.py adds YAML fields above the transcript body, which pushes every body line down. This records each
 transcript's frontmatter length (snapshot), then shifts body-line citations by the exact change (apply).
 Frontmatter-line citations are left alone and counted.
+`summarize.py transcript` calls baseline_new() before and shift() after writing, so you rarely run this by hand.
+Run apply right after anything else that changes transcript frontmatter: a citation pasted after the growth but
+before apply already points at the new line, and apply would shift it again.
 Examples:
-  uv run citeshift.py snapshot                      # before running summarize.py on old transcripts
   uv run citeshift.py apply --dry-run | jaq .       # preview changes per file
   uv run citeshift.py apply                         # rewrite citations, then re-baseline
+  uv run citeshift.py snapshot                      # accept the current frontmatter lengths without shifting
 """
 
 import json
@@ -49,19 +52,28 @@ def snapshot(glob: str = typer.Option("20*.md", help="Transcripts to baseline"))
     typer.echo(f"🟢 Baselined {len(base)} transcripts in {STATE}", err=True)
 
 
-@app.command()
-def apply(dry_run: bool = False) -> None:
-    """Shift body-line citations by each transcript's frontmatter growth since the baseline."""
-    base, now = json.loads(STATE.read_text()), current()
+def baseline_new() -> int:
+    """Record transcripts the baseline doesn't know yet, without shifting anything. Returns how many were added."""
+    base = json.loads(STATE.read_text()) if STATE.exists() else {}
+    new = {n: v for n, v in current().items() if n not in base}
+    if new:
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps(base | new, indent=0))
+    return len(new)
+
+
+def shift(dry_run: bool = False) -> tuple[dict[str, int], list[dict], Counter]:
+    """Shift body-line citations by each transcript's frontmatter growth since the baseline, then re-baseline.
+    Returns (growth per moved transcript, per-file stats, totals)."""
+    base, now = (json.loads(STATE.read_text()) if STATE.exists() else {}), current()
     delta = {n: now[n] - base[n] for n in base if n in now and now[n] != base[n]}
-    typer.echo(f"{len(delta)} transcripts moved: " + ", ".join(f"{n[:30]} {d:+d}" for n, d in list(delta.items())[:5]), err=True)
-    total = Counter()
-    for pattern in TARGETS:
+    files, total = [], Counter()
+    for pattern in TARGETS if delta else []:
         for p in sorted(H.glob(pattern)):
             text = p.read_text()
             stats = Counter()
 
-            def shift(m: re.Match) -> str:
+            def move(m: re.Match) -> str:
                 name, a = m[1].rsplit("/", 1)[-1], int(m[2])
                 if name not in delta:
                     return m[0]
@@ -72,16 +84,26 @@ def apply(dry_run: bool = False) -> None:
                 d = delta[name]
                 return f"{m[1]}:{a + d}" + (f"{m[3]}{int(m[4]) + d}" if m[4] else "")
 
-            new = CITE.sub(shift, text)
+            new = CITE.sub(move, text)
             if stats:
-                print(json.dumps({"file": "~/" + str(p.relative_to(H)), **stats}))
+                files.append({"file": "~/" + str(p.relative_to(H)), **stats})
                 total.update(stats)
                 if not dry_run and new != text:
                     p.write_text(new)
     if not dry_run:
+        STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps(base | now, indent=0))
-    typer.echo(f"{'🟡 Dry run: ' if dry_run else '🟢 '}{dict(total)}", err=True)
+    return delta, files, total
 
+
+@app.command()
+def apply(dry_run: bool = False) -> None:
+    """Shift body-line citations by each transcript's frontmatter growth since the baseline."""
+    delta, files, total = shift(dry_run)
+    typer.echo(f"{len(delta)} transcripts moved: " + ", ".join(f"{n[:30]} {d:+d}" for n, d in list(delta.items())[:5]), err=True)
+    for row in files:
+        print(json.dumps(row))
+    typer.echo(f"{'🟡 Dry run: ' if dry_run else '🟢 '}{dict(total)}", err=True)
 
 if __name__ == "__main__":
     app()

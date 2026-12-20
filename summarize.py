@@ -39,6 +39,7 @@ import fcntl
 import getpass
 import glob as glob_module
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -1346,6 +1347,23 @@ def process_file(
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
+CITESHIFT = Path(__file__).with_name("citeshift.py")
+
+
+def load_citeshift(files: list[Path]):
+    """citeshift.py keeps `transcript.md:LINE` citations in my notes pointing at the same lines when this script grows a
+    transcript's frontmatter. Returns the module when files are under its transcripts folder, else None."""
+    try:
+        spec = importlib.util.spec_from_file_location("citeshift", CITESHIFT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception as exc:  # a missing or broken helper must not stop summarizing
+        typer.echo(f"🟡 citeshift unavailable, citations not shifted: {exc}", err=True)
+        return None
+    root = mod.TRANSCRIPTS.resolve()
+    return mod if any(path.resolve().is_relative_to(root) for path in files) else None
+
+
 @app.command(epilog="Over SSH, use 'summarize.py login chatgpt --paste' to sign in on another device.")
 def main(
     content_set_name: str             = typer.Argument(..., help=f"Content set: {', '.join(CONTENT_SET_MAP)}, or login chatgpt"),
@@ -1445,6 +1463,12 @@ def main(
         else:
             client = OpenAI(api_key=api_key)
 
+    # Baseline new transcripts before writing, shift citations right after: a citation pasted between a frontmatter
+    # change and its shift would already point at the new line, and a later shift would move it again.
+    shifter = load_citeshift(files) if content_set.name == "transcript" and not dry_run else None
+    if shifter:
+        shifter.baseline_new()
+
     results: list[dict] = []
     total_usage = Usage()
 
@@ -1494,6 +1518,13 @@ def main(
                     "tokens": {"prompt": 0, "output": 0}, "cost_usd": None if cost_label else 0.0,
                     "error": str(e),
                 })
+
+    if shifter and any(r["status"] == "updated" for r in results):
+        try:
+            delta, _, total = shifter.shift()
+            typer.echo(f"citeshift: {len(delta)} transcripts moved, {total.get('shifted', 0)} citations shifted", err=True)
+        except Exception as exc:
+            typer.echo(f"🔴 citeshift failed; run `uv run citeshift.py apply` before pasting new citations: {exc}", err=True)
 
     if content_set.name == "blog" and not dry_run:
         evidence = [

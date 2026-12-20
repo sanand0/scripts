@@ -281,3 +281,34 @@ def test_evidence_fields_get_their_own_recall_prompt(tmp_path: Path, monkeypatch
     )
     assert prompts[('summary',)] == transcript_set().prompt
     assert prompts[('questions', 'claims')] == summarize.EVIDENCE_PROMPT
+
+
+def test_citeshift_is_skipped_for_files_outside_the_transcripts_folder(tmp_path: Path) -> None:
+    assert summarize.load_citeshift([tmp_path / '2026-12-20 Call.md']) is None
+
+
+def test_transcript_run_baselines_before_and_shifts_citations_after(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    class FakeShift:
+        def baseline_new(self):
+            calls.append('baseline')
+
+        def shift(self):
+            calls.append('shift')
+            return {'2026-12-20 Call.md': 3}, [], {'shifted': 2}
+
+    path = tmp_path / '2026-12-20 Call.md'
+    path.write_text('# Call\n')
+    monkeypatch.setenv('GEMINI_API_KEY', 'test')
+    monkeypatch.setattr(summarize, 'load_citeshift', lambda files: FakeShift())
+
+    def fake_process(p, *a, **k):
+        calls.append('process')
+        return {'file': str(p), 'name': p.name, 'status': 'updated', 'added_fields': ['summary'],
+                'skipped_reason': None, 'tokens': {'prompt': 1, 'output': 1, 'calls': 1}, 'cost_usd': 0.0}
+
+    monkeypatch.setattr(summarize, 'process_file', fake_process)
+    result = CliRunner().invoke(summarize.app, ['transcript', str(path), '--provider', 'gemini', '--format', 'json'])
+    assert result.exit_code == 0, result.output
+    assert calls == ['baseline', 'process', 'shift']
