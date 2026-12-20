@@ -294,7 +294,14 @@ async def _cdp_fetch_session(cdp_url: str) -> dict[str, Any]:
                 },
                 sid,
             )
-            return json.loads(ev["result"]["result"]["value"])
+            sess = json.loads(ev["result"]["result"]["value"])
+            ck = await cdp("Network.getCookies", {"urls": ["https://chatgpt.com/"]}, sid)
+            sess["_cookies"] = {
+                c["name"]: c["value"]
+                for c in ck.get("result", {}).get("cookies", [])
+                if c.get("name", "").startswith("__Secure-next-auth.session-token")
+            }
+            return sess
         finally:
             if created_tid:
                 await cdp("Target.closeTarget", {"targetId": created_tid})
@@ -323,6 +330,7 @@ def get_token(cache_dir: Path, cdp_url: str, *, force_refresh: bool = False, no_
         "exp": jwt_exp(token),
         "user_id": (sess.get("user") or {}).get("id"),
         "email": (sess.get("user") or {}).get("email"),
+        "cookies": sess.get("_cookies") or {},
         "refreshed_at": now_iso(),
     }
     tok_path.parent.mkdir(parents=True, exist_ok=True)
@@ -417,31 +425,61 @@ class StateDB:
 # ---------------------------------------------------------------------------
 # ChatGPT Space HTTP API Client
 # ---------------------------------------------------------------------------
+def _is_backend_api(url: str) -> bool:
+    return url.startswith("/backend-api/") or url.startswith(f"{BASE_URL}/")
+
+
+def _is_web_api(url: str) -> bool:
+    return url.startswith("/api/") or url.startswith("https://chatgpt.com/api/")
+
+
+def format_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code} {exc.response.reason_phrase}"
+    return str(exc)
+
+
 class SpaceClient:
-    def __init__(self, token: str):
-        self.client = httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=60, follow_redirects=True)
+    def __init__(
+        self,
+        token: str,
+        *,
+        cookies: dict[str, str] | None = None,
+        client: httpx.Client | None = None,
+        web_client: httpx.Client | None = None,
+    ):
+        self.cookies = dict(cookies or {})
+        self.client = client or httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=60, follow_redirects=True)
+        self.web_client = web_client or httpx.Client(timeout=60, follow_redirects=True)
 
     def close(self) -> None:
         self.client.close()
+        self.web_client.close()
 
-    def req(self, method: str, path: str, **kw: Any) -> httpx.Response:
-        url = path if path.startswith("http") else f"{BASE_URL}{path}"
+    def _request_with_retry(self, http_client: httpx.Client, method: str, url: str, *, bearer: bool, **kw: Any) -> httpx.Response:
         for attempt in range(3):
             try:
-                r = self.client.request(method, url, **kw)
+                r = http_client.request(method, url, **kw)
             except httpx.RequestError as exc:
                 if attempt == 2:
-                    raise SyncError(f"connection error ({type(exc).__name__}) calling {path}") from None
+                    raise SyncError(f"connection error ({type(exc).__name__}) calling {url.split('?', 1)[0]}") from None
                 time.sleep(1.5 * (attempt + 1))
                 continue
-            if r.status_code == 401:
+            if bearer and r.status_code == 401:
                 raise AuthError("Unauthorized (401); token expired. Run: chatgpt-space auth")
             if r.status_code in (429, 502, 503, 504) and attempt < 2:
                 delay = float(r.headers.get("retry-after", 2 * (attempt + 1)))
                 time.sleep(min(delay, 15.0))
                 continue
             return r
-        raise SyncError(f"Request failed calling {path}")
+        raise SyncError(f"Request failed calling {url.split('?', 1)[0]}")
+
+    def req(self, method: str, path: str, **kw: Any) -> httpx.Response:
+        url = path if path.startswith("http") else f"{BASE_URL}{path}"
+        return self._request_with_retry(self.client, method, url, bearer=True, **kw)
+
+    def _web_req(self, method: str, url: str, **kw: Any) -> httpx.Response:
+        return self._request_with_retry(self.web_client, method, url, bearer=False, **kw)
 
     def usage(self) -> dict[str, Any]:
         r = self.req("GET", "/files/library/storage/usage")
@@ -465,7 +503,9 @@ class SpaceClient:
                     params["parent_directory_id"] = parent_id
                 if cur:
                     params["cursor"] = cur
-                d = self.req("GET", "/files/library/nodes", params=params).json()
+                r = self.req("GET", "/files/library/nodes", params=params)
+                r.raise_for_status()
+                d = r.json()
                 for it in d.get("items", []):
                     if it.get("kind") == "directory" and it.get("access_kind") == "owned":
                         out.append(it)
@@ -539,11 +579,41 @@ class SpaceClient:
         return {x["node"]["id"] for x in r.json().get("items", []) if x.get("node", {}).get("id")}
 
     def download_bytes(self, libfile_id: str) -> tuple[bytes, str | None]:
+        err_status: int | None = None
         r1 = self.req("GET", f"/files/library/files/{libfile_id}/download_url")
-        r1.raise_for_status()
-        r2 = self.req("GET", r1.json()["download_url"])
-        r2.raise_for_status()
-        return r2.content, r2.headers.get("etag")
+        if r1.status_code < 400:
+            dl_url = r1.json().get("download_url")
+            if dl_url:
+                r2 = self.req("GET", dl_url) if (dl_url.startswith("/") or dl_url.startswith("https://chatgpt.com/")) else self._web_req("GET", dl_url)
+                if r2.status_code < 400:
+                    return r2.content, r2.headers.get("etag")
+                err_status = r2.status_code
+        else:
+            err_status = r1.status_code
+
+        # Fallback: project-backed files whose estuary/content link 404s expose bytes via content_url.
+        r_ct = self.req("GET", f"/files/library/files/{libfile_id}/content_url")
+        if r_ct.status_code < 400:
+            ct_url = r_ct.json().get("content_url")
+            if ct_url:
+                if _is_web_api(ct_url):
+                    if not self.cookies:
+                        raise AuthError("ChatGPT session cookies missing for project-content. Run: chatgpt-space auth")
+                    full_ct = ct_url if ct_url.startswith("https://") else f"https://chatgpt.com{ct_url}"
+                    cookie_hdr = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+                    r3 = self._web_req("GET", full_ct, headers={"Cookie": cookie_hdr})
+                    if r3.status_code in (401, 403):
+                        raise AuthError("ChatGPT session cookies expired. Run: chatgpt-space auth")
+                elif _is_backend_api(ct_url):
+                    r3 = self.req("GET", ct_url)
+                else:
+                    r3 = self._web_req("GET", ct_url)
+                if r3.status_code < 400:
+                    return r3.content, r3.headers.get("etag")
+                err_status = r3.status_code
+        elif err_status is None:
+            err_status = r_ct.status_code
+        raise SyncError(f"download failed (HTTP {err_status}) for {libfile_id}")
 
     def _put_blob(self, upload_url: str, data: bytes, mime: str, strategy: dict[str, Any] | None) -> None:
         if not strategy or not strategy.get("part_count") or strategy["part_count"] < 2:
@@ -988,14 +1058,16 @@ def run_sync(
     try:
         with sync_lock(cache_dir):
             tok = get_token(cache_dir, cdp, no_browser=no_browser)
-            client = SpaceClient(tok["access_token"])
+            client = SpaceClient(tok["access_token"], cookies=tok.get("cookies"))
+            auth_refreshed = False
             try:
                 usage = client.usage()
                 db = StateDB(cache_dir)
                 try:
                     last_wm = db.get_meta("last_remote_watermark")
                     last_full = float(db.get_meta("last_full_reconcile_at", "0") or 0)
-                    need_full = refresh or not last_wm or (time.time() - last_full) > FULL_RECONCILE_AGE_SEC
+                    had_prev_errors = db.get_meta("last_run_had_errors") == "1"
+                    need_full = refresh or not last_wm or had_prev_errors or (time.time() - last_full) > FULL_RECONCILE_AGE_SEC
                     rcache = None if refresh else load_remote_cache(cache_dir)
                     log(f"Scanning ChatGPT Space ({usage['used_bytes']/1024**3:.2f}/{usage['allowed_bytes']/1024**3:.1f} GiB)...", quiet=quiet)
                     if rcache and not apply:
@@ -1008,7 +1080,8 @@ def run_sync(
                         except AuthError:
                             tok = get_token(cache_dir, cdp, force_refresh=True, no_browser=no_browser)
                             client.close()
-                            client = SpaceClient(tok["access_token"])
+                            client = SpaceClient(tok["access_token"], cookies=tok.get("cookies"))
+                            auth_refreshed = True
                             files, complete = client.list_files(watermark=last_wm, full=need_full)
                         if not complete and rcache:
                             merged = {it["id"]: it for it in rcache["files"]}
@@ -1055,7 +1128,31 @@ def run_sync(
                                 continue
                             if apply and not dry_run and a.kind != "skip":
                                 progress(idx, len(planned), f"{a.kind} {rule.name}/{a.rel_local}", quiet=quiet)
-                            res = execute_action(a, rule, client, db, dir_map)
+                            try:
+                                try:
+                                    res = execute_action(a, rule, client, db, dir_map)
+                                except AuthError:
+                                    if auth_refreshed or no_browser:
+                                        raise
+                                    clear_progress(quiet=quiet)
+                                    tok = get_token(cache_dir, cdp, force_refresh=True, no_browser=no_browser)
+                                    client.close()
+                                    client = SpaceClient(tok["access_token"], cookies=tok.get("cookies"))
+                                    auth_refreshed = True
+                                    res = execute_action(a, rule, client, db, dir_map)
+                            except AuthError:
+                                clear_progress(quiet=quiet)
+                                raise
+                            except (SyncError, httpx.HTTPStatusError, OSError) as exc:
+                                clear_progress(quiet=quiet)
+                                msg = format_error(exc)
+                                rule_errors.append(f"{rule.name}/{a.rel_local}: {msg}")
+                                counts["error"] += 1
+                                if fmt == "text":
+                                    log(f"{rule.name}/{a.rel_local}: {msg}", "fail")
+                                elif fmt == "jsonl":
+                                    print(json.dumps({"rule": rule.name, "kind": "error", "path": a.rel_local, "reason": msg}))
+                                continue
                             if res.startswith("conflict:merged"):
                                 counts["merged"] += 1
                             elif res.startswith("conflict:conflict"):
@@ -1079,12 +1176,14 @@ def run_sync(
                             if not (quiet and lvl == "ok" and sum(counts.values()) == counts["skip"]):
                                 log(summary, lvl, quiet=quiet)
 
-                    if apply and not dry_run and files:
-                        max_wm = max((f.get("updated_at") or "" for f in files), default="")
-                        if max_wm and (not last_wm or max_wm > last_wm):
-                            db.set_meta("last_remote_watermark", max_wm)
-                        if complete:
-                            db.set_meta("last_full_reconcile_at", str(time.time()))
+                    if apply and not dry_run:
+                        db.set_meta("last_run_had_errors", "1" if rule_errors else "0")
+                        if files and not rule_errors:
+                            max_wm = max((f.get("updated_at") or "" for f in files), default="")
+                            if max_wm and (not last_wm or max_wm > last_wm):
+                                db.set_meta("last_remote_watermark", max_wm)
+                            if complete:
+                                db.set_meta("last_full_reconcile_at", str(time.time()))
                     for w in warnings:
                         log(f"warning[chatgpt-space]: {w}")
                     elapsed = round(time.monotonic() - t0, 2)
@@ -1098,8 +1197,9 @@ def run_sync(
             finally:
                 client.close()
     except Exception as exc:
+        clear_progress(quiet=quiet)
         trace.finish({"status": "error", "error": type(exc).__name__})
-        log(str(exc), "fail")
+        log(format_error(exc), "fail")
         raise typer.Exit(1) from None
 
 

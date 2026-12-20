@@ -1,5 +1,28 @@
 # chatgpt-space
 
+<!--
+cd ~/code/private-research/chatgpt-spaces
+agy --model gemini-4-hydrogen --effort high
+-->
+
+Fix this error. Understand why it happened and prevent recurrance.
+
+❯ chatgpt-space sync
+Scanning ChatGPT Space (1.22/20.0 GiB)...
+Loaded 3060 remote file(s) (full) across 5 dir(s)
+🟢 Notes        [bisync] ↓1 ↑0 ↻0 ✕0 ⚡0 !0
+[1355/3058] download //LLMs in Finance Book/draft.md                    🔴 Client error '404 Not Found' for url 'https://chatgpt.com/backend-api/estuary/content?id=file_000000006bb88211b28d7bd7037eaa58&fn=draft.md&cd=attachment&ts=499377&p=fs&cid=1&sig=32e826bf0d64c48eaa8d022f0a334f6c3838cbb4d97f6d22f56afe9ae98d45f4&v=0'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+
+❯ chatgpt-space sync
+Scanning ChatGPT Space (1.22/20.0 GiB)...
+Loaded 3060 remote file(s) (full) across 5 dir(s)
+🟢 Notes        [bisync] ↓0 ↑0 ↻0 ✕0 ⚡0 !0
+[1/1704] download //LLMs in Finance Book/draft.md                    🔴 Client error '404 Not Found' for url 'https://chatgpt.com/backend-api/estuary/content?id=file_000000006bb88211b28d7bd7037eaa58&fn=draft.md&cd=attachment&ts=499379&p=fs&cid=1&sig=03387d2e7603693ad82630652b1127c5388562bab778b8829694ff5c565eb0bc&v=0'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404
+
+<!-- agy --conversation=fea476e1-46b2-4880-902e-1b0a71e4e21d -->
+
 ## Initial design, implementation, and cleanup, 20 Dec 2026
 
 <!--
