@@ -108,6 +108,8 @@ Here are the setup details for my laptops.
   - [dev.dockerfile](dev.dockerfile) contains the image spec.
   - [dev.test.sh](dev.test.sh) smoke-tests the dev tool environment. By default it re-runs itself through `dev.sh`; use `--local-only` to test the current shell instead.
 - [consolidate_transcripts.py](consolidate_transcripts.py) aggregates lessons from my call transcript into a unified transcripts.md.
+- [weekly.py](weekly.py) collects one Sun–Sat week of transcripts, mail, chat, WhatsApp, calendar, AI chats, commits and Swipe into `~/Documents/data/weekly/<Sunday>/` once, for the weekly prompts. `uv run weekly.py collect`. `uv run weekly.py bench` checks it still captures the sources behind accepted entries in questions, mistakes, demos and about notes.
+- [citeshift.py](citeshift.py) keeps `transcript.md:LINE` citations in my notes accurate when summarize.py grows a transcript's frontmatter. `uv run citeshift.py snapshot` before re-summarizing old transcripts, then `uv run citeshift.py apply --dry-run` and `apply`.
 - [pending-actions.py](pending-actions.py) inventories pending-action evidence, pages candidate records and checks TODO replacements. Start with `uv run pending-actions.py inventory`. Used by `~/code/blog/pages/prompts/pending-actions.md`
 - [context.py](context.py) builds a deterministic SQLite FTS5 index across transcripts, profiles, messages, conversations, and project assets, preserving source IDs and locators for follow-up reads.
   - Rebuild the index with `context.py rebuild`; query it with `context.py search "QUERY"`, `context.py entity PERSON`, or `context.py open-loops`.

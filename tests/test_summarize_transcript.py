@@ -227,3 +227,57 @@ def test_what_i_missed_prompt_requires_evidence_and_avoids_invented_reasons() ->
     assert 'exact quote, fragment, or close paraphrase' in field.description
     assert 'Do not invent a psychological explanation' in field.description
     assert 'Reserve an empty list for transcripts with essentially no meaningful bids' in field.description
+
+
+def test_evidence_fields_skip_transcripts_before_their_since_date(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A new field must not silently backfill (and pay for) every old transcript.
+    path = tmp_path / '2026-07-20 Old call.md'
+    path.write_text(transcript_text(), encoding='utf-8')
+    monkeypatch.setattr(summarize, 'call_ai', lambda *a, **k: pytest.fail('old transcript should not call the model'))
+    result = summarize.process_file(
+        path=path, provider='gemini', client=None, model='fake-model', dry_run=False, force=False,
+        content_set=transcript_set(), selected_fields={'questions', 'claims', 'shown', 'noticed'},
+    )
+    assert result['skipped_reason'] == 'all fields present'
+
+
+def test_evidence_fields_write_one_line_per_item(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / '2026-12-20 New call.md'
+    path.write_text(transcript_text(), encoding='utf-8')
+    claim = summarize.Claim(claim='Does it work?, answer: yes', kind='number', quote='you only need 30 people for this')
+
+    def fake_call(*_args, **_kwargs):
+        return SimpleNamespace(claims=[claim, claim]), summarize.Usage()
+
+    monkeypatch.setattr(summarize, 'call_ai', fake_call)
+    summarize.process_file(
+        path=path, provider='gemini', client=None, model='fake-model', dry_run=False, force=False,
+        content_set=transcript_set(), selected_fields={'claims'},
+    )
+    text = path.read_text(encoding='utf-8')
+    line = '- {claim: "Does it work?, answer: yes", kind: "number", quote: "you only need 30 people for this"}'
+    assert text.count(line) == 2
+    metadata, _, _ = summarize.parse_frontmatter(text)
+    assert metadata['claims'][0]['claim'] == 'Does it work?, answer: yes'
+    # Other readers (weekly.py, context.py) use PyYAML, which rejects unquoted "?" and ", key:" inside flow maps.
+    yaml = pytest.importorskip('yaml')
+    assert yaml.safe_load(text.split('\n---', 1)[0][3:])['claims'][0]['kind'] == 'number'
+
+
+def test_evidence_fields_get_their_own_recall_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Under the shared "false positives are worse" prompt, evidence recall roughly halved.
+    path = tmp_path / '2026-12-20 New call.md'
+    path.write_text(transcript_text(), encoding='utf-8')
+    prompts = {}
+
+    def fake_call(_provider, _client, _model, content_set, text, fields):
+        prompts[tuple(f.name for f in fields)] = content_set.prompt_for(text, fields)
+        return SimpleNamespace(**{f.name: [] for f in fields}), summarize.Usage()
+
+    monkeypatch.setattr(summarize, 'call_ai', fake_call)
+    summarize.process_file(
+        path=path, provider='gemini', client=None, model='fake-model', dry_run=False, force=False,
+        content_set=transcript_set(), selected_fields={'summary', 'claims', 'questions'},
+    )
+    assert prompts[('summary',)] == transcript_set().prompt
+    assert prompts[('questions', 'claims')] == summarize.EVIDENCE_PROMPT

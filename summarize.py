@@ -62,10 +62,11 @@ from uuid import uuid4
 import typer
 from dotenv import dotenv_values, load_dotenv
 from pydantic import Field as PydanticField
-from pydantic import create_model
+from pydantic import BaseModel, create_model
 from rich.console import Console
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
@@ -368,6 +369,8 @@ class FieldDef:
     to_yaml: Callable
     extract: Callable[[str], list] | None = None
     clean: Callable[[Any], Any] | None = None
+    since: str = ""  # only files named YYYY-MM-DD... on/after this date, so a new field never backfills all history
+    group: str = ""  # fields in a different group get their own AI call (and may get their own prompt)
 
 
 # ── Content set definition ──────────────────────────────────────────────────────
@@ -391,7 +394,7 @@ class ContentSet:
         return [f.name for f in self.fields]
 
     def prompt_for(self, text: str, fields: list["FieldDef"] | None = None) -> str:
-        return self.prompt_builder(text, fields) if self.prompt_builder else self.prompt
+        return (self.prompt_builder(text, fields) if self.prompt_builder else None) or self.prompt
 
 
 # ── YAML helpers ───────────────────────────────────────────────────────────────
@@ -413,6 +416,18 @@ def flow_list(items: list) -> CommentedSeq:
     cs = CommentedSeq(items)
     cs.fa.set_flow_style()
     return cs
+
+
+def flow_items(items: list) -> CommentedSeq:
+    """One line per item ({k: v, ...}) so list-of-object fields stay compact in frontmatter."""
+    # Double-quote every value: plain scalars like "Does it work?, answer: ..." parse in ruamel but break PyYAML readers.
+    seq = CommentedSeq()
+    for item in items:
+        data = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+        m = CommentedMap({k: DoubleQuotedScalarString(v) if isinstance(v, str) else v for k, v in data.items()})
+        m.fa.set_flow_style()
+        seq.append(m)
+    return seq
 
 
 def parse_frontmatter(text: str) -> tuple[dict, str, bool]:
@@ -848,6 +863,51 @@ def _transcript_skip(body: str) -> str | None:
     return None
 
 
+# Evidence fields for the weekly prompts (questions asked, mistakes, demos, gestures). Each item carries a verbatim
+# quote so citations survive line shifts. Benchmarked 20 Dec 2026 against accepted entries: questions 22/23, claims 11/11.
+# See ~/code/notes/weekly-prompts-distillation.md.
+EVIDENCE_SINCE = "2026-10-18"
+ANAND_LABELS = "Anand's speaker label may be Anand, Anand S, Anand S [mm:ss] or Anand Subramanian. "
+RECALL = "Unlike other fields, prefer recall here: include every plausible item, because a reviewer filters later. "
+QUOTE = "Exact verbatim excerpt (8-25 words) copied character-for-character from the transcript, so it can be found by search"
+# The shared transcript prompt says "false positives are worse than omissions". Under it, evidence recall fell to
+# ~60% (questions) and ~50% (claims); with this prompt in a separate call it was 96% and 100%.
+EVIDENCE_PROMPT = (
+    "Analyze this meeting transcript and extract only the requested fields. Anand is the note-taker. "
+    "Use only transcript evidence. Prefer recall: include every plausible item, because a stronger reviewer filters "
+    "later. Every quote MUST be copied character-for-character from the transcript.\n\n"
+)
+
+
+def transcript_prompt(_text: str, fields: list["FieldDef"] | None = None) -> str | None:
+    return EVIDENCE_PROMPT if fields and all(f.group == "evidence" for f in fields) else None
+
+
+class AskedQuestion(BaseModel):
+    asker: str = PydanticField(description="Name of the person who asked, as labelled in the transcript")
+    question: str = PydanticField(description="The question, in plain words, ≤25 words")
+    answer: str = PydanticField(description="Gist of Anand's answer in his words, ≤30 words")
+    quote: str = PydanticField(description=QUOTE + " from Anand's answer")
+
+
+class Claim(BaseModel):
+    claim: str = PydanticField(description="What Anand asserted, ≤25 words")
+    kind: str = PydanticField(description="fact | how-it-works | generalization | number")
+    quote: str = PydanticField(description=QUOTE + " from Anand's turn")
+
+
+class Shown(BaseModel):
+    artifact: str = PydanticField(description="Demo, app, data story, chart, experiment or page Anand showed, ran or walked through")
+    url: str = PydanticField(description="URL if stated, else empty")
+    quote: str = PydanticField(description=QUOTE + " where Anand shows or narrates it")
+
+
+class Noticed(BaseModel):
+    person: str
+    what: str = PydanticField(description="What they did and why Anand might value it, ≤25 words")
+    quote: str = PydanticField(description=QUOTE + " showing it")
+
+
 # ── Content set registry ───────────────────────────────────────────────────────
 # To add a new content set: define FieldDefs and append a ContentSet below.
 
@@ -874,6 +934,7 @@ CONTENT_SETS: list[ContentSet] = [
             "an idea; 'not a recap' means do not restate facts, decisions, completed work, or assigned to-dos.\n\n"
         ),
         skip_if=_transcript_skip,
+        prompt_builder=transcript_prompt,
         fields=[
             FieldDef(
                 name="summary",
@@ -974,6 +1035,53 @@ CONTENT_SETS: list[ContentSet] = [
                 pydantic_type=list[str],
                 to_yaml=list,
                 clean=clean_ideas,
+            ),
+            FieldDef(
+                name="questions",
+                description=(
+                    "Every question someone asked Anand (explicit or implied) that Anand answered with a view, advice, "
+                    "decision rule or explanation. Skip logistics. " + ANAND_LABELS + RECALL + "Empty list if none."
+                ),
+                pydantic_type=list[AskedQuestion],
+                to_yaml=flow_items,
+                since=EVIDENCE_SINCE,
+                group="evidence",
+            ),
+            FieldDef(
+                name="claims",
+                description=(
+                    "Every assertion Anand made that could turn out false or overstated, so a fact-checker can review it "
+                    "later: numbers, dates, prices and named facts; how a tool, model, product or system works or what it "
+                    "can and cannot do; generalizations with always/never/every/only/can safely; causal claims; claims "
+                    "about what research or people show. Skip clearly labelled opinions, plans and questions. "
+                    + ANAND_LABELS + RECALL + "Empty list if none."
+                ),
+                pydantic_type=list[Claim],
+                to_yaml=flow_items,
+                since=EVIDENCE_SINCE,
+                group="evidence",
+            ),
+            FieldDef(
+                name="shown",
+                description=(
+                    "Every demo, app, chart, data story, experiment or artifact Anand showed, ran, shared on screen or "
+                    "walked people through. Skip ones merely mentioned. " + ANAND_LABELS + RECALL + "Empty list if none."
+                ),
+                pydantic_type=list[Shown],
+                to_yaml=flow_items,
+                since=EVIDENCE_SINCE,
+                group="evidence",
+            ),
+            FieldDef(
+                name="noticed",
+                description=(
+                    "People other than Anand who did something worth appreciating: help, follow-through, initiative, "
+                    "courage, care, a sharp insight, credit to others, delight. " + RECALL + "Empty list if none."
+                ),
+                pydantic_type=list[Noticed],
+                to_yaml=flow_items,
+                since=EVIDENCE_SINCE,
+                group="evidence",
             ),
         ],
     ),
@@ -1162,7 +1270,10 @@ def process_file(
     metadata, body, had_fm = parse_frontmatter(text)
     meta_keys = content_set.meta_keys
 
-    eligible_keys = [k for k in meta_keys if selected_fields is None or k in selected_fields]
+    eligible_keys = [
+        f.name for f in content_set.fields
+        if (selected_fields is None or f.name in selected_fields) and path.name[:10] >= f.since
+    ]
     missing = [k for k in eligible_keys if force or is_unprocessed(metadata.get(k))]
     if not missing:
         result["skipped_reason"] = "all fields present"
@@ -1193,7 +1304,13 @@ def process_file(
             missing_fields = [fdef for fdef in content_set.fields if fdef.name in missing]
             # Blog descriptions are human-facing prose while tags need taxonomy-heavy context.
             # Generate them separately so tag candidates do not leak into the visible description.
-            field_groups = [[fdef] for fdef in missing_fields] if content_set.name == "blog" else [missing_fields]
+            if content_set.name == "blog":
+                field_groups = [[fdef] for fdef in missing_fields]
+            else:  # e.g. transcript evidence fields want recall; the shared prompt wants precision
+                grouped: dict[str, list[FieldDef]] = {}
+                for fdef in missing_fields:
+                    grouped.setdefault(fdef.group, []).append(fdef)
+                field_groups = list(grouped.values())
             usage = Usage()
             for field_group in field_groups:
                 ai, field_usage = call_ai(provider, client, model, content_set, text, field_group)

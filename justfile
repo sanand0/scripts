@@ -166,7 +166,7 @@ test-summarize-blog-tags:
 
 # Run the transcript metadata summarizer tests.
 test-summarize-transcript:
-    OPENAI_BASE_URL=http://127.0.0.1:9/v1 OPENAI_API_KEY=test {{ pytest }} --with typer --with google-genai --with openai --with python-dotenv --with ruamel.yaml --with rich --with pydantic --with tenacity pytest -q tests/test_summarize_transcript.py
+    OPENAI_BASE_URL=http://127.0.0.1:9/v1 OPENAI_API_KEY=test {{ pytest }} --with typer --with google-genai --with openai --with python-dotenv --with ruamel.yaml --with rich --with pydantic --with tenacity --with pyyaml pytest -q tests/test_summarize_transcript.py
 
 # Run the call transcription tests.
 test-call:
