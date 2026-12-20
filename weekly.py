@@ -14,6 +14,8 @@ Examples:
   uv run weekly.py collect                       # last completed week
   uv run weekly.py collect --week 2026-12-06
   uv run weekly.py bench --weeks 8               # recall of accepted entries' sources
+  uv run weekly.py view qa --src mail,chat,whatsapp   # question -> my reply pairs
+  uv run weekly.py view meta --field questions    # transcript frontmatter items, one per line
   jaq -c 'select(.me)' ~/Documents/data/weekly/2026-12-06/ledger.jsonl | moor
 """
 
@@ -395,6 +397,35 @@ def bench(weeks: int = 8, misses: int = 5, refresh: bool = False) -> None:
             print(json.dumps(dict(miss=prompt, week=m["week"], why=m["why"], at=f"{m['path']}:{m['a']}", entry=m["entry"]), ensure_ascii=False))
         whys = Counter(m["why"] for m in missed[prompt])
         typer.echo(f"{prompt:<10} gold {t['gold']:>4} (+{t['rotted']} rotted)  all {t['all'] / t['gold']:.0%}  near_me {t['near_me'] / t['gold']:.0%}  me {t['me'] / t['gold']:.0%}  qa {t['qa'] / t['gold']:.0%}  claims {t['claims'] / t['gold']:.0%}  misses {dict(whys)}", err=True)
+
+
+@app.command()
+def view(
+    name: str = typer.Argument(..., help="qa | near_me | me | claims | all | meta"),
+    week: str = typer.Option("", help="Sunday YYYY-MM-DD. Default: last completed week"),
+    src: str = typer.Option("", help="Comma-separated sources, e.g. transcript,mail,chat,whatsapp"),
+    field: str = typer.Option("", help="With meta: one row per item of this frontmatter field, e.g. questions"),
+) -> None:
+    """Print one cut of the week's ledger as JSONL, so prompts read candidates, not raw archives. Pasted prompts are dropped."""
+    rows = [r for _, r in jsonl(build(week) / "ledger.jsonl")]
+    keep = {s for s in src.split(",") if s}
+    if name == "meta":
+        picked = [i for i, r in enumerate(rows) if r["src"] == "meta"]
+    else:
+        v = views(rows)
+        if name not in v:
+            raise typer.BadParameter(f"{name}: use one of {', '.join([*v, 'meta'])}")
+        picked = sorted(v[name])
+    for i in picked:
+        r = rows[i]
+        if r.get("pasted") or (keep and r["src"] not in keep):
+            continue
+        if field:
+            for item in json.loads(r["text"]).get(field) or []:
+                item = item if isinstance(item, dict) else {field: item}  # summary, people, actions are plain strings
+                print(json.dumps(dict(ref=r["ref"].rsplit(":", 1)[0], time=r["time"], ctx=r["ctx"], **item), ensure_ascii=False))
+        else:
+            print(json.dumps(r, ensure_ascii=False))
 
 
 if __name__ == "__main__":
