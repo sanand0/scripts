@@ -96,6 +96,7 @@ Here are the setup details for my laptops.
   - `chatcli backup --reconvert --dry-run` previews safe same-version Markdown reconversion; remove `--dry-run` to apply, archiving old bytes.
   - `chatcli reconcile-export [--export-dir DIR]` lists official export UUIDs missing from the Markdown archive. It scans all shards on disk and reports manifest discrepancies without writing files.
   - `chatcli open "AI Tools"` opens the latest saved conversation with a case-insensitive title match in the default Markdown app.
+- [chatgpt-space](chatgpt-space) syncs ChatGPT Space files with local folders using `bisync`, `push`, and `pull` modes configured inline (`RULES`), with NTFS-safe filenames, 3-way conflict merging, `ls --by-thread`, and `rm PATH` to delete remotely while keeping local copies. Examples: `chatgpt-space sync --dry-run`, `chatgpt-space ls --by-thread`, `chatgpt-space rm ~/Documents/chatgpt-space/old.mp4`.
 - [claudecli](claudecli) sends prompts and optional files through the signed-in Claude browser at CDP port 9222. Use `--no-submit` to leave a draft or `--save TARGET` to save the reply as Markdown.
   - `claudecli backup --verbose` updates `~/Documents/claude/*.md` from `~/Documents/data/anand-chrome-tools/claude-raw/` (including `Duet *.md` channels, tasks, threads, and routines). Add `--sync` to open uncaptured Duet channels and task threads in a background Edge tab. It runs in `daily-activities`.
   - `claudecli open "AI Tools"` opens the latest saved Claude conversation with a case-insensitive title match.

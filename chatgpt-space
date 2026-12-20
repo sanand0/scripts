@@ -1,0 +1,1372 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer>=0.12", "httpx>=0.28", "websockets>=15"]
+# ///
+"""Sync ChatGPT Space files with local folders (bisync, push, and pull).
+
+Modes:
+  pull    Remote -> local. Retains local files if deleted remotely (for freeing 20 GiB
+          ChatGPT quota via `chatgpt-space rm`). With --delete, prunes local orphans.
+  push    Local -> remote (local is master). Unexpected remote files emit an error and
+          stay untouched unless --delete is passed.
+  bisync  Two-way sync of edits and deletions (soft_delete=true remotely). Conflicts try
+          a 3-way text merge via `git merge-file`, falling back to keeping both files.
+
+Examples:
+  chatgpt-space status
+  chatgpt-space ls --by-thread
+  chatgpt-space sync --dry-run
+  chatgpt-space sync --glob 'Notes/**'
+  chatgpt-space rm ~/Documents/chatgpt-space/old-video.mp4
+  chatgpt-space sync --format jsonl | jaq -c 'select(.kind != "skip")'
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import dataclasses
+import datetime as dt
+import fcntl
+import fnmatch
+import hashlib
+import json
+import mimetypes
+import os
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+import sqlite3
+import tempfile
+import time
+from typing import Any
+from urllib.parse import quote, urlencode, urlparse, urlunparse, parse_qs
+
+import httpx
+import typer
+import websockets
+
+import sanand_observability as obs
+
+# ---------------------------------------------------------------------------
+# Inline Configuration (edit RULES / IGNORE_GLOBS to customize sync behavior)
+# ---------------------------------------------------------------------------
+DEFAULT_LOCAL_ROOT = Path.home() / "Documents/chatgpt-space"
+RULES: list[dict[str, Any]] = [
+    {"remote": "Notes", "local": "~/Documents/chatgpt-space/Notes", "mode": "bisync", "index": True},
+    # {"remote": "transcripts", "local": "~/Dropbox/notes/transcripts", "mode": "push", "index": True},
+    {"remote": "/", "local": "~/Documents/chatgpt-space", "mode": "pull", "index": False},
+]
+IGNORE_GLOBS = [
+    ".git/**", ".DS_Store", "Thumbs.db", "*.tmp", "*.swp", "*.conflict-*",
+    "__pycache__/**", "node_modules/**", ".venv/**",
+]
+
+BASE_URL = "https://chatgpt.com/backend-api"
+CDP_URL = "http://localhost:9222"
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+MAX_WORKERS = 5
+MAX_BISYNC_DELETES = 50
+MAX_TEXT_BASE_BYTES = 2 * 1024 * 1024
+FULL_RECONCILE_AGE_SEC = 24 * 3600
+WIN_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+app = typer.Typer(add_completion=False, help=__doc__, no_args_is_help=False, rich_markup_mode=None)
+
+
+class SyncError(RuntimeError):
+    """Actionable failure; message is safe and formatted for servicestatus."""
+
+
+class AuthError(SyncError):
+    """Missing/expired ChatGPT auth; not transient."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Rule:
+    name: str
+    remote: str  # "/" or "Notes" or "a/b" (no leading/trailing slash except "/")
+    local: Path
+    mode: str    # "bisync" | "push" | "pull"
+    index: bool = False
+    excluded_remote: tuple[str, ...] = ()
+    excluded_local: tuple[Path, ...] = ()
+
+
+@dataclasses.dataclass
+class Action:
+    rule: str
+    mode: str
+    kind: str  # download | upload | overwrite | delete_remote | delete_local | conflict | error | skip
+    rel_remote: str
+    rel_local: str
+    reason: str
+    libfile_id: str | None = None
+    remote_item: dict[str, Any] | None = None
+    local_path: Path | None = None
+    base_sha256: str | None = None
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.UTC).isoformat()
+
+
+def default_cache_dir(override: Path | None = None) -> Path:
+    if override:
+        return override.expanduser()
+    if env := os.environ.get("CHATGPT_SPACE_CACHE"):
+        return Path(env).expanduser()
+    return Path.home() / ".cache/sanand-scripts/chatgpt-space"
+
+
+def is_quiet(quiet_flag: bool) -> bool:
+    return quiet_flag or os.environ.get("DAILY_ACTIVITIES") == "1"
+
+
+def log(msg: str, level: str = "", *, quiet: bool = False) -> None:
+    if quiet and level == "ok":
+        return
+    prefix = {"ok": "🟢 ", "warn": "🟡 ", "fail": "🔴 "}.get(level, "")
+    print(f"{prefix}{msg}", file=sys.stderr, flush=True)
+
+
+def progress(idx: int, total: int, label: str, *, quiet: bool) -> None:
+    if quiet:
+        return
+    if sys.stderr.isatty():
+        print(f"\r[{idx}/{total}] {label:<60.60}", end="", file=sys.stderr, flush=True)
+    elif idx == 1 or idx == total or idx % 20 == 0:
+        print(f"[{idx}/{total}] {label}", file=sys.stderr, flush=True)
+
+
+def clear_progress(*, quiet: bool) -> None:
+    if not quiet and sys.stderr.isatty():
+        print("\r" + " " * 72 + "\r", end="", file=sys.stderr, flush=True)
+
+
+def load_remote_cache(cache_dir: Path, ttl: int = 3600) -> dict[str, Any] | None:
+    p = cache_dir / "remote_cache.json"
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text())
+        if time.time() - float(data.get("ts", 0)) <= ttl:
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_remote_cache(cache_dir: Path, root_id: str, dir_map: dict[str, str], files: list[dict[str, Any]]) -> None:
+    p = cache_dir / "remote_cache.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=p.parent, encoding="utf-8", delete=False) as tf:
+        tf.write(json.dumps({"ts": time.time(), "root_id": root_id, "dir_map": dir_map, "files": files}))
+        tf.flush()
+        os.fsync(tf.fileno())
+        tmp = Path(tf.name)
+    tmp.replace(p)
+
+
+def norm_remote(path: str) -> str:
+    cleaned = "/".join(p for p in path.strip().split("/") if p and p != ".")
+    return cleaned or "/"
+
+
+def sanitize_segment(seg: str) -> str:
+    out = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "-", seg).rstrip(" .")
+    if not out:
+        out = "_"
+    stem = out.split(".", 1)[0].upper()
+    if stem in WIN_RESERVED:
+        out = f"{out}_"
+    return out
+
+
+def sanitize_rel_path(rel_remote: str, suffix_tag: str = "") -> str:
+    parts = [sanitize_segment(p) for p in rel_remote.split("/") if p]
+    if suffix_tag and parts:
+        p = PurePosixPath(parts[-1])
+        parts[-1] = f"{p.stem}~{suffix_tag}{p.suffix}" if p.suffix else f"{parts[-1]}~{suffix_tag}"
+    return "/".join(parts)
+
+
+def is_ignored(rel_path: str) -> bool:
+    parts = rel_path.split("/")
+    return any(
+        fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(parts[-1], pat)
+        or (pat.endswith("/**") and parts[0] == pat[:-3])
+        for pat in IGNORE_GLOBS
+    )
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def bytes_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_rules(config_path: Path | None) -> list[Rule]:
+    raw = json.loads(config_path.read_text()) if config_path else RULES
+    parsed: list[Rule] = []
+    for entry in raw:
+        rem = norm_remote(entry["remote"])
+        loc = Path(entry["local"]).expanduser().resolve()
+        mode = entry["mode"]
+        if mode not in ("bisync", "push", "pull"):
+            raise SyncError(f"Invalid mode {mode!r} for rule {rem}")
+        parsed.append(Rule(name=rem, remote=rem, local=loc, mode=mode, index=bool(entry.get("index", mode != "pull"))))
+    # Carve out sub-rules from broader rules (e.g. "/" excludes "Notes" and "transcripts")
+    out: list[Rule] = []
+    for r in parsed:
+        ex_rem: list[str] = []
+        ex_loc: list[Path] = []
+        for o in parsed:
+            if o is r:
+                continue
+            if r.remote == "/" and o.remote != "/":
+                ex_rem.append(o.remote)
+            elif r.remote != "/" and o.remote.startswith(r.remote + "/"):
+                ex_rem.append(o.remote[len(r.remote) + 1 :])
+            if o.local != r.local and r.local in o.local.parents:
+                ex_loc.append(o.local)
+        out.append(dataclasses.replace(r, excluded_remote=tuple(ex_rem), excluded_local=tuple(ex_loc)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Auth & CDP Token Refresh
+# ---------------------------------------------------------------------------
+def jwt_exp(token: str) -> float:
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(payload)).get("exp", 0))
+    except Exception:
+        return 0.0
+
+
+async def _cdp_fetch_session(cdp_url: str) -> dict[str, Any]:
+    ver = httpx.get(f"{cdp_url.rstrip('/')}/json/version", timeout=5).json()
+    tabs = httpx.get(f"{cdp_url.rstrip('/')}/json/list", timeout=5).json()
+    existing = next((t for t in tabs if t.get("type") == "page" and "chatgpt.com" in t.get("url", "")), None)
+    async with websockets.connect(ver["webSocketDebuggerUrl"], open_timeout=10, max_size=8_000_000) as ws:
+        mid = 0
+
+        async def cdp(method: str, params: dict[str, Any] | None = None, sid: str | None = None) -> dict[str, Any]:
+            nonlocal mid
+            mid += 1
+            msg: dict[str, Any] = {"id": mid, "method": method, "params": params or {}}
+            if sid:
+                msg["sessionId"] = sid
+            await ws.send(json.dumps(msg))
+            while True:
+                resp = json.loads(await ws.recv())
+                if resp.get("id") == mid:
+                    return resp
+
+        created_tid: str | None = None
+        tid = existing["id"] if existing else None
+        if not tid:
+            res = await cdp("Target.createTarget", {"url": "https://chatgpt.com/space", "background": True})
+            created_tid = tid = res["result"]["targetId"]
+            await asyncio.sleep(3)
+        try:
+            att = await cdp("Target.attachToTarget", {"targetId": tid, "flatten": True})
+            sid = att["result"]["sessionId"]
+            ev = await cdp(
+                "Runtime.evaluate",
+                {
+                    "expression": "(async () => JSON.stringify(await (await fetch('/api/auth/session', {credentials:'include'})).json()))()",
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                },
+                sid,
+            )
+            return json.loads(ev["result"]["result"]["value"])
+        finally:
+            if created_tid:
+                await cdp("Target.closeTarget", {"targetId": created_tid})
+
+
+def get_token(cache_dir: Path, cdp_url: str, *, force_refresh: bool = False, no_browser: bool = False) -> dict[str, Any]:
+    tok_path = cache_dir / "token.json"
+    if not force_refresh and tok_path.exists():
+        cached = json.loads(tok_path.read_text())
+        if cached.get("access_token") and cached.get("exp", 0) - time.time() > 3600:
+            return cached
+    if no_browser:
+        raise AuthError("ChatGPT access token missing/expired (--no-browser). Run: chatgpt-space auth")
+    try:
+        sess = asyncio.run(_cdp_fetch_session(cdp_url))
+    except Exception as exc:
+        raise AuthError(
+            f"Auth refresh failed via Edge CDP ({cdp_url}: {type(exc).__name__}). "
+            "Open Edge with CDP and sign into chatgpt.com, then run: chatgpt-space auth"
+        ) from None
+    token = sess.get("accessToken")
+    if not token:
+        raise AuthError("Not signed into chatgpt.com in Edge. Sign in, then run: chatgpt-space auth")
+    data = {
+        "access_token": token,
+        "exp": jwt_exp(token),
+        "user_id": (sess.get("user") or {}).get("id"),
+        "email": (sess.get("user") or {}).get("email"),
+        "refreshed_at": now_iso(),
+    }
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tok_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(tok_path)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# SQLite State & Base Snapshots
+# ---------------------------------------------------------------------------
+class StateDB:
+    def __init__(self, cache_dir: Path):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir = cache_dir
+        self.bases_dir = cache_dir / "bases"
+        self.bases_dir.mkdir(exist_ok=True)
+        self.conn = sqlite3.connect(cache_dir / "state.db")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS items (
+                rule TEXT NOT NULL,
+                rel_local TEXT NOT NULL,
+                rel_remote TEXT NOT NULL,
+                libfile_id TEXT,
+                file_id TEXT,
+                remote_updated_at TEXT,
+                remote_size INTEGER,
+                local_mtime_ns INTEGER,
+                local_size INTEGER,
+                local_sha256 TEXT,
+                archived_locally INTEGER NOT NULL DEFAULT 0,
+                last_synced_at TEXT,
+                PRIMARY KEY (rule, rel_local)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_items_remote ON items(rule, rel_remote);
+            """
+        )
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, value))
+        self.conn.commit()
+
+    def rule_items(self, rule: str) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM items WHERE rule=?", (rule,)).fetchall()
+
+    def find_by_local(self, rule: str, rel_local: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM items WHERE rule=? AND rel_local=?", (rule, rel_local)).fetchone()
+
+    def upsert_item(self, **kw: Any) -> None:
+        cols = [
+            "rule", "rel_local", "rel_remote", "libfile_id", "file_id",
+            "remote_updated_at", "remote_size", "local_mtime_ns", "local_size",
+            "local_sha256", "archived_locally", "last_synced_at",
+        ]
+        vals = [kw.get(c, 0 if c == "archived_locally" else None) for c in cols]
+        self.conn.execute(
+            f"INSERT OR REPLACE INTO items({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+            vals,
+        )
+        self.conn.commit()
+
+    def delete_item(self, rule: str, rel_local: str) -> None:
+        self.conn.execute("DELETE FROM items WHERE rule=? AND rel_local=?", (rule, rel_local))
+        self.conn.commit()
+
+    def save_base(self, sha: str, data: bytes) -> None:
+        if len(data) <= MAX_TEXT_BASE_BYTES and b"\x00" not in data:
+            p = self.bases_dir / sha
+            if not p.exists():
+                p.write_bytes(data)
+
+    def base_path(self, sha: str | None) -> Path | None:
+        if not sha:
+            return None
+        p = self.bases_dir / sha
+        return p if p.exists() else None
+
+
+# ---------------------------------------------------------------------------
+# ChatGPT Space HTTP API Client
+# ---------------------------------------------------------------------------
+class SpaceClient:
+    def __init__(self, token: str):
+        self.client = httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=60, follow_redirects=True)
+
+    def close(self) -> None:
+        self.client.close()
+
+    def req(self, method: str, path: str, **kw: Any) -> httpx.Response:
+        url = path if path.startswith("http") else f"{BASE_URL}{path}"
+        for attempt in range(3):
+            try:
+                r = self.client.request(method, url, **kw)
+            except httpx.RequestError as exc:
+                if attempt == 2:
+                    raise SyncError(f"connection error ({type(exc).__name__}) calling {path}") from None
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if r.status_code == 401:
+                raise AuthError("Unauthorized (401); token expired. Run: chatgpt-space auth")
+            if r.status_code in (429, 502, 503, 504) and attempt < 2:
+                delay = float(r.headers.get("retry-after", 2 * (attempt + 1)))
+                time.sleep(min(delay, 15.0))
+                continue
+            return r
+        raise SyncError(f"Request failed calling {path}")
+
+    def usage(self) -> dict[str, Any]:
+        r = self.req("GET", "/files/library/storage/usage")
+        r.raise_for_status()
+        return r.json()
+
+    def root_dir_id(self) -> str:
+        r = self.req("GET", "/files/library/directories/path")
+        r.raise_for_status()
+        return next(it["id"] for it in r.json()["items"] if it.get("is_root"))
+
+    def list_dirs(self, root_id: str) -> dict[str, str]:
+        """Return {rel_dir_path: dir_id} for all owned directories."""
+        path_to_id: dict[str, str] = {"/": root_id}
+
+        def fetch_children(parent_id: str | None) -> list[dict[str, Any]]:
+            out, cur = [], None
+            while True:
+                params: dict[str, Any] = {"include_files": "false", "include_hidden_files": "true", "limit": 20}
+                if parent_id:
+                    params["parent_directory_id"] = parent_id
+                if cur:
+                    params["cursor"] = cur
+                d = self.req("GET", "/files/library/nodes", params=params).json()
+                for it in d.get("items", []):
+                    if it.get("kind") == "directory" and it.get("access_kind") == "owned":
+                        out.append(it)
+                cur = d.get("cursor")
+                if not cur:
+                    return out
+
+        queue = [("", None)]
+        while queue:
+            prefix, pid = queue.pop(0)
+            for ch in fetch_children(pid):
+                rel = f"{prefix}/{ch['name']}".lstrip("/")
+                path_to_id[rel] = ch["id"]
+                queue.append((rel, ch["id"]))
+        return path_to_id
+
+    def ensure_dir(self, rel_dir: str, path_to_id: dict[str, str], *, dry_run: bool = False) -> str:
+        rel_dir = norm_remote(rel_dir)
+        if rel_dir in path_to_id:
+            return path_to_id[rel_dir]
+        if dry_run:
+            return f"dry:{rel_dir}"
+        parent_id = path_to_id["/"]
+        acc = ""
+        for seg in rel_dir.split("/"):
+            acc = f"{acc}/{seg}".lstrip("/")
+            if acc in path_to_id:
+                parent_id = path_to_id[acc]
+                continue
+            r = self.req("POST", "/files/library/directories", json={"name": seg, "parent_directory_id": parent_id})
+            if r.status_code == 409:
+                path_to_id.update(self.list_dirs(path_to_id["/"]))
+                parent_id = path_to_id[acc]
+            else:
+                r.raise_for_status()
+                parent_id = r.json()["id"]
+                path_to_id[acc] = parent_id
+        return parent_id
+
+    def list_files(self, *, watermark: str | None = None, full: bool = True) -> tuple[list[dict[str, Any]], bool]:
+        """Return (owned non-trashed files, is_complete_scan)."""
+        out: list[dict[str, Any]] = []
+        cur: str | None = None
+        complete = True
+        while True:
+            body: dict[str, Any] = {
+                "limit": 100, "include_hidden_files": True, "defer_sharing_badges": True,
+                "include_pages": False, "include_sites": False,
+            }
+            if cur:
+                body["cursor"] = cur
+            r = self.req("POST", "/files/library", json=body)
+            r.raise_for_status()
+            d = r.json()
+            stop = False
+            for it in d.get("items", []):
+                if it.get("access_kind") != "owned" or it.get("trashed_at"):
+                    continue
+                if watermark and not full and (it.get("updated_at") or "") <= watermark:
+                    stop = True
+                    complete = False
+                    break
+                out.append(it)
+            cur = d.get("cursor")
+            if stop or not cur:
+                return out, complete
+
+    def list_trashed_ids(self, *, limit: int = 100) -> set[str]:
+        r = self.req("POST", "/files/library/trash", json={"limit": limit, "include_files": True})
+        r.raise_for_status()
+        return {x["node"]["id"] for x in r.json().get("items", []) if x.get("node", {}).get("id")}
+
+    def download_bytes(self, libfile_id: str) -> tuple[bytes, str | None]:
+        r1 = self.req("GET", f"/files/library/files/{libfile_id}/download_url")
+        r1.raise_for_status()
+        r2 = self.req("GET", r1.json()["download_url"])
+        r2.raise_for_status()
+        return r2.content, r2.headers.get("etag")
+
+    def _put_blob(self, upload_url: str, data: bytes, mime: str, strategy: dict[str, Any] | None) -> None:
+        if not strategy or not strategy.get("part_count") or strategy["part_count"] < 2:
+            r = httpx.put(
+                upload_url, content=data, timeout=300,
+                headers={"Content-Type": mime, "x-ms-blob-type": "BlockBlob", "x-ms-version": "2020-04-08", "x-ms-blob-content-type": mime},
+            )
+            r.raise_for_status()
+            return
+        psize = strategy["part_size_bytes"]
+        block_ids: list[str] = []
+        u = urlparse(upload_url)
+        qs = parse_qs(u.query)
+
+        def put_part(idx: int) -> str:
+            bid = base64.b64encode(f"block-{idx:06d}".encode()).decode()
+            q = {k: v[0] for k, v in qs.items()} | {"comp": "block", "blockid": bid}
+            purl = urlunparse((u.scheme, u.netloc, u.path, "", urlencode(q), ""))
+            chunk = data[idx * psize : (idx + 1) * psize]
+            pr = httpx.put(purl, content=chunk, timeout=300, headers={"Content-Type": mime, "x-ms-version": "2020-04-08"})
+            pr.raise_for_status()
+            return bid
+
+        with ThreadPoolExecutor(max_workers=min(strategy.get("max_part_concurrency", 4), strategy["part_count"])) as pool:
+            block_ids = list(pool.map(put_part, range(strategy["part_count"])))
+        xml = "<?xml version='1.0' encoding='utf-8'?><BlockList>" + "".join(f"<Latest>{b}</Latest>" for b in block_ids) + "</BlockList>"
+        q = {k: v[0] for k, v in qs.items()} | {"comp": "blocklist"}
+        curl = urlunparse((u.scheme, u.netloc, u.path, "", urlencode(q), ""))
+        cr = httpx.put(curl, content=xml.encode(), timeout=60, headers={"Content-Type": "application/xml", "x-ms-version": "2020-04-08", "x-ms-blob-content-type": mime})
+        cr.raise_for_status()
+
+    def upload_file(self, data: bytes, remote_name: str, dir_id: str, *, index: bool) -> dict[str, Any]:
+        mime = mimetypes.guess_type(remote_name)[0] or "application/octet-stream"
+        r1 = self.req("POST", "/files", json={
+            "entry_surface": "library", "directory_id": dir_id, "file_name": remote_name,
+            "file_size": len(data), "mime_type": mime, "use_case": "my_files",
+            "store_in_library": True, "library_persistence_mode": "required",
+            "supports_direct_azure_multipart": True, "supports_direct_azure_multipart_connection_sharding": True,
+            "timezone_offset_min": 0, "upload_source": "library",
+        })
+        if r1.status_code != 200:
+            raise SyncError(f"Upload init failed ({r1.status_code}) for {remote_name}: {r1.text[:160]}")
+        s1 = r1.json()
+        self._put_blob(s1["upload_url"], data, mime, s1.get("direct_library_upload_strategy"))
+        r3 = self.req("POST", "/files/process_upload_stream", json={
+            "entry_surface": "library", "file_id": s1["file_id"], "file_name": remote_name,
+            "index_for_retrieval": index, "library_persistence_mode": "required",
+            "metadata": {"store_in_library": True}, "mime_type": mime,
+            "directory_id": dir_id, "upload_source": "library", "use_case": "my_files",
+        })
+        r3.raise_for_status()
+        lib_id, err = None, None
+        for line in r3.text.splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if isinstance(ev.get("extra"), dict) and ev["extra"].get("metadata_object_id"):
+                lib_id = ev["extra"]["metadata_object_id"]
+            if ev.get("event") == "file.processing.error":
+                err = ev.get("message") or (ev.get("extra") or {}).get("error_code")
+        if not lib_id or err:
+            raise SyncError(f"Upload processing failed for {remote_name}: {err or 'missing library_file_id'}")
+        srv_upd = now_iso()
+        vr = self.req("GET", f"/files/library/files/{lib_id}/versions", params={"limit": 1})
+        if vr.status_code == 200 and vr.json().get("items"):
+            srv_upd = vr.json()["items"][0].get("version_created_at") or srv_upd
+        return {"id": lib_id, "file_id": s1["file_id"], "file_size_bytes": len(data), "updated_at": srv_upd}
+
+    def delete_file(self, libfile_id: str, *, soft: bool = True) -> None:
+        r = self.req("DELETE", f"/files/library/files/{libfile_id}", params={"soft_delete": str(soft).lower()})
+        r.raise_for_status()
+
+    def rename_file(self, libfile_id: str, file_name: str) -> dict[str, Any]:
+        r = self.req("PATCH", f"/files/library/files/{libfile_id}", json={"file_name": file_name})
+        r.raise_for_status()
+        return r.json()
+
+
+# ---------------------------------------------------------------------------
+# Sync Planning & Execution
+# ---------------------------------------------------------------------------
+def build_remote_map(
+    rule: Rule, files: list[dict[str, Any]], dir_id_to_rel: dict[str, str], root_id: str
+) -> dict[str, dict[str, Any]]:
+    """Map rel_remote (relative to rule.remote) -> remote file record."""
+    out: dict[str, dict[str, Any]] = {}
+    for it in files:
+        did = it.get("directory_id")
+        dir_rel = "/" if did in (None, root_id) else dir_id_to_rel.get(did)
+        if dir_rel is None:
+            continue
+        full_rel = it["file_name"] if dir_rel == "/" else f"{dir_rel}/{it['file_name']}"
+        if rule.remote == "/":
+            if any(full_rel == ex or full_rel.startswith(ex + "/") for ex in rule.excluded_remote):
+                continue
+            rel = full_rel
+        else:
+            if not full_rel.startswith(rule.remote + "/"):
+                continue
+            rel = full_rel[len(rule.remote) + 1 :]
+        if not is_ignored(rel):
+            out[rel] = it
+    return out
+
+
+def build_local_map(rule: Rule) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    if not rule.local.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(rule.local):
+        dp = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if (dp / d) not in rule.excluded_local and not is_ignored((dp / d).relative_to(rule.local).as_posix() + "/x")
+        ]
+        for fn in filenames:
+            p = dp / fn
+            if p.is_symlink():
+                continue
+            rel = p.relative_to(rule.local).as_posix()
+            if not is_ignored(rel):
+                out[rel] = p
+    return out
+
+
+def local_changed(path: Path, row: sqlite3.Row) -> tuple[bool, int, int, str]:
+    st = path.stat()
+    if st.st_mtime_ns == row["local_mtime_ns"] and st.st_size == row["local_size"]:
+        return False, st.st_mtime_ns, st.st_size, row["local_sha256"]
+    sha = file_sha256(path)
+    return sha != row["local_sha256"], st.st_mtime_ns, st.st_size, sha
+
+
+def plan_rule(
+    rule: Rule,
+    remote_map: dict[str, dict[str, Any]],
+    local_map: dict[str, Path],
+    db: StateDB,
+    *,
+    full_remote_scan: bool,
+    trashed_ids: set[str],
+    allow_delete: bool,
+    glob: str | None,
+    since_iso: str | None,
+) -> list[Action]:
+    rows = db.rule_items(rule.name)
+    by_remote = {r["rel_remote"]: r for r in rows}
+    by_local = {r["rel_local"]: r for r in rows}
+
+    # Resolve rel_remote -> rel_local (NTFS sanitized, reusing baseline mapping if present)
+    remote_to_local: dict[str, str] = {}
+    used_locals: set[str] = set()
+    for rel_rem in sorted(remote_map):
+        if rel_rem in by_remote:
+            loc = by_remote[rel_rem]["rel_local"]
+        else:
+            loc = sanitize_rel_path(rel_rem)
+            if loc in used_locals:
+                loc = sanitize_rel_path(rel_rem, remote_map[rel_rem]["id"][-6:])
+        used_locals.add(loc)
+        remote_to_local[rel_rem] = loc
+
+    actions: list[Action] = []
+    seen_locals: set[str] = set()
+
+    for rel_rem, rem in sorted(remote_map.items()):
+        rel_loc = remote_to_local[rel_rem]
+        seen_locals.add(rel_loc)
+        if glob and not (fnmatch.fnmatch(rel_loc, glob) or fnmatch.fnmatch(rel_rem, glob)):
+            continue
+        if since_iso and (rem.get("updated_at") or "") < since_iso:
+            continue
+        if rem.get("state") == "failed":
+            actions.append(Action(rule.name, rule.mode, "skip", rel_rem, rel_loc, "remote_failed_state", rem["id"], rem, rule.local / rel_loc))
+            continue
+        lp = rule.local / rel_loc
+        row = by_remote.get(rel_rem) or by_local.get(rel_loc)
+        loc_exists = rel_loc in local_map
+
+        if rule.mode == "pull":
+            if not loc_exists:
+                if row and row["archived_locally"]:
+                    continue
+                actions.append(Action(rule.name, rule.mode, "download", rel_rem, rel_loc, "new_remote", rem["id"], rem, lp))
+            elif not row or (rem.get("updated_at") or "") > (row["remote_updated_at"] or ""):
+                actions.append(Action(rule.name, rule.mode, "download", rel_rem, rel_loc, "remote_updated", rem["id"], rem, lp))
+            continue
+
+        if rule.mode == "push":
+            if not loc_exists:
+                if row:
+                    actions.append(Action(rule.name, rule.mode, "delete_remote", rel_rem, rel_loc, "deleted_locally", rem["id"], rem, lp))
+                elif allow_delete:
+                    actions.append(Action(rule.name, rule.mode, "delete_remote", rel_rem, rel_loc, "unexpected_remote", rem["id"], rem, lp))
+                else:
+                    actions.append(Action(rule.name, rule.mode, "error", rel_rem, rel_loc, "unexpected remote file in push folder (use --delete to remove)", rem["id"], rem, lp))
+            else:
+                st = lp.stat()
+                if st.st_size == 0 or st.st_size > MAX_UPLOAD_BYTES:
+                    kind = "skip" if st.st_size == 0 else "error"
+                    msg = "zero-byte file unsupported" if st.st_size == 0 else "exceeds 512 MiB limit"
+                    actions.append(Action(rule.name, rule.mode, kind, rel_rem, rel_loc, msg, rem["id"], rem, lp))
+                elif row and (rem["id"] != row["libfile_id"] or (rem.get("updated_at") or "") > (row["remote_updated_at"] or "")) and not allow_delete:
+                    actions.append(Action(rule.name, rule.mode, "error", rel_rem, rel_loc, "remote file changed in push folder (use --delete to overwrite)", rem["id"], rem, lp))
+                elif not row or local_changed(lp, row)[0] or (allow_delete and rem["id"] != row["libfile_id"]):
+                    actions.append(Action(rule.name, rule.mode, "overwrite", rel_rem, rel_loc, "local_updated", rem["id"], rem, lp))
+            continue
+
+        # bisync mode
+        if not loc_exists:
+            if row and (rem.get("updated_at") or "") <= (row["remote_updated_at"] or ""):
+                actions.append(Action(rule.name, rule.mode, "delete_remote", rel_rem, rel_loc, "deleted_locally", rem["id"], rem, lp))
+            else:
+                actions.append(Action(rule.name, rule.mode, "download", rel_rem, rel_loc, "new_remote", rem["id"], rem, lp))
+        elif not row:
+            actions.append(Action(rule.name, rule.mode, "conflict", rel_rem, rel_loc, "both_exist_no_baseline", rem["id"], rem, lp))
+        else:
+            l_chg, *_ = local_changed(lp, row)
+            r_chg = (rem.get("updated_at") or "") > (row["remote_updated_at"] or "")
+            if l_chg and r_chg:
+                actions.append(Action(rule.name, rule.mode, "conflict", rel_rem, rel_loc, "both_modified", rem["id"], rem, lp, row["local_sha256"]))
+            elif l_chg:
+                actions.append(Action(rule.name, rule.mode, "overwrite", rel_rem, rel_loc, "local_modified", rem["id"], rem, lp))
+            elif r_chg:
+                actions.append(Action(rule.name, rule.mode, "download", rel_rem, rel_loc, "remote_modified", rem["id"], rem, lp))
+
+    # Local-only paths (not seen on ChatGPT)
+    for rel_loc, lp in sorted(local_map.items()):
+        if rel_loc in seen_locals:
+            continue
+        if glob and not fnmatch.fnmatch(rel_loc, glob):
+            continue
+        row = by_local.get(rel_loc)
+        rel_rem = row["rel_remote"] if row else rel_loc
+        rem_gone = bool(row) and (full_remote_scan or (row["libfile_id"] in trashed_ids))
+
+        if rule.mode == "pull":
+            if row and rem_gone:
+                if allow_delete:
+                    actions.append(Action(rule.name, rule.mode, "delete_local", rel_rem, rel_loc, "prune_missing_remote", row["libfile_id"], None, lp))
+                elif not row["archived_locally"]:
+                    actions.append(Action(rule.name, rule.mode, "skip", rel_rem, rel_loc, "archived_locally", row["libfile_id"], None, lp))
+            elif not row and allow_delete:
+                actions.append(Action(rule.name, rule.mode, "delete_local", rel_rem, rel_loc, "prune_local_only", None, None, lp))
+            continue
+
+        if rule.mode in ("push", "bisync"):
+            if rule.mode == "bisync" and row and rem_gone:
+                if local_changed(lp, row)[0]:
+                    actions.append(Action(rule.name, rule.mode, "upload", rel_rem, rel_loc, "local_edited_after_remote_del", None, None, lp))
+                else:
+                    actions.append(Action(rule.name, rule.mode, "delete_local", rel_rem, rel_loc, "deleted_remotely", row["libfile_id"], None, lp))
+            elif not row or rule.mode == "push":
+                st = lp.stat()
+                if st.st_size == 0 or st.st_size > MAX_UPLOAD_BYTES:
+                    kind = "skip" if st.st_size == 0 else "error"
+                    msg = "zero-byte file unsupported" if st.st_size == 0 else "exceeds 512 MiB limit"
+                    actions.append(Action(rule.name, rule.mode, kind, rel_rem, rel_loc, msg, None, None, lp))
+                else:
+                    actions.append(Action(rule.name, rule.mode, "upload", rel_rem, rel_loc, "new_local", None, None, lp))
+
+    if rule.mode == "bisync" and not allow_delete:
+        dels = sum(a.kind in ("delete_local", "delete_remote") for a in actions)
+        if dels > MAX_BISYNC_DELETES:
+            raise SyncError(f"Safety stop: {dels} bisync deletions planned in {rule.name} (>{MAX_BISYNC_DELETES}). Re-run with --delete.")
+    return actions
+
+
+def merge_or_keep_both(
+    lp: Path, remote_data: bytes, base_path: Path | None, local_sha: str
+) -> tuple[str, bytes, Path | None]:
+    """Return (outcome: identical|merged|conflict, final_local_bytes, conflict_copy_path)."""
+    r_sha = bytes_sha256(remote_data)
+    local_data = lp.read_bytes()
+    if r_sha == local_sha:
+        return "identical", local_data, None
+    if base_path and b"\x00" not in local_data and b"\x00" not in remote_data:
+        try:
+            local_data.decode("utf-8")
+            remote_data.decode("utf-8")
+            with tempfile.NamedTemporaryFile(delete=False) as tf:
+                tf.write(remote_data)
+                rpath = Path(tf.name)
+            try:
+                proc = subprocess.run(["git", "merge-file", "-p", str(lp), str(base_path), str(rpath)], capture_output=True, check=False)
+                if proc.returncode == 0:
+                    return "merged", proc.stdout, None
+            finally:
+                rpath.unlink(missing_ok=True)
+        except UnicodeDecodeError:
+            pass
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    cpath = lp.with_name(f"{lp.stem}.conflict-{ts}{lp.suffix}")
+    cpath.write_bytes(remote_data)
+    return "conflict", local_data, cpath
+
+
+def execute_action(a: Action, rule: Rule, client: SpaceClient, db: StateDB, dir_map: dict[str, str]) -> str:
+    lp = a.local_path
+    assert lp is not None
+
+    if a.kind == "skip":
+        if a.reason == "archived_locally":
+            row = db.find_by_local(rule.name, a.rel_local)
+            if row:
+                db.upsert_item(**dict(row), archived_locally=1, last_synced_at=now_iso())
+        return "skip"
+
+    if a.kind == "error":
+        raise SyncError(f"{rule.name}/{a.rel_remote}: {a.reason}")
+
+    if a.kind == "download":
+        data, _ = client.download_bytes(a.libfile_id)  # type: ignore[arg-type]
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=lp.parent, delete=False) as tf:
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+            tmp = Path(tf.name)
+        tmp.replace(lp)
+        st = lp.stat()
+        sha = bytes_sha256(data)
+        if rule.mode == "bisync":
+            db.save_base(sha, data)
+        db.upsert_item(
+            rule=rule.name, rel_local=a.rel_local, rel_remote=a.rel_remote,
+            libfile_id=a.libfile_id, file_id=(a.remote_item or {}).get("file_id"),
+            remote_updated_at=(a.remote_item or {}).get("updated_at"), remote_size=len(data),
+            local_mtime_ns=st.st_mtime_ns, local_size=st.st_size, local_sha256=sha,
+            archived_locally=0, last_synced_at=now_iso(),
+        )
+        return "download"
+
+    full_rem = a.rel_remote if rule.remote == "/" else f"{rule.remote}/{a.rel_remote}"
+    rem_parent = str(PurePosixPath(full_rem).parent)
+    rem_name = PurePosixPath(full_rem).name
+    dir_id = dir_map["/"] if rem_parent in (".", "/") else client.ensure_dir(rem_parent, dir_map)
+
+    if a.kind == "upload":
+        data = lp.read_bytes()
+        st = lp.stat()
+        sha = bytes_sha256(data)
+        res = client.upload_file(data, rem_name, dir_id, index=rule.index)
+        if rule.mode == "bisync":
+            db.save_base(sha, data)
+        db.upsert_item(
+            rule=rule.name, rel_local=a.rel_local, rel_remote=a.rel_remote,
+            libfile_id=res["id"], file_id=res["file_id"],
+            remote_updated_at=res["updated_at"], remote_size=len(data),
+            local_mtime_ns=st.st_mtime_ns, local_size=st.st_size, local_sha256=sha,
+            archived_locally=0, last_synced_at=now_iso(),
+        )
+        return "upload"
+
+    if a.kind == "overwrite":
+        data = lp.read_bytes()
+        st = lp.stat()
+        sha = bytes_sha256(data)
+        res = client.upload_file(data, rem_name, dir_id, index=rule.index)
+        if a.libfile_id:
+            client.delete_file(a.libfile_id, soft=True)
+        renamed = client.rename_file(res["id"], rem_name)
+        if rule.mode == "bisync":
+            db.save_base(sha, data)
+        db.upsert_item(
+            rule=rule.name, rel_local=a.rel_local, rel_remote=a.rel_remote,
+            libfile_id=res["id"], file_id=res["file_id"],
+            remote_updated_at=renamed.get("updated_at") or res["updated_at"], remote_size=len(data),
+            local_mtime_ns=st.st_mtime_ns, local_size=st.st_size, local_sha256=sha,
+            archived_locally=0, last_synced_at=now_iso(),
+        )
+        return "overwrite"
+
+    if a.kind == "conflict":
+        remote_data, _ = client.download_bytes(a.libfile_id)  # type: ignore[arg-type]
+        l_sha = file_sha256(lp)
+        outcome, final_bytes, cpath = merge_or_keep_both(lp, remote_data, db.base_path(a.base_sha256), l_sha)
+        if outcome == "merged":
+            lp.write_bytes(final_bytes)
+        if outcome != "identical":
+            res = client.upload_file(final_bytes, rem_name, dir_id, index=rule.index)
+            client.delete_file(a.libfile_id, soft=True)  # type: ignore[arg-type]
+            renamed = client.rename_file(res["id"], rem_name)
+            rem_upd, lib_id, fid = renamed.get("updated_at") or res["updated_at"], res["id"], res["file_id"]
+        else:
+            rem_upd, lib_id, fid = (a.remote_item or {}).get("updated_at"), a.libfile_id, (a.remote_item or {}).get("file_id")
+        st = lp.stat()
+        sha = bytes_sha256(final_bytes)
+        db.save_base(sha, final_bytes)
+        db.upsert_item(
+            rule=rule.name, rel_local=a.rel_local, rel_remote=a.rel_remote,
+            libfile_id=lib_id, file_id=fid, remote_updated_at=rem_upd, remote_size=len(final_bytes),
+            local_mtime_ns=st.st_mtime_ns, local_size=st.st_size, local_sha256=sha,
+            archived_locally=0, last_synced_at=now_iso(),
+        )
+        return f"conflict:{outcome}:{cpath.name if cpath else ''}"
+
+    if a.kind == "delete_remote":
+        if a.libfile_id:
+            client.delete_file(a.libfile_id, soft=True)
+        db.delete_item(rule.name, a.rel_local)
+        return "delete_remote"
+
+    if a.kind == "delete_local":
+        lp.unlink(missing_ok=True)
+        db.delete_item(rule.name, a.rel_local)
+        return "delete_local"
+
+    return a.kind
+
+
+@contextmanager
+def sync_lock(cache_dir: Path):
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with (cache_dir / "sync.lock").open("w") as h:
+        try:
+            fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SyncError("Another chatgpt-space sync is already running") from None
+        yield
+
+
+def run_sync(
+    *,
+    apply: bool,
+    dry_run: bool,
+    delete: bool,
+    refresh: bool,
+    glob: str | None,
+    since: str | None,
+    quiet: bool,
+    verbose: bool,
+    fmt: str,
+    config: Path | None,
+    cache_dir: Path,
+    cdp: str,
+    no_browser: bool,
+) -> None:
+    t0 = time.monotonic()
+    rules = load_rules(config)
+    trace = obs.new_run("chatgpt-space", cache_dir=cache_dir, args={"apply": apply, "dry_run": dry_run, "delete": delete, "refresh": refresh, "glob": glob})
+    try:
+        with sync_lock(cache_dir):
+            tok = get_token(cache_dir, cdp, no_browser=no_browser)
+            client = SpaceClient(tok["access_token"])
+            try:
+                usage = client.usage()
+                db = StateDB(cache_dir)
+                try:
+                    last_wm = db.get_meta("last_remote_watermark")
+                    last_full = float(db.get_meta("last_full_reconcile_at", "0") or 0)
+                    need_full = refresh or not last_wm or (time.time() - last_full) > FULL_RECONCILE_AGE_SEC
+                    rcache = None if refresh else load_remote_cache(cache_dir)
+                    log(f"Scanning ChatGPT Space ({usage['used_bytes']/1024**3:.2f}/{usage['allowed_bytes']/1024**3:.1f} GiB)...", quiet=quiet)
+                    if rcache and not apply:
+                        root_id, dir_map, files, complete = rcache["root_id"], rcache["dir_map"], rcache["files"], True
+                    else:
+                        root_id = client.root_dir_id()
+                        dir_map = client.list_dirs(root_id)
+                        try:
+                            files, complete = client.list_files(watermark=last_wm, full=need_full)
+                        except AuthError:
+                            tok = get_token(cache_dir, cdp, force_refresh=True, no_browser=no_browser)
+                            client.close()
+                            client = SpaceClient(tok["access_token"])
+                            files, complete = client.list_files(watermark=last_wm, full=need_full)
+                        if not complete and rcache:
+                            merged = {it["id"]: it for it in rcache["files"]}
+                            merged.update({it["id"]: it for it in files})
+                            files = list(merged.values())
+                            complete = True
+                        if complete:
+                            save_remote_cache(cache_dir, root_id, dir_map, files)
+                    id_to_rel = {v: k for k, v in dir_map.items()}
+                    trashed = client.list_trashed_ids() if not complete else set()
+                    since_iso = None
+                    if since:
+                        since_iso = (dt.datetime.now(dt.UTC) - dt.timedelta(days=int(since[:-1]))).isoformat() if since.endswith("d") else since
+
+                    if not quiet:
+                        log(f"Loaded {len(files)} remote file(s) ({'full' if complete else 'incremental'}) across {len(dir_map)} dir(s)")
+
+                    rule_errors: list[str] = []
+                    warnings: list[str] = []
+                    totals: dict[str, int] = {}
+                    for rule in rules:
+                        rmap = build_remote_map(rule, files, id_to_rel, root_id)
+                        lmap = build_local_map(rule)
+                        planned = plan_rule(
+                            rule, rmap, lmap, db,
+                            full_remote_scan=complete, trashed_ids=trashed,
+                            allow_delete=delete, glob=glob, since_iso=since_iso,
+                        )
+                        counts = {k: 0 for k in ("download", "upload", "overwrite", "delete_remote", "delete_local", "conflict", "merged", "skip", "error")}
+                        non_skips = [a for a in planned if a.kind != "skip"]
+                        for idx, a in enumerate(planned, 1):
+                            if a.kind == "error":
+                                rule_errors.append(f"{rule.name}/{a.rel_remote}: {a.reason}")
+                                counts["error"] += 1
+                                if fmt == "jsonl":
+                                    print(json.dumps({"rule": rule.name, "kind": "error", "path": a.rel_local, "reason": a.reason}))
+                                continue
+                            if not apply or dry_run:
+                                counts[a.kind] += 1
+                                if (verbose or dry_run) and a.kind != "skip" and fmt == "text":
+                                    log(f"  [dry-run] {a.kind:<14} {rule.name}: {a.rel_local} ({a.reason})")
+                                if fmt == "jsonl" and a.kind != "skip":
+                                    print(json.dumps({"rule": rule.name, "kind": a.kind, "path": a.rel_local, "reason": a.reason, "dry_run": True}))
+                                continue
+                            if apply and not dry_run and a.kind != "skip":
+                                progress(idx, len(planned), f"{a.kind} {rule.name}/{a.rel_local}", quiet=quiet)
+                            res = execute_action(a, rule, client, db, dir_map)
+                            if res.startswith("conflict:merged"):
+                                counts["merged"] += 1
+                            elif res.startswith("conflict:conflict"):
+                                counts["conflict"] += 1
+                                warnings.append(f"conflict kept both for {rule.name}/{a.rel_local}")
+                            else:
+                                counts[a.kind] += 1
+                            if fmt == "jsonl" and a.kind != "skip":
+                                print(json.dumps({"rule": rule.name, "kind": res, "path": a.rel_local, "reason": a.reason}))
+                        if apply and not dry_run and non_skips:
+                            clear_progress(quiet=quiet)
+                        for k, v in counts.items():
+                            totals[k] = totals.get(k, 0) + v
+                        if fmt == "text":
+                            summary = (
+                                f"{rule.name:<12} [{rule.mode:<6}] ↓{counts['download']} ↑{counts['upload']} "
+                                f"↻{counts['overwrite']+counts['merged']} ✕{counts['delete_remote']+counts['delete_local']} "
+                                f"⚡{counts['conflict']} !{counts['error']}"
+                            )
+                            lvl = "fail" if counts["error"] else "warn" if counts["conflict"] else "ok"
+                            if not (quiet and lvl == "ok" and sum(counts.values()) == counts["skip"]):
+                                log(summary, lvl, quiet=quiet)
+
+                    if apply and not dry_run and files:
+                        max_wm = max((f.get("updated_at") or "" for f in files), default="")
+                        if max_wm and (not last_wm or max_wm > last_wm):
+                            db.set_meta("last_remote_watermark", max_wm)
+                        if complete:
+                            db.set_meta("last_full_reconcile_at", str(time.time()))
+                    for w in warnings:
+                        log(f"warning[chatgpt-space]: {w}")
+                    elapsed = round(time.monotonic() - t0, 2)
+                    trace.finish({"status": "error" if rule_errors else "ok", "elapsed_s": elapsed, **totals})
+                    if fmt == "json":
+                        print(json.dumps({"elapsed_s": elapsed, "counts": totals, "errors": rule_errors, "warnings": warnings}))
+                    if rule_errors:
+                        raise SyncError("; ".join(rule_errors[:3]))
+                finally:
+                    db.close()
+            finally:
+                client.close()
+    except Exception as exc:
+        trace.finish({"status": "error", "error": type(exc).__name__})
+        log(str(exc), "fail")
+        raise typer.Exit(1) from None
+
+
+@app.callback(invoke_without_command=True)
+def main(
+    ctx: typer.Context,
+    describe: bool = typer.Option(False, "--describe", help="Print machine-readable CLI contract JSON and exit."),
+):
+    if describe:
+        print(json.dumps({
+            "name": "chatgpt-space",
+            "commands": ["sync", "status", "ls", "rm", "auth"],
+            "modes": ["bisync", "push", "pull"],
+            "cache_dir": str(default_cache_dir()),
+        }, indent=2))
+        raise typer.Exit(0)
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(sync)
+
+
+@app.command()
+def sync(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Plan actions without modifying local or remote files."),
+    delete: bool = typer.Option(False, "--delete", help="Prune orphans (pull), remove unexpected remote files (push), or override bulk-delete cap (bisync)."),
+    refresh: bool = typer.Option(False, "--refresh", help="Force full remote scan instead of watermark-incremental check."),
+    glob: str | None = typer.Option(None, "--glob", help="Filter relative paths by glob pattern."),
+    since: str | None = typer.Option(None, "--since", help="Filter remote changes since Nd or ISO timestamp."),
+    quiet: bool = typer.Option(False, "--quiet", help="Suppress routine OK output (auto-enabled under DAILY_ACTIVITIES=1)."),
+    verbose: bool = typer.Option(False, "--verbose", help="Show detailed planned actions."),
+    format: str = typer.Option("text", "--format", help="Output format: text | json | jsonl."),
+    config: Path | None = typer.Option(None, "--config", help="Optional JSON rules file overriding inline RULES."),
+    cache_dir: Path | None = typer.Option(None, "--cache-dir", help="Override state/token cache directory."),
+    cdp: str = typer.Option(CDP_URL, "--cdp", help="Edge CDP base URL."),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Fail instead of refreshing token via Edge CDP."),
+):
+    """Run all configured sync rules smoothly."""
+    run_sync(
+        apply=True, dry_run=dry_run, delete=delete, refresh=refresh, glob=glob, since=since,
+        quiet=is_quiet(quiet), verbose=verbose, fmt=format, config=config,
+        cache_dir=default_cache_dir(cache_dir), cdp=cdp, no_browser=no_browser,
+    )
+
+
+@app.command()
+def status(
+    glob: str | None = typer.Option(None, "--glob"),
+    format: str = typer.Option("text", "--format"),
+    config: Path | None = typer.Option(None, "--config"),
+    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
+    cdp: str = typer.Option(CDP_URL, "--cdp"),
+    no_browser: bool = typer.Option(False, "--no-browser"),
+):
+    """Show pending sync changes without modifying anything."""
+    run_sync(
+        apply=False, dry_run=True, delete=False, refresh=False, glob=glob, since=None,
+        quiet=False, verbose=True, fmt=format, config=config,
+        cache_dir=default_cache_dir(cache_dir), cdp=cdp, no_browser=no_browser,
+    )
+
+
+@app.command()
+def rm(
+    paths: list[Path] = typer.Argument(..., help="Local file or folder path(s) to delete remotely on ChatGPT while retaining locally."),
+    recursive: bool = typer.Option(False, "-r", "--recursive", help="Recursively delete all remote files under a directory path."),
+    permanent: bool = typer.Option(False, "--permanent", help="Bypass 30-day Trash (soft_delete=false)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be deleted remotely without deleting."),
+    config: Path | None = typer.Option(None, "--config"),
+    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
+    cdp: str = typer.Option(CDP_URL, "--cdp"),
+    no_browser: bool = typer.Option(False, "--no-browser"),
+):
+    """Delete file(s) remotely on ChatGPT Space without deleting local copies."""
+    cdir = default_cache_dir(cache_dir)
+    rules = sorted(load_rules(config), key=lambda r: len(str(r.local)), reverse=True)
+    tok = get_token(cdir, cdp, no_browser=no_browser)
+    client = SpaceClient(tok["access_token"])
+    db = StateDB(cdir)
+    remote_cache: tuple[str, dict[str, str], list[dict[str, Any]]] | None = None
+
+    def get_remote_index():
+        nonlocal remote_cache
+        if remote_cache is None:
+            rid = client.root_dir_id()
+            id_to_rel = {v: k for k, v in client.list_dirs(rid).items()}
+            files, _ = client.list_files(full=True)
+            remote_cache = (rid, id_to_rel, files)
+        return remote_cache
+
+    try:
+        for p in paths:
+            rp = p.expanduser().resolve()
+            rule = next((r for r in rules if rp == r.local or r.local in rp.parents), None)
+            if not rule:
+                raise SyncError(f"{p} is not inside any configured local sync folder")
+            rel_prefix = "" if rp == rule.local else rp.relative_to(rule.local).as_posix()
+            targets: list[tuple[str, str, str, Path]] = []
+            if rp.is_dir():
+                if not recursive:
+                    raise SyncError(f"{p} is a directory; pass -r/--recursive to delete its remote files")
+                for row in db.rule_items(rule.name):
+                    if row["libfile_id"] and (not rel_prefix or row["rel_local"].startswith(rel_prefix + "/")):
+                        targets.append((row["rel_local"], row["rel_remote"], row["libfile_id"], rule.local / row["rel_local"]))
+                if not targets:
+                    rid, id_to_rel, files = get_remote_index()
+                    for rem_rel, it in build_remote_map(rule, files, id_to_rel, rid).items():
+                        loc_rel = sanitize_rel_path(rem_rel)
+                        if not rel_prefix or loc_rel.startswith(rel_prefix + "/"):
+                            targets.append((loc_rel, rem_rel, it["id"], rule.local / loc_rel))
+            else:
+                row = db.find_by_local(rule.name, rel_prefix)
+                if row and row["libfile_id"]:
+                    targets.append((rel_prefix, row["rel_remote"], row["libfile_id"], rp))
+                else:
+                    rid, id_to_rel, files = get_remote_index()
+                    for rem_rel, it in build_remote_map(rule, files, id_to_rel, rid).items():
+                        if sanitize_rel_path(rem_rel) == rel_prefix:
+                            targets.append((rel_prefix, rem_rel, it["id"], rp))
+                            break
+            if not targets:
+                log(f"{p}: not found on ChatGPT", "warn")
+                continue
+            if rule.mode == "bisync":
+                log(f"{p} is inside bisync rule '{rule.name}'; next bisync will delete local copy unless moved", "warn")
+            for loc_rel, rem_rel, lib_id, loc_path in targets:
+                if dry_run:
+                    log(f"[dry-run] delete remote {lib_id} ({rule.name}/{rem_rel}); keeping local {loc_path}", "ok")
+                    continue
+                client.delete_file(lib_id, soft=not permanent)
+                db.upsert_item(
+                    rule=rule.name, rel_local=loc_rel, rel_remote=rem_rel,
+                    libfile_id=lib_id, archived_locally=1, last_synced_at=now_iso(),
+                )
+                log(f"Deleted remotely ({'permanent' if permanent else 'trash'}), retained locally: {loc_path}", "ok")
+    finally:
+        db.close()
+        client.close()
+
+
+@app.command()
+def auth(
+    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
+    cdp: str = typer.Option(CDP_URL, "--cdp"),
+):
+    """Refresh and verify ChatGPT accessToken from Edge CDP."""
+    cdir = default_cache_dir(cache_dir)
+    tok = get_token(cdir, cdp, force_refresh=True)
+    ttl_days = max(0.0, (tok["exp"] - time.time()) / 86400)
+    log(f"Authenticated as {tok.get('email') or tok.get('user_id')} (token valid {ttl_days:.1f}d)", "ok")
+
+
+def resolve_thread_titles(thread_ids: set[str]) -> dict[str, str]:
+    """Look up chat titles for origination_thread_ids from local ChatGPT archives."""
+    titles: dict[str, str] = {}
+    raw_dir = Path.home() / "Documents/data/anand-chrome-tools/chatgpt-raw"
+    for tid in thread_ids:
+        jp = raw_dir / f"{tid}.json"
+        if jp.exists():
+            try:
+                titles[tid] = json.loads(jp.read_text()).get("title") or "(untitled)"
+            except Exception:
+                pass
+    missing = thread_ids - titles.keys()
+    if missing:
+        for cf in sorted((Path.home() / "Documents/chatgpt").glob("conversations-*.json")):
+            try:
+                for c in json.loads(cf.read_text()):
+                    cid = c.get("id") or c.get("conversation_id")
+                    if cid in missing:
+                        titles[cid] = c.get("title") or "(untitled)"
+            except Exception:
+                pass
+    return titles
+
+
+@app.command("ls")
+def ls_cmd(
+    by_thread: bool = typer.Option(False, "--by-thread", help="Group Space files by originating chat thread."),
+    sort: str = typer.Option("size", "--sort", help="Sort order: size | count | date | name."),
+    limit: int = typer.Option(50, "--limit", "-n", help="Max rows to show (0 for all)."),
+    glob: str | None = typer.Option(None, "--glob", help="Filter relative Space paths by glob pattern."),
+    refresh: bool = typer.Option(False, "--refresh", help="Refresh remote cache before listing."),
+    format: str = typer.Option("text", "--format", help="Output format: text | json | jsonl."),
+    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
+    cdp: str = typer.Option(CDP_URL, "--cdp"),
+    no_browser: bool = typer.Option(False, "--no-browser"),
+):
+    """List ChatGPT Space files, optionally grouped by originating chat thread."""
+    cdir = default_cache_dir(cache_dir)
+    rc = None if refresh else load_remote_cache(cdir)
+    if not rc:
+        tok = get_token(cdir, cdp, no_browser=no_browser)
+        client = SpaceClient(tok["access_token"])
+        try:
+            root_id = client.root_dir_id()
+            dir_map = client.list_dirs(root_id)
+            files, _ = client.list_files(full=True)
+            save_remote_cache(cdir, root_id, dir_map, files)
+            rc = {"root_id": root_id, "dir_map": dir_map, "files": files}
+        finally:
+            client.close()
+    root_id, files = rc["root_id"], rc["files"]
+    id_to_rel = {v: k for k, v in rc["dir_map"].items()}
+    rows: list[dict[str, Any]] = []
+    for it in files:
+        did = it.get("directory_id")
+        drel = "/" if did in (None, root_id) else id_to_rel.get(did, "?")
+        rel = it["file_name"] if drel == "/" else f"{drel}/{it['file_name']}"
+        if glob and not fnmatch.fnmatch(rel, glob):
+            continue
+        rows.append({
+            "id": it["id"], "path": rel, "size": it.get("file_size_bytes") or 0,
+            "state": it.get("state") or "", "updated_at": it.get("updated_at") or "",
+            "thread_id": it.get("origination_thread_id") or "",
+        })
+
+    if by_thread:
+        groups: dict[str, dict[str, Any]] = {}
+        tids = {r["thread_id"] for r in rows if r["thread_id"]}
+        titles = resolve_thread_titles(tids)
+        for r in rows:
+            tid = r["thread_id"] or "(no_thread)"
+            g = groups.setdefault(tid, {"thread_id": tid, "title": "(direct / no thread)" if tid == "(no_thread)" else titles.get(tid, "?"), "files": 0, "bytes": 0, "min_date": r["updated_at"][:10], "max_date": r["updated_at"][:10]})
+            g["files"] += 1
+            g["bytes"] += r["size"]
+            d = r["updated_at"][:10]
+            if d:
+                if not g["min_date"] or d < g["min_date"]:
+                    g["min_date"] = d
+                if d > g["max_date"]:
+                    g["max_date"] = d
+        out = list(groups.values())
+        key_fn = {
+            "count": lambda g: (-g["files"], -g["bytes"]),
+            "date": lambda g: g["max_date"],
+            "name": lambda g: g["title"].lower(),
+        }.get(sort, lambda g: (-g["bytes"], -g["files"]))
+        out.sort(key=key_fn, reverse=(sort == "date"))
+        if limit > 0:
+            out = out[:limit]
+        if format == "json":
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+        elif format == "jsonl":
+            for g in out:
+                print(json.dumps(g, ensure_ascii=False))
+        else:
+            print(f"{'FILES':>6}  {'MiB':>7}  {'DATES':<21}  {'THREAD':<8}  TITLE")
+            for g in out:
+                dates = g["min_date"] if g["min_date"] == g["max_date"] else f"{g['min_date']}..{g['max_date']}"
+                print(f"{g['files']:>6}  {g['bytes']/1024**2:>7.1f}  {dates:<21}  {g['thread_id'][:8]:<8}  {g['title']}")
+        return
+
+    key_fn_f = {
+        "date": lambda r: r["updated_at"],
+        "name": lambda r: r["path"].lower(),
+    }.get(sort, lambda r: (-r["size"], r["path"].lower()))
+    rows.sort(key=key_fn_f, reverse=(sort == "date"))
+    if limit > 0:
+        rows = rows[:limit]
+    if format == "json":
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+    elif format == "jsonl":
+        for r in rows:
+            print(json.dumps(r, ensure_ascii=False))
+    else:
+        for r in rows:
+            print(f"{r['size']/1024**2:>7.2f} MiB  {r['updated_at'][:10]}  {r['state']:<7}  {r['path']}")
+
+
+if __name__ == "__main__":
+    app()

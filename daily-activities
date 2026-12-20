@@ -249,6 +249,7 @@ else
   run_job "citeshift-pre" "$UV" run --script /home/sanand/code/scripts/citeshift.py apply || failures=$((failures + 1))
   run_job "summarize-transcript" "$UV" run /home/sanand/code/scripts/summarize.py transcript --provider chatgpt || failures=$((failures + 1))
   run_job "citeshift" "$UV" run --script /home/sanand/code/scripts/citeshift.py apply || failures=$((failures + 1))
+  run_unmetered_job "chatgpt-space" "$UV" run --script /home/sanand/code/scripts/chatgpt-space sync --quiet || failures=$((failures + 1))
   run_job "chatcli-backup" "$UV" run --script /home/sanand/code/scripts/chatcli backup || failures=$((failures + 1))
   run_job "claudecli-backup" "$UV" run --script /home/sanand/code/scripts/claudecli backup || failures=$((failures + 1))
   run_job "feedlysync" "$UV" run --script /home/sanand/code/scripts/feedlysync || failures=$((failures + 1))
