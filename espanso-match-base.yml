@@ -84,7 +84,7 @@ matches:
     replace: |
       <!--
       cd $PWD
-      agy
+      agy --model gemini-4-hydrogen --effort medium
       -->
 
   - trigger: "-copilot "

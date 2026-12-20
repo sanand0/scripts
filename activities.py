@@ -111,7 +111,7 @@ EMAIL_CACHE: dict[str, tuple[dt.datetime, dt.datetime, list[Activity]]] = {}
 SHELL_CACHE: tuple[dt.datetime, dt.datetime, list[Activity]] | None = None
 REPORT_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.tsv$")
 GWS_NOISE_PREFIXES = ("Using keyring backend:",)
-AGENT_TYPES = {"codex": "codex", "claude": "claude-code", "copilot": "copilot"}
+AGENT_TYPES = {"codex": "codex", "claude": "claude-code", "copilot": "copilot", "agy": "agy"}
 PATCH_SOURCE_TYPES = {"code-prompt": set(AGENT_TYPES.values()) | {"code-prompt"}, "usage": {"usage", "usage-coverage", "task"}}
 PHONE_NAMES = {
     "com.microsoft.emmx": "Edge", "com.whatsapp": "WhatsApp", "com.openai.chatgpt": "ChatGPT",
@@ -814,10 +814,10 @@ def agentlog_prompt_activities(start: dt.datetime, end: dt.datetime) -> list[Act
                 eprint(f"warning: skipped {name} session {summary.session_id}: {exc}")
                 continue
             cwd = summary.cwd
-            type_name = AGENT_TYPES[name]
+            type_name = AGENT_TYPES.get(name, name)
             for event in events:
                 raw = event.raw
-                if raw.get("type") == "session.start" and isinstance(raw.get("cwd"), str) and raw["cwd"]:
+                if raw.get("type") in {"session.start", "SESSION_META"} and isinstance(raw.get("cwd"), str) and raw["cwd"]:
                     cwd = raw["cwd"]
                 if raw.get("type") == "user":
                     message = raw.get("message")
@@ -828,6 +828,12 @@ def agentlog_prompt_activities(start: dt.datetime, end: dt.datetime) -> list[Act
                     prompt = (
                         data.get("content")
                         if isinstance(data, dict) and isinstance(data.get("content"), str)
+                        else ""
+                    )
+                elif raw.get("type") == "USER_INPUT":
+                    prompt = (
+                        backend._user_prompt(raw, allow_warmup=False, allow_local_commands=False)
+                        if hasattr(backend, "_user_prompt")
                         else ""
                     )
                 else:

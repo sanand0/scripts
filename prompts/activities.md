@@ -1,5 +1,14 @@
 # activities
 
+<!--
+cd ~/code/scripts
+agy --model gemini-4-hydrogen --effort medium
+-->
+
+`uv run activites.py` reports KeyError: 'agy' due to 817: type_name = AGENT_TYPES[name]. Fix it.
+
+<!-- agy --conversation=1be684c0-dc68-4c07-b091-d06c3bc81365 -->
+
 ## Capture more activities, 13 Dec 2026
 
 <!--
