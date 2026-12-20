@@ -43,7 +43,7 @@ import sys
 import sqlite3
 import tempfile
 import time
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import quote, urlencode, urlparse, urlunparse, parse_qs
 
 import httpx
@@ -1106,7 +1106,7 @@ def run_sync(
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
-    describe: bool = typer.Option(False, "--describe", help="Print machine-readable CLI contract JSON and exit."),
+    describe: Annotated[bool, typer.Option("--describe", help="Print machine-readable CLI contract JSON and exit.")] = False,
 ):
     if describe:
         print(json.dumps({
@@ -1117,23 +1117,23 @@ def main(
         }, indent=2))
         raise typer.Exit(0)
     if ctx.invoked_subcommand is None:
-        ctx.invoke(sync)
+        sync()
 
 
 @app.command()
 def sync(
-    dry_run: bool = typer.Option(False, "--dry-run", help="Plan actions without modifying local or remote files."),
-    delete: bool = typer.Option(False, "--delete", help="Prune orphans (pull), remove unexpected remote files (push), or override bulk-delete cap (bisync)."),
-    refresh: bool = typer.Option(False, "--refresh", help="Force full remote scan instead of watermark-incremental check."),
-    glob: str | None = typer.Option(None, "--glob", help="Filter relative paths by glob pattern."),
-    since: str | None = typer.Option(None, "--since", help="Filter remote changes since Nd or ISO timestamp."),
-    quiet: bool = typer.Option(False, "--quiet", help="Suppress routine OK output (auto-enabled under DAILY_ACTIVITIES=1)."),
-    verbose: bool = typer.Option(False, "--verbose", help="Show detailed planned actions."),
-    format: str = typer.Option("text", "--format", help="Output format: text | json | jsonl."),
-    config: Path | None = typer.Option(None, "--config", help="Optional JSON rules file overriding inline RULES."),
-    cache_dir: Path | None = typer.Option(None, "--cache-dir", help="Override state/token cache directory."),
-    cdp: str = typer.Option(CDP_URL, "--cdp", help="Edge CDP base URL."),
-    no_browser: bool = typer.Option(False, "--no-browser", help="Fail instead of refreshing token via Edge CDP."),
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Plan actions without modifying local or remote files.")] = False,
+    delete: Annotated[bool, typer.Option("--delete", help="Prune orphans (pull), remove unexpected remote files (push), or override bulk-delete cap (bisync).")] = False,
+    refresh: Annotated[bool, typer.Option("--refresh", help="Force full remote scan instead of watermark-incremental check.")] = False,
+    glob: Annotated[str | None, typer.Option("--glob", help="Filter relative paths by glob pattern.")] = None,
+    since: Annotated[str | None, typer.Option("--since", help="Filter remote changes since Nd or ISO timestamp.")] = None,
+    quiet: Annotated[bool, typer.Option("--quiet", help="Suppress routine OK output (auto-enabled under DAILY_ACTIVITIES=1).")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", help="Show detailed planned actions.")] = False,
+    format: Annotated[str, typer.Option("--format", help="Output format: text | json | jsonl.")] = "text",
+    config: Annotated[Path | None, typer.Option("--config", help="Optional JSON rules file overriding inline RULES.")] = None,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="Override state/token cache directory.")] = None,
+    cdp: Annotated[str, typer.Option("--cdp", help="Edge CDP base URL.")] = CDP_URL,
+    no_browser: Annotated[bool, typer.Option("--no-browser", help="Fail instead of refreshing token via Edge CDP.")] = False,
 ):
     """Run all configured sync rules smoothly."""
     run_sync(
@@ -1145,12 +1145,12 @@ def sync(
 
 @app.command()
 def status(
-    glob: str | None = typer.Option(None, "--glob"),
-    format: str = typer.Option("text", "--format"),
-    config: Path | None = typer.Option(None, "--config"),
-    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
-    cdp: str = typer.Option(CDP_URL, "--cdp"),
-    no_browser: bool = typer.Option(False, "--no-browser"),
+    glob: Annotated[str | None, typer.Option("--glob")] = None,
+    format: Annotated[str, typer.Option("--format")] = "text",
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir")] = None,
+    cdp: Annotated[str, typer.Option("--cdp")] = CDP_URL,
+    no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
 ):
     """Show pending sync changes without modifying anything."""
     run_sync(
@@ -1162,14 +1162,14 @@ def status(
 
 @app.command()
 def rm(
-    paths: list[Path] = typer.Argument(..., help="Local file or folder path(s) to delete remotely on ChatGPT while retaining locally."),
-    recursive: bool = typer.Option(False, "-r", "--recursive", help="Recursively delete all remote files under a directory path."),
-    permanent: bool = typer.Option(False, "--permanent", help="Bypass 30-day Trash (soft_delete=false)."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be deleted remotely without deleting."),
-    config: Path | None = typer.Option(None, "--config"),
-    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
-    cdp: str = typer.Option(CDP_URL, "--cdp"),
-    no_browser: bool = typer.Option(False, "--no-browser"),
+    paths: Annotated[list[Path], typer.Argument(help="Local file or folder path(s) to delete remotely on ChatGPT while retaining locally.")],
+    recursive: Annotated[bool, typer.Option("-r", "--recursive", help="Recursively delete all remote files under a directory path.")] = False,
+    permanent: Annotated[bool, typer.Option("--permanent", help="Bypass 30-day Trash (soft_delete=false).")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would be deleted remotely without deleting.")] = False,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir")] = None,
+    cdp: Annotated[str, typer.Option("--cdp")] = CDP_URL,
+    no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
 ):
     """Delete file(s) remotely on ChatGPT Space without deleting local copies."""
     cdir = default_cache_dir(cache_dir)
@@ -1240,8 +1240,8 @@ def rm(
 
 @app.command()
 def auth(
-    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
-    cdp: str = typer.Option(CDP_URL, "--cdp"),
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir")] = None,
+    cdp: Annotated[str, typer.Option("--cdp")] = CDP_URL,
 ):
     """Refresh and verify ChatGPT accessToken from Edge CDP."""
     cdir = default_cache_dir(cache_dir)
@@ -1276,15 +1276,15 @@ def resolve_thread_titles(thread_ids: set[str]) -> dict[str, str]:
 
 @app.command("ls")
 def ls_cmd(
-    by_thread: bool = typer.Option(False, "--by-thread", help="Group Space files by originating chat thread."),
-    sort: str = typer.Option("size", "--sort", help="Sort order: size | count | date | name."),
-    limit: int = typer.Option(50, "--limit", "-n", help="Max rows to show (0 for all)."),
-    glob: str | None = typer.Option(None, "--glob", help="Filter relative Space paths by glob pattern."),
-    refresh: bool = typer.Option(False, "--refresh", help="Refresh remote cache before listing."),
-    format: str = typer.Option("text", "--format", help="Output format: text | json | jsonl."),
-    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
-    cdp: str = typer.Option(CDP_URL, "--cdp"),
-    no_browser: bool = typer.Option(False, "--no-browser"),
+    by_thread: Annotated[bool, typer.Option("--by-thread", help="Group Space files by originating chat thread.")] = False,
+    sort: Annotated[str, typer.Option("--sort", help="Sort order: size | count | date | name.")] = "size",
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max rows to show (0 for all).")] = 50,
+    glob: Annotated[str | None, typer.Option("--glob", help="Filter relative Space paths by glob pattern.")] = None,
+    refresh: Annotated[bool, typer.Option("--refresh", help="Refresh remote cache before listing.")] = False,
+    format: Annotated[str, typer.Option("--format", help="Output format: text | json | jsonl.")] = "text",
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir")] = None,
+    cdp: Annotated[str, typer.Option("--cdp")] = CDP_URL,
+    no_browser: Annotated[bool, typer.Option("--no-browser")] = False,
 ):
     """List ChatGPT Space files, optionally grouped by originating chat thread."""
     cdir = default_cache_dir(cache_dir)
