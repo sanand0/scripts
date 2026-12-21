@@ -120,6 +120,27 @@ def test_recovered_caption_dry_run_uses_recorded_time(m, tmp_path, monkeypatch):
     assert not m.QUEUE.exists()
 
 
+def test_teams_exports_in_meetcaptions_dir_match_and_ignore_empty_gmeet_stubs(m, tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    exports = tmp_path / 'Documents/data/anand-chrome-tools/meetcaptions'
+    exports.mkdir(parents=True)
+    stub = exports / 'gmeet-abc-defg-hij-2026-12-21-05-00-00.md'
+    stub.write_text('# Ventura stub\n- **Started**: 2026-12-21T05:00:00.000Z\n<!-- meet-recording: x revision 1 -->\n---\n')
+    teams = exports / 'teams-captions-2026-12-21-05-01-55.md'
+    teams.write_text('# Ventura Pranas Appeal\n- **Started**: 2026-12-21T05:01:55.000Z\n'
+                     '- **Last observed**: 2026-12-21T05:08:00.000Z\n- **Ended**: 2026-12-21T05:08:05.000Z\n'
+                     '\n## Speaker [0:00]\nHello\n')
+    stamp = datetime.fromisoformat('2026-12-21T05:08:05+00:00').timestamp()
+    os.utime(teams, (stamp, stamp))
+    audio = tmp_path / '2026-12-21 Kamatchi Ventura Appeal.opus'
+    audio.touch()
+    os.utime(audio, (stamp, stamp))
+    result = CliRunner().invoke(m.app, ['Ventura', '--dry-run'])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.split('\t')[0] == 'pending'
+    assert result.stdout.split('\t')[2] == str(teams)
+
+
 @pytest.mark.parametrize('query', ['filename-only', 'HEADER-ONLY'])
 @pytest.mark.parametrize('selector', [['IITM'], ['--audio', 'IITM']])
 def test_explicit_caption_searches_all_filenames_and_headers(m, tmp_path, monkeypatch, query, selector):

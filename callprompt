@@ -62,7 +62,7 @@ def captions() -> list[dict]:
     rows = []
     auto = 'Documents/data/anand-chrome-tools/meetcaptions'
     for directory in ('Downloads', 'Documents', auto):
-        for pattern in (('gmeet*.md',) if directory == auto else ('gmeet*.md', 'teams*.md')):
+        for pattern in ('gmeet*.md', 'teams*.md'):
             for path in (Path.home() / directory).glob(pattern):
                 with path.open(encoding='utf-8') as handle:
                     header = ''.join(next(handle, '') for _ in range(12))
@@ -75,7 +75,7 @@ def captions() -> list[dict]:
                 ended = caption_time(header, 'Ended')
                 rows.append({'path': path, 'header': header, 'started': started, 'mtime': mtime,
                              'observed': observed, 'ended': ended,
-                             'automatic': directory == auto or bool(observed)})
+                             'automatic': bool(observed) or '<!-- meet-recording:' in header})
     return rows
 
 

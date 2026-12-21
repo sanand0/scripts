@@ -1,5 +1,9 @@
 # callprompt
 
+## Match Teams captions in meetcaptions folder, 21 Dec 2026
+
+Search `~/Documents/data/anand-chrome-tools/meetcaptions/` for `teams*.md` alongside `gmeet*.md`, and treat files as incomplete stubs only when they contain `<!-- meet-recording:` without `Last observed`.
+
 ## Discover automatic Meet captions, 28 Nov 2026
 
 Search the extension’s default `~/Documents/data/anand-chrome-tools/meetcaptions/` folder alongside the legacy Google Meet and Teams locations. Match recovered transcripts using their recorded timestamps even when the file is written later. Leave ambiguous repeated meetings for `--caption`. Verify discovery and matching with `callprompt --dry-run` without model calls or queue writes.
