@@ -286,6 +286,8 @@ $env:UV_NO_MODIFY_PATH = '1'; powershell -ExecutionPolicy ByPass -NoProfile -c '
 
 uv tool install llm ($llmPlugins | ForEach-Object { '--with'; $_ })
 
+irm https://antigravity.google/cli/install.ps1 | iex  # antigravity CLI
+
 # Apply the Windows shell after the shared tmux config
 @('source-file C:/code/scripts/.tmux.conf', 'set -g default-shell C:/cygwin/bin/fish.exe') |
   Set-Content ~/.psmux.conf -Encoding ascii
