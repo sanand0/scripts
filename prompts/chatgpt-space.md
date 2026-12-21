@@ -1,7 +1,49 @@
 # chatgpt-space
 
+## Fix error, 21 Dec 2026
+
 <!--
-cd ~/code/private-research/chatgpt-spaces
+cd ~/code/scripts
+agy --model gemini-4-hydrogen --effort high
+-->
+
+Fix these error. Understand why it happened and prevent recurrance.
+
+```
+❯ chatgpt-space sync  # yesterday
+Scanning ChatGPT Space (1.22/20.0 GiB)...
+Loaded 3062 remote file(s) (full) across 5 dir(s)
+🟢 Notes        [bisync] ↓0 ↑0 ↻0 ✕0 ⚡0 !0
+🔴 //script.js: download failed (HTTP 415) for libfile_b3f25929f614819197cb842fdfbe5ed6
+🔴 /            [pull  ] ↓1704 ↑0 ↻0 ✕0 ⚡0 !1
+🔴 //script.js: download failed (HTTP 415) for libfile_b3f25929f614819197cb842fdfbe5ed6
+
+❯ chatgpt-space sync  # today
+Scanning ChatGPT Space (1.22/20.0 GiB)...
+Loaded 3061 remote file(s) (full) across 5 dir(s)
+🟢 Notes        [bisync] ↓0 ↑0 ↻0 ✕0 ⚡0 !0
+🔴 //script.js: download failed (HTTP 415) for libfile_b3f25929f614819197cb842fdfbe5ed6
+🔴 __main__.StateDB.upsert_item() got multiple values for keyword argument 'archived_locally'
+```
+
+---
+
+Now I get this error:
+
+❯ chatgpt-space sync
+Scanning ChatGPT Space (1.22/20.0 GiB)...
+🔴 HTTP 422 Unprocessable Entity
+
+---
+
+Clean up unnecessary files, config, code, etc. Commit (including prompts/chatgpt-space.md) and push.
+
+<!-- agy --conversation=571cd326-afcd-42ee-b25d-44b696035f97 -->
+
+## Fix error, 20 Dec 2026
+
+<!--
+cd ~/code/scripts
 agy --model gemini-4-hydrogen --effort high
 -->
 

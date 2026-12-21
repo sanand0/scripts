@@ -38,6 +38,7 @@ import mimetypes
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 import sqlite3
@@ -88,6 +89,10 @@ class SyncError(RuntimeError):
 
 class AuthError(SyncError):
     """Missing/expired ChatGPT auth; not transient."""
+
+
+class UnsupportedMediaError(SyncError):
+    """Remote file cannot be downloaded (HTTP 415 Unsupported Media Type)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -179,6 +184,10 @@ def save_remote_cache(cache_dir: Path, root_id: str, dir_map: dict[str, str], fi
 def norm_remote(path: str) -> str:
     cleaned = "/".join(p for p in path.strip().split("/") if p and p != ".")
     return cleaned or "/"
+
+
+def display_path(rule_name: str, rel: str) -> str:
+    return f"/{rel}" if rule_name == "/" else f"{rule_name}/{rel}"
 
 
 def sanitize_segment(seg: str) -> str:
@@ -372,6 +381,13 @@ class StateDB:
                 PRIMARY KEY (rule, rel_local)
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_items_remote ON items(rule, rel_remote);
+            CREATE TABLE IF NOT EXISTS unreadable (
+                libfile_id TEXT PRIMARY KEY,
+                remote_updated_at TEXT,
+                status_code INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
             """
         )
 
@@ -409,6 +425,17 @@ class StateDB:
         self.conn.execute("DELETE FROM items WHERE rule=? AND rel_local=?", (rule, rel_local))
         self.conn.commit()
 
+    def is_unreadable(self, libfile_id: str, remote_updated_at: str | None) -> bool:
+        row = self.conn.execute("SELECT remote_updated_at FROM unreadable WHERE libfile_id=?", (libfile_id,)).fetchone()
+        return bool(row and (row["remote_updated_at"] or "") == (remote_updated_at or ""))
+
+    def mark_unreadable(self, libfile_id: str, remote_updated_at: str | None, status_code: int, reason: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO unreadable(libfile_id, remote_updated_at, status_code, reason, recorded_at) VALUES(?, ?, ?, ?, ?)",
+            (libfile_id, remote_updated_at or "", status_code, reason, now_iso()),
+        )
+        self.conn.commit()
+
     def save_base(self, sha: str, data: bytes) -> None:
         if len(data) <= MAX_TEXT_BASE_BYTES and b"\x00" not in data:
             p = self.bases_dir / sha
@@ -435,7 +462,22 @@ def _is_web_api(url: str) -> bool:
 
 def format_error(exc: Exception) -> str:
     if isinstance(exc, httpx.HTTPStatusError):
-        return f"HTTP {exc.response.status_code} {exc.response.reason_phrase}"
+        path = exc.request.url.path if exc.request else ""
+        detail = ""
+        try:
+            d = exc.response.json().get("detail")
+            if isinstance(d, list) and d:
+                detail = str(d[0].get("msg") or d[0])
+            elif d:
+                detail = str(d)
+        except Exception:
+            detail = exc.response.text.strip()[:160]
+        parts = [f"HTTP {exc.response.status_code} {exc.response.reason_phrase}".strip()]
+        if path:
+            parts.append(path)
+        if detail:
+            parts.append(detail)
+        return " — ".join(parts)
     return str(exc)
 
 
@@ -573,10 +615,21 @@ class SpaceClient:
             if stop or not cur:
                 return out, complete
 
-    def list_trashed_ids(self, *, limit: int = 100) -> set[str]:
-        r = self.req("POST", "/files/library/trash", json={"limit": limit, "include_files": True})
-        r.raise_for_status()
-        return {x["node"]["id"] for x in r.json().get("items", []) if x.get("node", {}).get("id")}
+    def list_trashed_ids(self, *, limit: int = 50) -> set[str]:
+        out: set[str] = set()
+        cur: str | None = None
+        page_limit = max(1, min(limit, 50))
+        while True:
+            body: dict[str, Any] = {"limit": page_limit, "include_files": True}
+            if cur:
+                body["cursor"] = cur
+            r = self.req("POST", "/files/library/trash", json=body)
+            r.raise_for_status()
+            d = r.json()
+            out.update(x["node"]["id"] for x in d.get("items", []) if x.get("node", {}).get("id"))
+            cur = d.get("cursor")
+            if not cur:
+                return out
 
     def download_bytes(self, libfile_id: str) -> tuple[bytes, str | None]:
         err_status: int | None = None
@@ -613,6 +666,8 @@ class SpaceClient:
                 err_status = r3.status_code
         elif err_status is None:
             err_status = r_ct.status_code
+        if err_status == 415:
+            raise UnsupportedMediaError(f"download failed (HTTP 415) for {libfile_id}")
         raise SyncError(f"download failed (HTTP {err_status}) for {libfile_id}")
 
     def _put_blob(self, upload_url: str, data: bytes, mime: str, strategy: dict[str, Any] | None) -> None:
@@ -789,6 +844,9 @@ def plan_rule(
         if rem.get("state") == "failed":
             actions.append(Action(rule.name, rule.mode, "skip", rel_rem, rel_loc, "remote_failed_state", rem["id"], rem, rule.local / rel_loc))
             continue
+        if db.is_unreadable(rem["id"], rem.get("updated_at")):
+            actions.append(Action(rule.name, rule.mode, "skip", rel_rem, rel_loc, "remote_unsupported_media", rem["id"], rem, rule.local / rel_loc))
+            continue
         lp = rule.local / rel_loc
         row = by_remote.get(rel_rem) or by_local.get(rel_loc)
         loc_exists = rel_loc in local_map
@@ -919,11 +977,11 @@ def execute_action(a: Action, rule: Rule, client: SpaceClient, db: StateDB, dir_
         if a.reason == "archived_locally":
             row = db.find_by_local(rule.name, a.rel_local)
             if row:
-                db.upsert_item(**dict(row), archived_locally=1, last_synced_at=now_iso())
+                db.upsert_item(**(dict(row) | {"archived_locally": 1, "last_synced_at": now_iso()}))
         return "skip"
 
     if a.kind == "error":
-        raise SyncError(f"{rule.name}/{a.rel_remote}: {a.reason}")
+        raise SyncError(f"{display_path(rule.name, a.rel_remote)}: {a.reason}")
 
     if a.kind == "download":
         data, _ = client.download_bytes(a.libfile_id)  # type: ignore[arg-type]
@@ -1111,10 +1169,11 @@ def run_sync(
                             allow_delete=delete, glob=glob, since_iso=since_iso,
                         )
                         counts = {k: 0 for k in ("download", "upload", "overwrite", "delete_remote", "delete_local", "conflict", "merged", "skip", "error")}
+                        rule_warns = 0
                         non_skips = [a for a in planned if a.kind != "skip"]
                         for idx, a in enumerate(planned, 1):
                             if a.kind == "error":
-                                rule_errors.append(f"{rule.name}/{a.rel_remote}: {a.reason}")
+                                rule_errors.append(f"{display_path(rule.name, a.rel_remote)}: {a.reason}")
                                 counts["error"] += 1
                                 if fmt == "jsonl":
                                     print(json.dumps({"rule": rule.name, "kind": "error", "path": a.rel_local, "reason": a.reason}))
@@ -1127,7 +1186,7 @@ def run_sync(
                                     print(json.dumps({"rule": rule.name, "kind": a.kind, "path": a.rel_local, "reason": a.reason, "dry_run": True}))
                                 continue
                             if apply and not dry_run and a.kind != "skip":
-                                progress(idx, len(planned), f"{a.kind} {rule.name}/{a.rel_local}", quiet=quiet)
+                                progress(idx, len(planned), f"{a.kind} {display_path(rule.name, a.rel_local)}", quiet=quiet)
                             try:
                                 try:
                                     res = execute_action(a, rule, client, db, dir_map)
@@ -1143,13 +1202,36 @@ def run_sync(
                             except AuthError:
                                 clear_progress(quiet=quiet)
                                 raise
+                            except UnsupportedMediaError as exc:
+                                if a.kind != "download" or not a.libfile_id:
+                                    clear_progress(quiet=quiet)
+                                    msg = format_error(exc)
+                                    rule_errors.append(f"{display_path(rule.name, a.rel_local)}: {msg}")
+                                    counts["error"] += 1
+                                    if fmt == "text":
+                                        log(f"{display_path(rule.name, a.rel_local)}: {msg}", "fail")
+                                    elif fmt == "jsonl":
+                                        print(json.dumps({"rule": rule.name, "kind": "error", "path": a.rel_local, "reason": msg}))
+                                    continue
+                                clear_progress(quiet=quiet)
+                                db.mark_unreadable(a.libfile_id, (a.remote_item or {}).get("updated_at"), 415, format_error(exc))
+                                counts["skip"] += 1
+                                rule_warns += 1
+                                msg = f"{display_path(rule.name, a.rel_local)}: skipped (HTTP 415 Unsupported Media Type; to delete remotely: chatgpt-space rm {shlex.quote(str(a.local_path))})"
+                                if fmt == "text":
+                                    log(msg, "warn")
+                                elif fmt == "jsonl":
+                                    print(json.dumps({"rule": rule.name, "kind": "skip", "path": a.rel_local, "reason": "remote_unsupported_media"}))
+                                elif fmt == "json":
+                                    warnings.append(msg)
+                                continue
                             except (SyncError, httpx.HTTPStatusError, OSError) as exc:
                                 clear_progress(quiet=quiet)
                                 msg = format_error(exc)
-                                rule_errors.append(f"{rule.name}/{a.rel_local}: {msg}")
+                                rule_errors.append(f"{display_path(rule.name, a.rel_local)}: {msg}")
                                 counts["error"] += 1
                                 if fmt == "text":
-                                    log(f"{rule.name}/{a.rel_local}: {msg}", "fail")
+                                    log(f"{display_path(rule.name, a.rel_local)}: {msg}", "fail")
                                 elif fmt == "jsonl":
                                     print(json.dumps({"rule": rule.name, "kind": "error", "path": a.rel_local, "reason": msg}))
                                 continue
@@ -1157,7 +1239,7 @@ def run_sync(
                                 counts["merged"] += 1
                             elif res.startswith("conflict:conflict"):
                                 counts["conflict"] += 1
-                                warnings.append(f"conflict kept both for {rule.name}/{a.rel_local}")
+                                warnings.append(f"conflict kept both for {display_path(rule.name, a.rel_local)}")
                             else:
                                 counts[a.kind] += 1
                             if fmt == "jsonl" and a.kind != "skip":
@@ -1172,7 +1254,7 @@ def run_sync(
                                 f"↻{counts['overwrite']+counts['merged']} ✕{counts['delete_remote']+counts['delete_local']} "
                                 f"⚡{counts['conflict']} !{counts['error']}"
                             )
-                            lvl = "fail" if counts["error"] else "warn" if counts["conflict"] else "ok"
+                            lvl = "fail" if counts["error"] else "warn" if (counts["conflict"] or rule_warns) else "ok"
                             if not (quiet and lvl == "ok" and sum(counts.values()) == counts["skip"]):
                                 log(summary, lvl, quiet=quiet)
 
@@ -1325,7 +1407,7 @@ def rm(
                 log(f"{p} is inside bisync rule '{rule.name}'; next bisync will delete local copy unless moved", "warn")
             for loc_rel, rem_rel, lib_id, loc_path in targets:
                 if dry_run:
-                    log(f"[dry-run] delete remote {lib_id} ({rule.name}/{rem_rel}); keeping local {loc_path}", "ok")
+                    log(f"[dry-run] delete remote {lib_id} ({display_path(rule.name, rem_rel)}); keeping local {loc_path}", "ok")
                     continue
                 client.delete_file(lib_id, soft=not permanent)
                 db.upsert_item(
