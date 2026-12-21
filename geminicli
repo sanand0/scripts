@@ -1,0 +1,2203 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14"
+# dependencies = ["playwright>=1.52", "typer>=0.12"]
+# ///
+"""Send a prompt to Gemini in your CDP browser or back up local Gemini captures.
+
+Examples:
+  geminicli --dry-run --model Neon "Summarize this"
+  geminicli --inspect --format json | jaq .
+  geminicli --file report.pdf --save ./answer.md "Analyze this"
+  cat prompt.md | geminicli --no-submit
+  geminicli backup --dry-run -v --format jsonl | jaq .
+  geminicli open "SVD" | moor
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
+import fcntl
+import hashlib
+from html import escape, unescape
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import NamedTemporaryFile
+import time
+from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+import typer
+
+from conversation_backup_cache import cache_version, cached_file, file_stamp, load_cache
+
+app = typer.Typer(add_completion=False, help=__doc__)
+backup_app = typer.Typer(add_completion=False)
+
+URL = "https://gemini.google.com"
+CDP_URL = "http://localhost:9222"
+RAW_DIR = Path.home() / "Documents/data/anand-chrome-tools/gemini-raw"
+MARKDOWN_DIR = Path.home() / "Documents/gemini"
+CACHE_DIR = Path.home() / ".cache/sanand-scripts/geminicli"
+CONV_ID_RE = re.compile(r"^c_[0-9a-f]{8,32}$", re.I)
+RESP_ID_RE = re.compile(r"^r_[0-9a-f]{8,32}$", re.I)
+LINK_RE = re.compile(r"https://gemini\.google\.com/(?:u/\d+/)?app/([0-9a-f]{8,32})", re.I)
+HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_TS_MS = 253402300800000
+
+PROMPT_SELECTORS = [
+    'div[role="textbox"][aria-label*="Gemini"]',
+    'div.ql-editor[contenteditable="true"]',
+    '[contenteditable="true"][role="textbox"]',
+    'textarea[aria-label*="Gemini"]',
+]
+SEND_SELECTORS = [
+    'button[aria-label="Send message"]',
+    "button.send-button",
+    'button[aria-label*="Send"]',
+]
+MODE_BUTTON_SELECTORS = [
+    '[data-test-id="bard-mode-menu-button"]',
+    'button[aria-label*="mode picker" i]',
+    "button.input-area-switch",
+]
+TOOLS_BUTTON_SELECTORS = [
+    'button[aria-label*="Upload and tools" i]',
+    'button[aria-label*="Upload & tools" i]',
+]
+
+
+def eprint(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def clean_label(value: str) -> str:
+    return " ".join(value.split()).strip()
+
+
+def checksum(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def stamp(ms: int | float) -> str:
+    return datetime.fromtimestamp(ms / 1000, UTC).isoformat().replace("+00:00", "Z")
+
+
+def updated_milliseconds(value: str) -> float:
+    try:
+        date = datetime.fromisoformat(value)
+        return round(date.timestamp() * 1000) if date.tzinfo else 0
+    except ValueError:
+        try:
+            return round(datetime.strptime(value, "%b %d, %Y, %I:%M %p").timestamp() * 1000)
+        except ValueError:
+            return 0
+
+
+def version(value: str) -> float:
+    try:
+        date = datetime.fromisoformat(value)
+        return date.timestamp() * 1000 if date.tzinfo else 0
+    except ValueError:
+        try:
+            return (datetime.strptime(value, "%b %d, %Y, %I:%M %p").timestamp() + 60) * 1000
+        except ValueError:
+            return 0
+
+
+def sync_mtime(path: Path, updated_ms: int | float, dry_run: bool) -> bool:
+    expected_ns = round(updated_ms * 1_000_000)
+    stat = path.stat()
+    if stat.st_mtime_ns == expected_ns:
+        return False
+    if not dry_run:
+        os.utime(path, ns=(stat.st_atime_ns, expected_ns))
+    return True
+
+
+def atomic(path: Path, data: bytes, *, replace: bool = True) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, prefix=".geminicli-", delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            if replace:
+                tmp.replace(path)
+            else:
+                os.link(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def lock_archive(output: Path):
+    fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def read_json(data: bytes) -> Any:
+    return json.loads(data)
+
+
+def read_object(data: bytes) -> dict:
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object")
+    return value
+
+
+def gemini_chat_url(cid: str, auth_user: str | None = None) -> str:
+    slug = cid.removeprefix("c_")
+    prefix = f"/u/{auth_user}" if auth_user and auth_user != "0" else ""
+    return f"{URL}{prefix}/app/{slug}"
+
+
+def gemini_app_url(account: str | None = None, raw_dir: Path = RAW_DIR) -> str:
+    """Resolve account index or email to a Gemini app URL."""
+    if not account:
+        return f"{URL}/app"
+    if account.isdigit():
+        return f"{URL}/app" if account == "0" else f"{URL}/u/{account}/app"
+    accounts_path = raw_dir / "accounts.json"
+    if accounts_path.is_file():
+        try:
+            accounts = read_object(accounts_path.read_bytes()).get("accounts") or {}
+            wanted = account.casefold()
+            matches = [
+                info for key, info in accounts.items()
+                if isinstance(info, dict) and (key.casefold() == wanted or wanted in key.casefold() or wanted in str(info.get("name", "")).casefold())
+            ]
+            exact = [m for m in matches if str(m.get("email", "")).casefold() == wanted or str(m.get("id", "")).casefold() == wanted]
+            picked = (exact or matches)
+            if len(picked) == 1:
+                auth_user = str(picked[0].get("authUser") or "0")
+                return f"{URL}/app" if auth_user == "0" else f"{URL}/u/{auth_user}/app"
+            if len(picked) > 1:
+                names = ", ".join(str(m.get("id") or m.get("email")) for m in picked)
+                raise ValueError(f"Account {account!r} is ambiguous: {names}")
+        except (OSError, ValueError) as exc:
+            if "ambiguous" in str(exc):
+                raise
+    raise ValueError(f"Unknown Gemini account {account!r}; pass an index like 0 or 1, or a known email.")
+
+
+def parse_ts(pair: Any) -> int | None:
+    if isinstance(pair, list) and pair and isinstance(pair[0], (int, float)) and math.isfinite(pair[0]):
+        sec = pair[0]
+        nsec = pair[1] if len(pair) > 1 and isinstance(pair[1], (int, float)) and math.isfinite(pair[1]) else 0
+        return int(sec * 1000 + nsec // 1_000_000)
+    return None
+
+
+def verify_info(info: dict, cid: str) -> None:
+    when = info.get("updateTime")
+    path = info.get("path") or ""
+    if (
+        info.get("format") != 1
+        or info.get("id", cid) != cid
+        or not CONV_ID_RE.fullmatch(cid)
+        or not re.fullmatch(r"(?:/u/\d+)?/_/BardChatUi/data/batchexecute", path)
+        or not HASH_RE.fullmatch(info.get("hash") or "")
+        or info.get("coverage") not in {"branch", "tree", "partial"}
+        or (when is not None and (type(when) not in (int, float) or not math.isfinite(when) or not 0 < when < MAX_TS_MS))
+    ):
+        raise ValueError("Invalid Gemini capture metadata or conversation identity")
+
+
+def parse_turns(value: Any, cid: str) -> tuple[dict[str, dict], bool, str | None]:
+    """Validate native hNvQHb turn array and return (turns_by_id, incomplete_draft, next_cursor)."""
+    if not isinstance(value, list) or not value or not isinstance(value[0], list) or not value[0]:
+        raise ValueError("Expected non-empty Gemini turn array")
+    turns: dict[str, dict] = {}
+    incomplete_draft = False
+    for raw_turn in value[0]:
+        if not isinstance(raw_turn, list) or not raw_turn or not isinstance(raw_turn[0], list) or len(raw_turn[0]) < 2:
+            raise ValueError("Invalid Gemini turn header")
+        turn_cid, resp_id = raw_turn[0][0], raw_turn[0][1]
+        if turn_cid != cid or not isinstance(resp_id, str) or not RESP_ID_RE.fullmatch(resp_id):
+            raise ValueError("Native conversation identity does not match capture metadata")
+        parent_info = raw_turn[1] if len(raw_turn) > 1 else None
+        parent = parent_info[1] if isinstance(parent_info, list) and len(parent_info) > 1 and isinstance(parent_info[1], str) and RESP_ID_RE.fullmatch(parent_info[1]) else None
+        t3 = raw_turn[3] if len(raw_turn) > 3 and isinstance(raw_turn[3], list) else []
+        drafts = t3[0] if t3 and isinstance(t3[0], list) else []
+        if not drafts:
+            incomplete_draft = True
+        ts = parse_ts(raw_turn[4] if len(raw_turn) > 4 else None)
+        turns[resp_id] = {"id": resp_id, "parent": parent, "raw": raw_turn, "timestamp": ts}
+    next_cursor = value[1] if len(value) > 1 and isinstance(value[1], str) and value[1] else None
+    return turns, incomplete_draft, next_cursor
+
+
+def ordered_chain(turns: dict[str, dict]) -> list[dict]:
+    """Return chronological root->leaf chain if complete and unambiguous, else []."""
+    if not turns:
+        return []
+    parents_used = {t["parent"] for t in turns.values() if t["parent"] is not None}
+    if not all(t["parent"] is None or t["parent"] in turns for t in turns.values()):
+        return []
+    roots = [tid for tid, t in turns.items() if t["parent"] is None]
+    leaves = [tid for tid in turns if tid not in parents_used]
+    if len(roots) != 1 or len(leaves) != 1:
+        return []
+    chain = []
+    seen = set()
+    cur: str | None = leaves[0]
+    while cur is not None:
+        if cur in seen or cur not in turns:
+            return []
+        seen.add(cur)
+        chain.append(turns[cur])
+        cur = turns[cur]["parent"]
+    if len(chain) != len(turns):
+        return []
+    return list(reversed(chain))
+
+
+def snapshot(path: Path, info: dict, cid: str) -> tuple[dict[str, dict], list[dict], bool, str | None]:
+    data = path.read_bytes()
+    if checksum(data) != info["hash"]:
+        raise ValueError("Snapshot hash does not match its capture metadata")
+    value = read_json(data)
+    turns, incomplete_draft, next_cursor = parse_turns(value, cid)
+    timestamps = [t["timestamp"] for t in turns.values() if t["timestamp"] is not None]
+    max_time = max(timestamps, default=None)
+    if max_time is not None and info.get("updateTime") is not None and abs(max_time - info["updateTime"]) >= 1:
+        raise ValueError("Native update time does not match its capture metadata")
+    if info["coverage"] == "partial" or incomplete_draft or next_cursor or (info.get("request") or {}).get("hasCursor") or not info.get("updateTime"):
+        return turns, [], incomplete_draft, next_cursor
+    return turns, ordered_chain(turns), incomplete_draft, next_cursor
+
+
+# ---------- Screen-reader friendly widget & Markdown rendering ----------
+
+def fence(value: object, language: str = "") -> str:
+    text = value.rstrip("\n") if isinstance(value, str) else json.dumps(value, indent=2, ensure_ascii=False)
+    ticks = "`" * max(3, max((len(m[0]) + 1 for m in re.finditer(r"`+", text)), default=0))
+    return f"{ticks}{language}\n{text}\n{ticks}"
+
+
+def details(label: str, body: str) -> str:
+    clean = escape(" ".join(label.split()))
+    return f"<details>\n<summary>{clean}</summary>\n\n{body.strip()}\n\n</details>"
+
+
+def parse_attrs(attr_str: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for m in re.finditer(r'(\w+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attr_str):
+        attrs[m.group(1)] = unescape(m.group(2) if m.group(2) is not None else m.group(3))
+    return attrs
+
+
+def safe_url(url: Any) -> str:
+    if isinstance(url, str) and re.fullmatch(r"https?://[^\s<>]+", url.strip()):
+        return url.strip()
+    return ""
+
+
+def _split_code_segments(text: str) -> list[tuple[bool, str]]:
+    """Split text into (is_code, segment) so XML/widget rewrites never touch fenced or inline code."""
+    pattern = re.compile(r"(```[^\n]*\n.*?\n```|`[^`\n]+`)", re.S)
+    out: list[tuple[bool, str]] = []
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() > pos:
+            out.append((False, text[pos:m.start()]))
+        out.append((True, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        out.append((False, text[pos:]))
+    return out
+
+
+def _extract_widgets(d: list) -> dict[str, Any]:
+    """Collect structured widget metadata from a Gemini response draft."""
+    d12 = d[12] if len(d) > 12 else None
+    d12_dict = d12[0] if isinstance(d12, list) and d12 and isinstance(d12[0], dict) else {}
+    d12_list = d12 if isinstance(d12, list) else []
+    d13 = d[13] if len(d) > 13 and isinstance(d[13], dict) else {}
+
+    def slot(idx: int) -> Any:
+        if idx < len(d12_list) and d12_list[idx] is not None:
+            return d12_list[idx]
+        return d12_dict.get(str(idx))
+
+    # Generated / code-generated images, video, GIF, music
+    images: list[dict[str, str]] = []
+    for key in (7, 8, 59):
+        val = slot(key)
+        if not isinstance(val, list):
+            continue
+        for item in _walk_lists(val):
+            # Pattern: [null, 1, "filename.png", "https://lh3...", ...]
+            if len(item) >= 4 and item[0] is None and isinstance(item[1], int) and isinstance(item[2], str) and item[2]:
+                url = safe_url(item[3]) if isinstance(item[3], str) else ""
+                images.append({"name": item[2], "url": url})
+            elif len(item) >= 2 and isinstance(item[0], str) and "googleusercontent.com/" in item[0]:
+                # Keep placeholder token if paired later
+                pass
+
+    # Map placeholder URLs -> metadata
+    guc_map: dict[str, Any] = {}
+
+    # Canvas / Immersive / Deep Research / Embedded items in d[30] and d[41]
+    immersives: dict[str, dict[str, str]] = {}
+    widgets_html: dict[str, str] = {}
+    for entry in (d[41] if len(d) > 41 and isinstance(d[41], list) else []):
+        if isinstance(entry, list) and len(entry) >= 5 and isinstance(entry[0], str) and isinstance(entry[4], str):
+            widgets_html[entry[0]] = entry[4]
+
+    for entry in (d[30] if len(d) > 30 and isinstance(d[30], list) else []):
+        if not isinstance(entry, list) or not entry:
+            continue
+        iid = str(entry[0] or "")
+        title = str(entry[2] or "").strip() if len(entry) > 2 and entry[2] else ""
+        body = str(entry[4] or "") if len(entry) > 4 and isinstance(entry[4], str) else ""
+        if body.startswith("http://googleusercontent.com/") or title.startswith("http://googleusercontent.com/"):
+            if body.startswith("http://googleusercontent.com/"):
+                guc_map.setdefault(body.strip(), entry)
+            continue
+        elif body.startswith("[Image"):
+            # Web/stock image in d[30]
+            img_info = _extract_first_image_meta(entry[5] if len(entry) > 5 else None, fallback_alt=body.strip("[]"))
+            guc_map.setdefault(iid, img_info)
+        elif title or body:
+            immersives[iid] = {"id": iid, "title": title or iid, "body": body}
+
+    # d[12][0]['57'] / d[12][56] links immersive_entry_chip/N -> immersive id & title
+    for chip_slot in (slot(57), slot(56)):
+        if isinstance(chip_slot, list):
+            for chip in chip_slot:
+                if isinstance(chip, list) and len(chip) >= 4 and isinstance(chip[0], list) and chip[0]:
+                    url_token = str(chip[0][0])
+                    imm_id = str(chip[1] or "")
+                    imm_title = str(chip[3] or "").strip()
+                    guc_map[url_token] = {"kind": "immersive", "id": imm_id, "title": imm_title}
+
+    # Music d[12][0]['87']
+    music_list: list[dict[str, Any]] = []
+    music_raw = slot(87)
+    if isinstance(music_raw, list) and len(music_raw) >= 3:
+        m_file = ""
+        if isinstance(music_raw[0], list) and len(music_raw[0]) > 1 and isinstance(music_raw[0][1], list) and len(music_raw[0][1]) > 2:
+            m_file = str(music_raw[0][1][2] or "")
+        m_meta = music_raw[2] if isinstance(music_raw[2], list) else []
+        m_title = str(m_meta[0] or "").strip() if len(m_meta) > 0 else ""
+        m_genre = str(m_meta[4] or "").strip() if len(m_meta) > 4 and m_meta[4] else ""
+        m_moods = [str(x) for x in (m_meta[5] if len(m_meta) > 5 and isinstance(m_meta[5], list) else []) if isinstance(x, str)]
+        m_lyrics = ""
+        if len(music_raw) > 3 and isinstance(music_raw[3], list) and len(music_raw[3]) > 2 and isinstance(music_raw[3][2], str):
+            m_lyrics = music_raw[3][2].strip()
+        m_token = ""
+        if len(music_raw) > 6 and isinstance(music_raw[6], list) and music_raw[6]:
+            m_token = str(music_raw[6][0] or "")
+        info = {"kind": "music", "title": m_title or m_file or "Generated music", "file": m_file,
+                "genre": m_genre, "moods": m_moods, "lyrics": m_lyrics, "token": m_token}
+        music_list.append(info)
+        if m_token:
+            guc_map[m_token] = info
+
+    # Video / Animated GIF d[12][0]['60']
+    videos: list[dict[str, str]] = []
+    v_raw = slot(60)
+    if isinstance(v_raw, list):
+        for group in v_raw:
+            for item in (group if isinstance(group, list) else []):
+                if not isinstance(item, list):
+                    continue
+                v_file = ""
+                if len(item) > 0 and isinstance(item[0], list) and item[0] and isinstance(item[0][0], list) and len(item[0][0]) > 2:
+                    v_file = str(item[0][0][2] or "")
+                if not v_file and len(item) > 9 and isinstance(item[9], list) and item[9] and isinstance(item[9][0], list) and len(item[9][0]) > 2:
+                    v_file = str(item[9][0][2] or "")
+                v_prompt = str(item[1][0] or "").strip() if len(item) > 1 and isinstance(item[1], list) and item[1] and isinstance(item[1][0], str) else ""
+                v_token = str(item[2][0] or "") if len(item) > 2 and isinstance(item[2], list) and item[2] else ""
+                v_info = {"kind": "video", "file": v_file, "prompt": v_prompt, "token": v_token}
+                videos.append(v_info)
+                if v_token:
+                    guc_map[v_token] = v_info
+
+    # Maps & Places: d[12][0]['81'], d[12][0]['4'], d[12][3], d[13]['31']
+    places_by_token: dict[str, dict[str, str]] = {}
+    places_list: list[dict[str, str]] = []
+    seen_place_ids: set[str] = set()
+    loc_refs = slot(81)
+    if isinstance(loc_refs, list):
+        for ref in loc_refs:
+            if not isinstance(ref, list) or len(ref) < 6:
+                continue
+            tokens = ref[1] if isinstance(ref[1], list) else []
+            name = str(ref[3] or "").strip()
+            p_info = _parse_place_record(ref[5], fallback_name=name)
+            for tok in tokens:
+                if isinstance(tok, str):
+                    places_by_token[tok] = p_info
+            pid = p_info.get("place_id") or p_info.get("name")
+            if pid and pid not in seen_place_ids:
+                seen_place_ids.add(pid)
+                places_list.append(p_info)
+    for raw_places in (slot(4), slot(3), d13.get("31")):
+        if not isinstance(raw_places, list):
+            continue
+        for item in _walk_lists(raw_places):
+            if len(item) >= 2 and isinstance(item[0], str) and re.fullmatch(r"places/[A-Za-z0-9_-]+", item[0]):
+                p_info = _parse_place_record([None, None, None, item])
+                pid = p_info.get("place_id")
+                if pid and pid not in seen_place_ids and p_info.get("name"):
+                    seen_place_ids.add(pid)
+                    places_list.append(p_info)
+
+    # YouTube d[12][4]
+    youtubes: list[dict[str, str]] = []
+    yt_raw = slot(4)
+    if isinstance(yt_raw, list):
+        for group in yt_raw:
+            if not isinstance(group, list) or not group:
+                continue
+            head = group[0] if isinstance(group[0], list) else []
+            tok = str(head[0]) if head and isinstance(head[0], str) and "youtube_content" in head[0] else ""
+            if not tok:
+                continue
+            vids = []
+            for v in _walk_lists(group[4] if len(group) > 4 else []):
+                if len(v) >= 4 and isinstance(v[0], str) and isinstance(v[2], str) and "youtube.com" in v[2]:
+                    vids.append({
+                        "title": v[0],
+                        "url": safe_url(v[2]),
+                        "channel": str(v[3] or "") if len(v) > 3 else "",
+                        "duration": _iso_duration(str(v[9])) if len(v) > 9 and isinstance(v[9], str) else "",
+                        "published": str(v[10] or "") if len(v) > 10 and v[10] else "",
+                    })
+            if vids:
+                guc_map[tok] = {"kind": "youtube", "videos": vids}
+                youtubes.extend(vids)
+
+    # Shopping d[12][15]
+    products: list[dict[str, str]] = []
+    products_by_id: dict[str, dict[str, str]] = {}
+    shop_raw = slot(15)
+    if isinstance(shop_raw, list):
+        for group in shop_raw:
+            if not isinstance(group, list) or len(group) < 4:
+                continue
+            for prod in (group[3] if isinstance(group[3], list) else []):
+                if isinstance(prod, list) and len(prod) > 13:
+                    title = str(prod[10] or "").strip() if len(prod) > 10 and prod[10] else ""
+                    url = safe_url(prod[12]) if len(prod) > 12 else ""
+                    price = str(prod[13] or "").replace("\xa0", " ").strip() if len(prod) > 13 and prod[13] else ""
+                    rating = str(prod[16] or "") if len(prod) > 16 and prod[16] else ""
+                    merchant = str(prod[27] or "") if len(prod) > 27 and prod[27] else ""
+                    eid = str(prod[19] or "") if len(prod) > 19 and prod[19] else ""
+                    if title:
+                        info = {"title": title, "url": url, "price": price, "rating": rating, "merchant": merchant, "id": eid}
+                        products.append(info)
+                        if eid:
+                            products_by_id[eid] = info
+
+    # Hotels d[12][17]
+    hotels: list[dict[str, str]] = []
+    hotel_raw = slot(17)
+    if isinstance(hotel_raw, list):
+        for group in hotel_raw:
+            if not isinstance(group, list):
+                continue
+            for h in group:
+                if isinstance(h, list) and len(h) >= 8 and isinstance(h[0], str):
+                    hotels.append({
+                        "name": h[0],
+                        "rating": str(h[2]) if h[2] is not None else "",
+                        "reviews": str(h[3]) if h[3] is not None else "",
+                        "category": str(h[4] or ""),
+                        "summary": str(h[5] or ""),
+                        "url": safe_url(h[6]),
+                        "price": str(h[7] or ""),
+                    })
+
+    # Cards d[12][27] (e.g. Google Weather)
+    cards: dict[str, list[str]] = {}
+    card_raw = slot(27)
+    if isinstance(card_raw, list):
+        for item in _walk_lists(card_raw):
+            if len(item) >= 4 and isinstance(item[0], str) and "card_content" in item[0] and isinstance(item[3], str):
+                formatted = _format_card_json(item[3])
+                if formatted:
+                    cards[item[0]] = formatted
+
+    # Action cards d[12][34]
+    action_cards: dict[str, str] = {}
+    ac_raw = slot(34)
+    if isinstance(ac_raw, list):
+        for item in ac_raw:
+            if isinstance(item, list) and len(item) >= 2 and isinstance(item[0], list) and item[0] and isinstance(item[1], dict):
+                tok = str(item[0][0])
+                payload = item[1].get("154")
+                if isinstance(payload, list) and len(payload) >= 3:
+                    app_name = str(payload[1] or "Tool")
+                    prompt_msg = re.sub(r"\*\*([^*]+)\*\*", r"\1", str(payload[2] or "").strip())
+                    action_cards[tok] = f"> **Tool permission request ({app_name}):** {prompt_msg}"
+
+    # Deep Research plan d[12][55] or d[12][8]['56']
+    research_plan: dict[str, Any] | None = None
+    dr_raw = slot(55) or (d12_list[8].get("56") if len(d12_list) > 8 and isinstance(d12_list[8], dict) else None)
+    if isinstance(dr_raw, list) and len(dr_raw) >= 2 and isinstance(dr_raw[0], str):
+        steps = []
+        for st in (dr_raw[1] if isinstance(dr_raw[1], list) else []):
+            if isinstance(st, list) and len(st) >= 3 and isinstance(st[2], str):
+                steps.append(st[2].strip())
+        if steps:
+            research_plan = {"title": dr_raw[0].strip(), "steps": steps}
+
+    # Memory tool d[12][31][2]
+    memories: dict[str, str] = {}
+    mem_slot = slot(31)
+    if isinstance(mem_slot, list) and len(mem_slot) > 2 and isinstance(mem_slot[2], list):
+        for m_item in mem_slot[2]:
+            if isinstance(m_item, list) and len(m_item) >= 5 and isinstance(m_item[0], list) and m_item[0]:
+                tok = str(m_item[0][0])
+                refs = []
+                for r in (m_item[4] if isinstance(m_item[4], list) else []):
+                    if isinstance(r, list) and len(r) >= 4 and isinstance(r[3], str) and r[3].strip():
+                        refs.append(r[3].strip().splitlines()[0])
+                if refs:
+                    memories[tok] = f"_Recalled past conversation: {'; '.join(dict.fromkeys(refs))}_"
+
+    # Web images d[12][1]
+    web_images: list[dict[str, str]] = []
+    img_raw = slot(1)
+    if isinstance(img_raw, list):
+        for entry in img_raw:
+            if isinstance(entry, list):
+                meta = _extract_first_image_meta(entry)
+                if meta.get("url") or meta.get("title"):
+                    web_images.append(meta)
+
+    # Workspace action confirmations d[12][39] and schedules d[12][0]['93'] / '96'
+    confirmations: list[str] = []
+    conf_raw = slot(39)
+    if isinstance(conf_raw, list):
+        for item in conf_raw:
+            if isinstance(item, list) and item and isinstance(item[0], str) and item[0].strip():
+                confirmations.append(item[0].strip())
+    sched_93, sched_96 = slot(93), slot(96)
+    if isinstance(sched_96, list) and len(sched_96) >= 4 and isinstance(sched_96[1], str):
+        tz = f" ({sched_93[0][3]})" if isinstance(sched_93, list) and sched_93 and isinstance(sched_93[0], list) and len(sched_93[0]) > 3 and isinstance(sched_93[0][3], str) else ""
+        confirmations.append(f"Scheduled action: **{sched_96[1]}** — Status: {sched_96[3]}{tz}")
+
+    # Code-generated files d[12][45] / d[12][58]
+    code_files: list[str] = []
+    for c_slot in (slot(45), slot(58)):
+        if isinstance(c_slot, list):
+            for item in _walk_lists(c_slot):
+                if len(item) >= 3 and item[0] is None and isinstance(item[1], int) and isinstance(item[2], str) and item[2]:
+                    code_files.append(item[2])
+
+    # Sources: web grounding (d[2]) + Workspace / Drive citations
+    sources: dict[str, str] = {}
+    if len(d) > 2 and isinstance(d[2], list) and len(d[2]) > 1 and isinstance(d[2][1], list):
+        for ground in d[2][1]:
+            if not isinstance(ground, list) or len(ground) < 3 or not isinstance(ground[2], list):
+                continue
+            for src in ground[2]:
+                if isinstance(src, list) and src:
+                    url = safe_url(src[0]).split("#:~:text=")[0]
+                    title = str(src[1] or "").strip() if len(src) > 1 and src[1] else ""
+                    if url and url not in sources:
+                        sources[url] = title or url
+    for cite_slot in (slot(12), slot(13), slot(43), slot(44)):
+        if isinstance(cite_slot, list):
+            for item in _walk_lists(cite_slot):
+                if len(item) >= 3 and isinstance(item[1], str) and item[1].startswith("https://drive.google.com/"):
+                    url = safe_url(item[1])
+                    title = str(item[2] or "").strip()
+                    if url and url not in sources:
+                        sources[url] = title or url
+
+    return {
+        "images": images,
+        "guc_map": guc_map,
+        "immersives": immersives,
+        "widgets_html": widgets_html,
+        "music": music_list,
+        "videos": videos,
+        "places_by_token": places_by_token,
+        "places": places_list,
+        "youtubes": youtubes,
+        "products": products,
+        "products_by_id": products_by_id,
+        "hotels": hotels,
+        "cards": cards,
+        "action_cards": action_cards,
+        "research_plan": research_plan,
+        "memories": memories,
+        "web_images": web_images,
+        "confirmations": confirmations,
+        "code_files": list(dict.fromkeys(code_files)),
+        "sources": sources,
+    }
+
+
+def _walk_lists(obj: Any):
+    if isinstance(obj, list):
+        yield obj
+        for child in obj:
+            yield from _walk_lists(child)
+
+
+def _iso_duration(iso: str) -> str:
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso)
+    if not m:
+        return iso
+    h, mins, s = (int(x or 0) for x in m.groups())
+    return f"{h}:{mins:02d}:{s:02d}" if h else f"{mins}:{s:02d}"
+
+
+def _extract_first_image_meta(obj: Any, fallback_alt: str = "") -> dict[str, str]:
+    url, page_url, title, source = "", "", fallback_alt, ""
+    for item in _walk_lists(obj):
+        if not url and len(item) >= 1 and isinstance(item[0], list) and item[0] and isinstance(item[0][0], str) and item[0][0].startswith("http"):
+            url = safe_url(item[0][0])
+            if len(item) > 4 and isinstance(item[4], str) and item[4]:
+                title = title or item[4]
+        if not page_url and len(item) >= 2 and isinstance(item[0], list) and item[0] and isinstance(item[0][0], str) and item[0][0].startswith("http") and isinstance(item[1], str):
+            page_url = safe_url(item[0][0])
+            title = item[1].strip() or title
+            if len(item) > 5 and isinstance(item[5], str) and item[5]:
+                source = item[5].strip()
+    return {"url": url, "page_url": page_url, "title": title, "source": source}
+
+
+def _parse_place_record(obj: Any, fallback_name: str = "") -> dict[str, str]:
+    place_id, address, phone, maps_url, web_url, rating = "", "", "", "", "", ""
+    for item in _walk_lists(obj):
+        if len(item) >= 15 and isinstance(item[0], str) and re.fullmatch(r"places/[A-Za-z0-9_-]+", item[0]):
+            place_id = item[0]
+            phone = str(item[7] or item[6] or "") if len(item) > 7 else ""
+            address = str(item[8] or "") if len(item) > 8 else ""
+            rating = str(item[13]) if len(item) > 13 and isinstance(item[13], (int, float)) else ""
+            maps_url = safe_url(item[14]) if len(item) > 14 else ""
+            web_url = safe_url(item[15]) if len(item) > 15 else ""
+            break
+    if not maps_url:
+        for item in _walk_lists(obj):
+            if len(item) >= 2 and isinstance(item[1], str) and "google.com/maps/place" in item[1]:
+                maps_url = safe_url(item[1])
+                break
+    return {"name": fallback_name, "place_id": place_id, "address": address, "phone": phone,
+            "rating": rating, "url": maps_url or web_url, "website": web_url}
+
+
+def _format_card_json(raw_json: str) -> list[str]:
+    lines: list[str] = []
+    try:
+        items = json.loads(raw_json)
+    except ValueError:
+        return []
+    for entry in (items if isinstance(items, list) else [items]):
+        if not isinstance(entry, dict):
+            continue
+        snippet_raw = entry.get("snippet")
+        if not isinstance(snippet_raw, str):
+            continue
+        try:
+            data = json.loads(snippet_raw)
+        except ValueError:
+            lines.append(snippet_raw.strip())
+            continue
+        cur_block = data.get("current_conditions") or {}
+        loc = cur_block.get("forecast_location") or data.get("forecast_location") or data.get("location") or ""
+        cur = cur_block.get("current_weather_conditions") or {}
+        if cur:
+            temp = cur.get("temperature", "")
+            cond = cur.get("condition", "")
+            hum = cur.get("humidity", "")
+            precip = (cur.get("precipitation") or {}).get("chance", "")
+            parts = [p for p in [temp, cond, f"humidity {hum}" if hum else "", f"rain {precip}" if precip else ""] if p]
+            lines.append(f"**{loc or 'Weather'}** (Current): {', '.join(parts)}")
+        raw_fc = data.get("daily_forecasts") or data.get("hourly_forecasts") or []
+        forecasts = raw_fc.get("daily_weather_forecasts", []) if isinstance(raw_fc, dict) else raw_fc
+        for fc in (forecasts[:7] if isinstance(forecasts, list) else []):
+            if isinstance(fc, dict):
+                day = fc.get("forecast_day") or fc.get("date") or fc.get("day") or fc.get("time") or ""
+                hi = fc.get("high_temperature") or fc.get("max_temp") or ""
+                lo = fc.get("low_temperature") or fc.get("min_temp") or ""
+                cond = fc.get("day_time_condition") or fc.get("condition") or ""
+                precip = fc.get("day_time_precipitation") or fc.get("precipitation") or {}
+                rain = precip.get("chance", "") if isinstance(precip, dict) else ""
+                temps = f"{lo}–{hi}" if lo and hi else str(hi or lo)
+                bits = [b for b in [temps, cond, f"rain {rain}" if rain else ""] if b]
+                if day or bits:
+                    lines.append(f"- {day}: {', '.join(bits)}" if day else f"- {', '.join(bits)}")
+    return lines
+
+
+def _render_chameleon_json(raw_json: str, widgets_html: dict[str, str]) -> str:
+    try:
+        spec = json.loads(raw_json)
+    except ValueError:
+        return fence(raw_json, "json")
+    if not isinstance(spec, dict):
+        return fence(raw_json, "json")
+    comp = spec.get("component")
+    if comp == "Bento":
+        lines = []
+        for child in spec.get("children") or []:
+            if not isinstance(child, dict):
+                continue
+            props = child.get("props") or {}
+            heading = props.get("heading") or "Card"
+            sub = props.get("subheading") or ""
+            url = safe_url((child.get("actions") or {}).get("open_url"))
+            title_part = f"[{heading}]({url})" if url else f"**{heading}**"
+            lines.append(f"- {title_part}" + (f" — {sub}" if sub else ""))
+        return "\n".join(lines) if lines else ""
+    props = spec.get("props") or {}
+    wid = str(props.get("id") or "")
+    prompt = str(props.get("prompt") or "").strip()
+    title = ""
+    if prompt:
+        m = re.search(r"titled ['\"]([^'\"]+)['\"]", prompt)
+        title = m.group(1) if m else prompt.splitlines()[0][:80]
+    title = title or wid or str(comp or "Interactive widget")
+    body_parts = [prompt] if prompt else []
+    if wid and wid in widgets_html:
+        body_parts.append(widgets_html[wid])
+    return details(f"Interactive widget: {title}", "\n\n".join(body_parts) or fence(spec, "json"))
+
+
+def _render_xml_widgets(text: str, widgets: dict[str, Any]) -> str:
+    """Convert Gemini's XML-like UI tags outside code blocks into screen-reader friendly Markdown."""
+    def rewrite_non_code(seg: str) -> str:
+        # <GenerateWidget component_placeholder_id="im_..." title="...">...</GenerateWidget>
+        def repl_gen_widget(m: re.Match) -> str:
+            attrs = parse_attrs(m.group(1))
+            wid = attrs.get("component_placeholder_id", "")
+            title = attrs.get("title") or wid or "Interactive widget"
+            inner = m.group(2).strip()
+            parts = []
+            inner_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", inner, flags=re.S).strip()
+            try:
+                parsed = json.loads(inner_json)
+                wspec = parsed.get("widgetSpec") if isinstance(parsed, dict) else None
+                if isinstance(wspec, dict) and wspec.get("prompt"):
+                    parts.append(str(wspec["prompt"]).strip())
+            except ValueError:
+                if inner:
+                    parts.append(inner)
+            if wid and wid in widgets["widgets_html"]:
+                parts.append(widgets["widgets_html"][wid])
+            return "\n\n" + details(f"Interactive widget: {title}", "\n\n".join(parts) or inner) + "\n\n"
+
+        seg = re.sub(r"<GenerateWidget\b([^>]*)>(.*?)</GenerateWidget>", repl_gen_widget, seg, flags=re.S)
+        # Unclosed GenerateWidget fallback
+        seg = re.sub(r"<GenerateWidget\b([^>]*)>", lambda m: f"\n\n**Interactive widget: {parse_attrs(m.group(1)).get('title', 'Widget')}**\n\n", seg)
+        seg = seg.replace("</GenerateWidget>", "")
+
+        # <ElicitationsGroup message="...">...</ElicitationsGroup>
+        def repl_elicit_group(m: re.Match) -> str:
+            attrs = parse_attrs(m.group(1))
+            msg = attrs.get("message") or "Follow-up suggestions"
+            items = []
+            for em in re.finditer(r"<Elicitation\b([^>]*)/?>", m.group(2)):
+                ea = parse_attrs(em.group(1))
+                label = ea.get("label") or ea.get("query") or ""
+                if label:
+                    items.append(f"- {label}")
+            return ("\n\n" + f"**{msg}**\n" + "\n".join(items)) if items else ""
+
+        seg = re.sub(r"<ElicitationsGroup\b([^>]*)>(.*?)</ElicitationsGroup>", repl_elicit_group, seg, flags=re.S)
+        seg = re.sub(r"<Elicitation\b([^>]*)/?>", lambda m: f"- {parse_attrs(m.group(1)).get('label') or parse_attrs(m.group(1)).get('query') or ''}", seg)
+        seg = re.sub(r"<FollowUp\b([^>]*)/?>", lambda m: f"\n\n**Follow-up:** {parse_attrs(m.group(1)).get('label') or parse_attrs(m.group(1)).get('query') or ''}", seg)
+        seg = re.sub(r"<StyleElicitation\b[^>]*/>", "", seg)
+
+        # <Section title="...">...</Section>
+        seg = re.sub(r"<Section\b([^>]*)>(.*?)</Section>", lambda m: f"\n\n### {parse_attrs(m.group(1)).get('title', 'Section')}\n\n{m.group(2).strip()}\n\n", seg, flags=re.S)
+
+        # <TextBox subtext="..." text="..."/>
+        def repl_textbox(m: re.Match) -> str:
+            attrs = parse_attrs(m.group(1))
+            main = attrs.get("text") or ""
+            sub = attrs.get("subtext") or ""
+            return f"**{main}** ({sub})" if main and sub else f"**{main or sub}**"
+
+        seg = re.sub(r"<TextBox\b([^>]*)/?>", repl_textbox, seg)
+
+        # <Sequence> / <Step ...>
+        def repl_sequence(m: re.Match) -> str:
+            steps = []
+            for idx, sm in enumerate(re.finditer(r"<Step\b([^>]*)>(.*?)</Step>", m.group(1), flags=re.S), 1):
+                sa = parse_attrs(sm.group(1))
+                title = sa.get("title") or f"Step {idx}"
+                sub = f" ({sa['subtitle']})" if sa.get("subtitle") else ""
+                body = " ".join(sm.group(2).strip().split())
+                steps.append(f"{idx}. **{title}**{sub}" + (f": {body}" if body else ""))
+            return "\n\n" + "\n".join(steps) + "\n\n" if steps else ""
+
+        seg = re.sub(r"<Sequence\b[^>]*>(.*?)</Sequence>", repl_sequence, seg, flags=re.S)
+
+        # <Timeline> / <TimelineEvent ...>
+        def repl_timeline(m: re.Match) -> str:
+            events = []
+            for tm in re.finditer(r"<TimelineEvent\b([^>]*)>(.*?)</TimelineEvent>", m.group(1), flags=re.S):
+                ta = parse_attrs(tm.group(1))
+                when = ta.get("time") or ""
+                title = ta.get("title") or ""
+                head = f"{when} — {title}" if when and title else (when or title)
+                body = re.sub(r"</?b>", "**", tm.group(2).strip())
+                body = " ".join(body.split())
+                events.append(f"- **{head}**" + (f": {body}" if body else ""))
+            return "\n\n" + "\n".join(events) + "\n\n" if events else ""
+
+        seg = re.sub(r"<Timeline\b[^>]*>(.*?)</Timeline>", repl_timeline, seg, flags=re.S)
+
+        # <Expansion term="...">definition</Expansion>
+        seg = re.sub(r"<Expansion\b([^>]*)>(.*?)</Expansion>", lambda m: f"{parse_attrs(m.group(1)).get('term', '').strip()} ({' '.join(m.group(2).split())})", seg, flags=re.S)
+
+        # <EntityCard entity_id="..." entity_type="..." title="..."/>
+        def repl_entity(m: re.Match) -> str:
+            ea = parse_attrs(m.group(1))
+            eid = ea.get("entity_id", "")
+            title = ea.get("title") or eid
+            prod = widgets["products_by_id"].get(eid)
+            if prod:
+                price = f" ({prod['price']})" if prod.get("price") else ""
+                return f"[{prod['title']}]({prod['url']}){price}" if prod.get("url") else f"**{prod['title']}**{price}"
+            etype = ea.get("entity_type")
+            return f"**{title}** ({etype})" if etype else f"**{title}**"
+
+        seg = re.sub(r"<EntityCard\b([^>]*)/?>", repl_entity, seg)
+
+        # <Carousel> / <Image .../>
+        def repl_carousel(m: re.Match) -> str:
+            imgs = []
+            for im in re.finditer(r"<Image\b([^>]*)/?>", m.group(1)):
+                ia = parse_attrs(im.group(1))
+                caption = ia.get("caption") or ia.get("alt") or "Image"
+                alt = ia.get("alt") or ""
+                label = f"{caption} — {alt}" if alt and alt != caption else caption
+                imgs.append(f"- Image: {label}")
+            return "\n\n" + "\n".join(imgs) + "\n\n" if imgs else ""
+
+        seg = re.sub(r"<Carousel\b[^>]*>(.*?)</Carousel>", repl_carousel, seg, flags=re.S)
+        seg = re.sub(r"<Image\b([^>]*)/?>", lambda m: f"[Image: {parse_attrs(m.group(1)).get('caption') or parse_attrs(m.group(1)).get('alt') or 'Image'}]", seg)
+        return seg
+
+    out = []
+    for is_code, seg in _split_code_segments(text):
+        if is_code:
+            # Handle ```json?chameleon and ```python?code_reference...
+            if seg.startswith("```json?chameleon\n") and seg.endswith("\n```"):
+                body = seg[len("```json?chameleon\n"):-4]
+                out.append(_render_chameleon_json(body, widgets["widgets_html"]))
+            elif seg.startswith("```python?code_reference"):
+                out.append("```python" + seg[seg.index("\n"):])
+            elif seg.startswith("```text?code_stdout"):
+                out.append("```text" + seg[seg.index("\n"):])
+            else:
+                out.append(seg)
+        else:
+            out.append(rewrite_non_code(seg))
+    return "".join(out)
+
+
+def _replace_guc_urls(text: str, widgets: dict[str, Any]) -> tuple[str, set[str]]:
+    """Replace Gemini's opaque googleusercontent.com placeholder URLs with readable Markdown."""
+    rendered_immersives: set[str] = set()
+    img_counter = 0
+
+    # Replace markdown links pointing to googleusercontent.com placeholders first:
+    # e.g. [Spice Haat](http://googleusercontent.com/map_location_reference/0)
+    # e.g. [Portable Smart Fragrance Machine](http://googleusercontent.com/shopping_content/0_link)
+    def repl_md_link(m: re.Match) -> str:
+        label, url = m.group(1), m.group(2)
+        if url in widgets["places_by_token"]:
+            p = widgets["places_by_token"][url]
+            return f"[{label}]({p['url']})" if p.get("url") else f"**{label}**"
+        if url.startswith("http://googleusercontent.com/shopping_content/"):
+            idx_m = re.search(r"/(\d+)", url)
+            if idx_m and int(idx_m.group(1)) < len(widgets["products"]):
+                prod = widgets["products"][int(idx_m.group(1))]
+                if prod.get("url"):
+                    return f"[{label}]({prod['url']})"
+            return f"**{label}**"
+        return f"**{label}**"
+
+    text = re.sub(r"\[([^\]]+)\]\((https?://googleusercontent\.com/[^)]+)\)", repl_md_link, text)
+
+    # Replace bracketed or bare http://googleusercontent.com/... tokens
+    def repl_bare(m: re.Match) -> str:
+        nonlocal img_counter
+        url = m.group(1)
+        kind = url.split("/")[3] if len(url.split("/")) > 3 else ""
+
+        if url in widgets["cards"]:
+            return "\n" + "\n".join(widgets["cards"][url]) + "\n"
+        if url in widgets["action_cards"]:
+            return "\n" + widgets["action_cards"][url] + "\n"
+        if url in widgets["memories"]:
+            return "\n" + widgets["memories"][url] + "\n"
+        if url in widgets["places_by_token"]:
+            p = widgets["places_by_token"][url]
+            return f"[{p['name']}]({p['url']})" if p.get("url") and p.get("name") else f"**{p.get('name', 'Location')}**"
+
+        entry = widgets["guc_map"].get(url)
+        if isinstance(entry, dict):
+            ekind = entry.get("kind")
+            if ekind == "immersive":
+                imm_id = entry.get("id", "")
+                title = entry.get("title") or imm_id or "Canvas"
+                imm = widgets["immersives"].get(imm_id)
+                if imm:
+                    rendered_immersives.add(imm_id)
+                    return _render_immersive(imm)
+                return f"**Canvas: {title}**"
+            if ekind == "music":
+                moods = f" — {', '.join(entry['moods'])}" if entry.get("moods") else ""
+                genre = f"{entry['genre']}{moods}" if entry.get("genre") else ", ".join(entry.get("moods") or [])
+                meta = f" ({genre}; file: `{entry['file']}`)" if genre and entry.get("file") else f" (`{entry['file']}`)" if entry.get("file") else ""
+                out = f"> **Generated music:** {entry['title']}{meta}"
+                if entry.get("lyrics"):
+                    out += "\n\n" + details(f"Lyrics: {entry['title']}", entry["lyrics"])
+                return out
+            if ekind == "video":
+                desc = f": {entry['prompt']}" if entry.get("prompt") else ""
+                fname = f" (`{entry['file']}`)" if entry.get("file") else ""
+                return f"> **Generated video{fname}**{desc}"
+            if ekind == "youtube":
+                lines = []
+                for v in entry["videos"]:
+                    meta = " · ".join(p for p in [v.get("channel"), v.get("duration"), v.get("published")] if p)
+                    link = f"[{v['title']}]({v['url']})" if v.get("url") else f"**{v['title']}**"
+                    lines.append(f"- YouTube: {link}" + (f" ({meta})" if meta else ""))
+                return "\n".join(lines)
+
+        if kind in {"image_generation_content", "generated_image"}:
+            name = ""
+            if img_counter < len(widgets["images"]):
+                name = widgets["images"][img_counter]["name"]
+                img_counter += 1
+            return f"[Generated image: {name}]" if name else "[Generated image]"
+        if kind == "generated_video_content":
+            return "[Generated video]"
+        if kind == "generated_animated_image":
+            return "[Generated animated GIF]"
+        if kind == "generated_music_content":
+            return "[Generated audio]"
+        if kind == "deep_research_confirmation_content":
+            plan = widgets["research_plan"]
+            if plan:
+                steps = "\n".join(f"{i}. {s}" for i, s in enumerate(plan["steps"], 1))
+                return f"\n### Research Plan: {plan['title']}\n\n{steps}\n"
+            return "[Deep Research plan]"
+        if kind == "map_content":
+            if widgets["places"]:
+                lines = []
+                for p in widgets["places"]:
+                    name = p.get("name") or "Place"
+                    link = f"[{name}]({p['url']})" if p.get("url") else f"**{name}**"
+                    bits = [b for b in [f"{p['rating']}★" if p.get("rating") else "", p.get("address"), p.get("phone")] if b]
+                    lines.append(f"- {link}" + (f" — {' · '.join(bits)}" if bits else ""))
+                return "\n" + "\n".join(lines) + "\n"
+            return "[Map results]"
+        if kind in {"image_content", "image_collection"}:
+            if widgets["web_images"]:
+                im = widgets["web_images"][0]
+                label = im.get("title") or "Image"
+                return f"[Image: {label}]" + (f" ({im['page_url']})" if im.get("page_url") else "")
+            return "[Image]"
+        if kind == "immersive_entry_chip":
+            return "[Canvas artifact]"
+        if kind == "hotel_content":
+            return ""
+        if kind == "card_content":
+            return "[Card]"
+        if kind == "memory_tool_content":
+            return "[Recalled conversation]"
+        return f"[{kind.replace('_', ' ')}]" if kind else ""
+
+    text = re.sub(r"\[?(https?://googleusercontent\.com/[^\s\)\]\">]+)\]?", repl_bare, text)
+    # Collapse redundant standalone [Name](url) line immediately followed by [Name](url) text.
+    lines = text.splitlines()
+    deduped: list[str] = []
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("[") and s.endswith(")") and "](" in s and idx + 1 < len(lines) and lines[idx + 1].lstrip().startswith(s):
+            continue
+        deduped.append(ln)
+    return "\n".join(deduped), rendered_immersives
+
+
+def _render_immersive(imm: dict[str, str]) -> str:
+    title = imm.get("title") or imm.get("id") or "Canvas"
+    body = imm.get("body") or ""
+    if not body.strip():
+        return f"**Canvas: {title}**"
+    if body.startswith("```"):
+        return details(f"Canvas: {title}", body)
+    return details(f"Document: {title}", body)
+
+
+def _render_thinking(t3: list, d: list) -> str:
+    thought_steps: list[str] = []
+    if len(t3) > 4 and isinstance(t3[4], list):
+        for item in t3[4]:
+            if isinstance(item, list) and len(item) > 5 and isinstance(item[5], list) and item[5]:
+                label = str(item[5][0] or "").strip()
+                if label:
+                    thought_steps.append(label)
+    tool_events: list[str] = []
+    seen_tools: set[str] = set()
+    for t_slot in (t3[5] if len(t3) > 5 and isinstance(t3[5], list) else []):
+        if isinstance(t_slot, list) and len(t_slot) > 1 and isinstance(t_slot[1], list) and len(t_slot[1]) > 1 and isinstance(t_slot[1][1], list):
+            t_name = str(t_slot[1][1][2] if len(t_slot[1][1]) > 2 and t_slot[1][1][2] else t_slot[1][0] or "").strip()
+            if t_name and t_name not in seen_tools:
+                seen_tools.add(t_name)
+                tool_events.append(t_name)
+    full_thoughts = ""
+    if len(d) > 37 and isinstance(d[37], list):
+        if d[37] and isinstance(d[37][0], list) and d[37][0] and isinstance(d[37][0][0], str):
+            full_thoughts = d[37][0][0].strip()
+        if len(d[37]) > 1 and isinstance(d[37][1], list):
+            for step in d[37][1]:
+                if isinstance(step, list) and len(step) >= 3 and isinstance(step[1], str) and isinstance(step[2], str):
+                    msg = step[1].replace("{tool_logo_placeholder}", "").replace("{tool_name_placeholder}", step[2]).strip()
+                    msg = " ".join(msg.split())
+                    if msg and msg not in seen_tools:
+                        seen_tools.add(msg)
+                        tool_events.append(msg)
+    queries: list[str] = []
+    if len(t3) > 1 and isinstance(t3[1], list):
+        for q in t3[1]:
+            if isinstance(q, list) and q and isinstance(q[0], str) and q[0].strip():
+                queries.append(q[0].strip())
+
+    parts = []
+    if tool_events:
+        parts.append("**Tools:** " + ", ".join(tool_events))
+    if queries:
+        parts.append("**Searches:** " + "; ".join(f"`{q}`" for q in queries))
+    if full_thoughts:
+        parts.append(full_thoughts)
+    elif thought_steps:
+        parts.append("\n".join(f"- {s}" for s in thought_steps))
+    if not parts:
+        return ""
+    summary = "Thinking"
+    if tool_events and not full_thoughts and not thought_steps:
+        summary = f"Tools: {', '.join(tool_events[:3])}"
+    elif thought_steps:
+        summary = f"Thinking: {thought_steps[0]}"
+    return details(summary, "\n\n".join(parts))
+
+
+def render_turn(turn: dict) -> str:
+    raw = turn["raw"]
+    t2 = raw[2] if len(raw) > 2 and isinstance(raw[2], list) else []
+    t3 = raw[3] if len(raw) > 3 and isinstance(raw[3], list) else []
+
+    # User section
+    user_parts: list[str] = []
+    prompt_val = t2[0][0] if t2 and isinstance(t2[0], list) and t2[0] and isinstance(t2[0][0], str) else ""
+    if prompt_val.strip():
+        user_parts.append(prompt_val.rstrip("\n"))
+    attachments: list[str] = []
+    if t2 and isinstance(t2[0], list) and len(t2[0]) > 4 and isinstance(t2[0][4], list):
+        for group in t2[0][4]:
+            for item in _walk_lists(group):
+                if len(item) >= 3 and item[0] is None and isinstance(item[1], int) and isinstance(item[2], str) and item[2]:
+                    link = ""
+                    if len(item) > 6 and isinstance(item[6], list) and item[6] and isinstance(item[6][0], str):
+                        link = safe_url(item[6][0])
+                    elif len(item) > 3 and isinstance(item[3], str) and "drive.google.com" in item[3]:
+                        link = safe_url(item[3])
+                    attachments.append(f"[{item[2]}]({link})" if link else item[2])
+    if attachments:
+        user_parts.append("Attachments: " + ", ".join(dict.fromkeys(attachments)))
+    user_block = "## User\n\n" + ("\n\n".join(user_parts) if user_parts else "_Scheduled or empty prompt._")
+
+    # Assistant section
+    drafts = t3[0] if t3 and isinstance(t3[0], list) else []
+    selected_id = t3[3] if len(t3) > 3 else None
+    draft = next((d for d in drafts if isinstance(d, list) and d and d[0] == selected_id), None) or (drafts[0] if drafts else [])
+    if not isinstance(draft, list):
+        draft = []
+
+    assistant_parts: list[str] = []
+    thinking = _render_thinking(t3, draft)
+    if thinking:
+        assistant_parts.append(thinking)
+
+    widgets = _extract_widgets(draft)
+    body = draft[1][0] if len(draft) > 1 and isinstance(draft[1], list) and draft[1] and isinstance(draft[1][0], str) else ""
+    rendered_immersives: set[str] = set()
+    if body.strip():
+        body = _render_xml_widgets(body, widgets)
+        body, rendered_immersives = _replace_guc_urls(body, widgets)
+        body = re.sub(r"\n{3,}", "\n\n", body).strip()
+        if body:
+            assistant_parts.append(body)
+
+    # Render any Canvas/Deep Research/widgets not already expanded inline
+    for imm_id, imm in widgets["immersives"].items():
+        if imm_id not in rendered_immersives:
+            assistant_parts.append(_render_immersive(imm))
+
+    if widgets["hotels"]:
+        hotel_lines = []
+        for h in widgets["hotels"]:
+            name = f"[{h['name']}]({h['url']})" if h.get("url") else f"**{h['name']}**"
+            meta = " · ".join(p for p in [f"{h['rating']}★ ({h['reviews']} reviews)" if h.get("rating") else "", h.get("price"), h.get("category")] if p)
+            hotel_lines.append(f"- {name}" + (f" — {meta}" if meta else "") + (f": {h['summary']}" if h.get("summary") else ""))
+        assistant_parts.append("### Hotels\n\n" + "\n".join(hotel_lines))
+
+    for conf in widgets["confirmations"]:
+        assistant_parts.append(f"> {conf}")
+
+    if widgets["code_files"]:
+        assistant_parts.append("Generated files: " + ", ".join(f"`{f}`" for f in widgets["code_files"]))
+
+    if widgets["sources"]:
+        src_lines = [f"- [{title}]({url})" if title != url else f"- <{url}>" for url, title in widgets["sources"].items()]
+        assistant_parts.append("### Sources\n\n" + "\n".join(src_lines))
+
+    assistant_block = "## Assistant\n\n" + ("\n\n".join(filter(None, assistant_parts)) or "_No text in capture._")
+    return f"{user_block}\n\n{assistant_block}"
+
+
+# ---------- Backup orchestration ----------
+
+def markdown_stem(title: str, cid: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_]+", " ", title).strip()
+    if len(stem) > 160:
+        stem = stem[:160].rsplit(" ", 1)[0].strip() or stem[:160].strip()
+    return stem or cid
+
+
+def markdown_path(folder: Path, title: str, cid: str, matches: list) -> Path:
+    base = markdown_stem(title, cid) if title else cid
+    path = folder / f"{base}.md"
+    suffix = 2
+    while os.path.lexists(path) and all(match[0] != path for match in matches):
+        path = folder / f"{base} ({suffix}).md"
+        suffix += 1
+    return path
+
+
+def read_markdown(path: Path) -> tuple[str, dict, str] | None:
+    with path.open("rb") as stream:
+        data = stream.read(65536).removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
+    if data.startswith(b"---\n"):
+        frontmatter, separator, _ = data[4:].partition(b"\n---\n")
+        meta = frontmatter.decode("utf-8", errors="replace")
+        if separator and (link := LINK_RE.search(meta)):
+            fields = dict(re.findall(r"^(title|date): (.+)$", meta, re.M))
+            title = fields.get("title", path.stem)
+            try:
+                title = json.loads(title) if title.startswith('"') else title
+            except ValueError:
+                title = path.stem
+            return f"c_{link[1].lower()}", {"Updated": fields.get("date", "").strip('"')}, title
+        return None
+    header = re.split(rb"\r?\n(?=[^\r\n])(?!- )", data, maxsplit=1)[0].decode("utf-8", errors="replace")
+    if link := re.search(rf"^- Link: {LINK_RE.pattern}\s*$", header, re.M | re.I):
+        fields = dict(re.findall(r"^- (Updated|Account|Capture SHA-256|Coverage|Renderer|Model): ([^\r\n]+)", header, re.M))
+        title = header.splitlines()[0].removeprefix("# ").strip()
+        return f"c_{link[1].lower()}", fields, title
+    return None
+
+
+def scan(directory: Path, suffix: str) -> list[os.DirEntry]:
+    try:
+        with os.scandir(directory) as entries:
+            return sorted((entry for entry in entries if entry.name.endswith(suffix)), key=lambda entry: entry.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def read_capture_info(path: Path) -> dict:
+    info = read_object(path.read_bytes())
+    cid = info["id"] if path.parent.name == "observations" else path.name.partition(".")[0]
+    verify_info(info, cid)
+    return {
+        "id": cid,
+        **{key: info.get(key) for key in ("hash", "path", "coverage", "updateTime", "accountId", "authUser", "url", "request")},
+    }
+
+
+def markdown_index(directory: Path, previous: dict, current: dict) -> dict[str, list]:
+    index: dict[str, list] = defaultdict(list)
+    for entry in scan(directory, ".md"):
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        saved = current.get(entry.name)
+        match = saved[1] if saved and saved[0] == file_stamp(entry) else cached_file(entry, previous, current, read_markdown)
+        if match:
+            cid, fields, title = match
+            index[cid].append((Path(entry.path), fields, title))
+    return index
+
+
+def normalize_markdown_mtimes(directory: Path, dry_run: bool, previous: dict, current: dict, update_times: dict[str, int | float]) -> None:
+    for entry in scan(directory, ".md"):
+        if not entry.is_file(follow_symlinks=False):
+            continue
+        match = cached_file(entry, previous, current, read_markdown)
+        if not match:
+            continue
+        cid, fields, _ = match
+        updated = max(updated_milliseconds(fields.get("Updated", "")), update_times.get(cid, 0))
+        if updated:
+            path = Path(entry.path)
+            if sync_mtime(path, updated, dry_run):
+                current[entry.name] = [file_stamp(path), match]
+
+
+def save_markdown(path: Path, replacement: bytes, cid: str, old: bytes | None) -> None:
+    if old is not None:
+        revision = path.parent / ".revisions" / cid / f"{checksum(old)}.md"
+        if not revision.is_file():
+            atomic(revision, old)
+        elif revision.read_bytes() != old:
+            raise ValueError(f"Corrupt Markdown revision: {revision}")
+    atomic(path, replacement)
+
+
+def choose_snapshot(raw: Path, cid: str, info: dict | None, eligible: dict, history: dict) -> tuple[tuple | None, list[str]]:
+    """Select the newest complete snapshot, or stitch paginated versions into a complete branch."""
+    accepted = None
+    warnings: list[str] = []
+    partial_pages: list[tuple[dict[str, dict], dict, Path]] = []
+
+    if info:
+        try:
+            path = raw / f"{cid}.json"
+            turns, chain, incomplete_draft, _ = snapshot(path, info, cid)
+            if chain:
+                accepted = (chain, info, "current", info["hash"])
+            elif not incomplete_draft and turns:
+                partial_pages.append((turns, info, path))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            warnings.append(str(exc))
+
+    for when in sorted(eligible, reverse=True):
+        if accepted and accepted[1]["updateTime"] >= when:
+            break
+        choices = []
+        for digest, obs_info in eligible[when].items():
+            try:
+                path = raw / "versions" / cid / f"{digest}.json"
+                history[path.name] = file_stamp(path)
+                turns, chain, incomplete_draft, _ = snapshot(path, obs_info, cid)
+                if chain:
+                    choices.append((chain, obs_info, "history", digest))
+                elif not incomplete_draft and turns:
+                    partial_pages.append((turns, obs_info, path))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                warnings.append(str(exc))
+        if len(choices) == 1:
+            return choices[0], warnings
+        if choices:
+            variants = {tuple((t["id"], json.dumps(t["raw"], sort_keys=True)) for t in c[0]) for c in choices}
+            if len(variants) == 1:
+                return max(choices, key=lambda x: x[1]["hash"]), warnings
+
+    if accepted:
+        return accepted, warnings
+
+    # Stitch paginated snapshots (e.g. >10 turn conversations across versions/<cid>/*.json).
+    all_version_hashes: dict[str, dict] = {}
+    if info:
+        all_version_hashes[info["hash"]] = info
+    for when_map in eligible.values():
+        all_version_hashes.update(when_map)
+    for digest, v_info in all_version_hashes.items():
+        if any(p_info["hash"] == digest for _, p_info, _ in partial_pages):
+            continue
+        v_path = raw / "versions" / cid / f"{digest}.json"
+        if not v_path.is_file():
+            continue
+        try:
+            history[v_path.name] = file_stamp(v_path)
+            turns, _, incomplete_draft, _ = snapshot(v_path, v_info, cid)
+            if not incomplete_draft and turns:
+                partial_pages.append((turns, v_info, v_path))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            warnings.append(str(exc))
+
+    if partial_pages:
+        merged_turns: dict[str, dict] = {}
+        used_infos: list[dict] = []
+        # Newest updates take precedence on any overlapping turn ID.
+        for turns, p_info, _ in sorted(partial_pages, key=lambda x: x[1].get("updateTime") or 0):
+            merged_turns.update(turns)
+            used_infos.append(p_info)
+        chain = ordered_chain(merged_turns)
+        if chain:
+            latest_info = max(used_infos, key=lambda x: x.get("updateTime") or 0)
+            combined_hash = checksum("|".join(sorted({i["hash"] for i in used_infos})).encode())
+            return (chain, latest_info, "stitched", combined_hash), warnings
+
+    return None, warnings
+
+
+def _turn_model(chain: list[dict]) -> str:
+    for turn in reversed(chain):
+        t3 = turn["raw"][3] if len(turn["raw"]) > 3 and isinstance(turn["raw"][3], list) else []
+        code = str(t3[31] or "").strip() if len(t3) > 31 and t3[31] else ""
+        label = str(t3[21] or "").strip() if len(t3) > 21 and t3[21] else ""
+        if label and code:
+            return f"{label} ({code})"
+        if label or code:
+            return label or code
+    return ""
+
+
+def publish(folder: Path, cid: str, selected: tuple, latest: int | float, matches: list, dry_run: bool,
+            catalog_entry: dict | None = None) -> dict:
+    chain, info, source, capture_hash = selected
+    when = info["updateTime"]
+    catalog_title = ""
+    if isinstance(catalog_entry, dict):
+        title_time, candidate = catalog_entry.get("updateTime"), catalog_entry.get("title")
+        if (type(title_time) in (int, float) and 0 < title_time < MAX_TS_MS and isinstance(candidate, str) and candidate.strip()):
+            catalog_title = candidate.strip()
+
+    first_prompt = ""
+    for turn in chain:
+        t2 = turn["raw"][2] if len(turn["raw"]) > 2 and isinstance(turn["raw"][2], list) else []
+        if t2 and isinstance(t2[0], list) and t2[0] and isinstance(t2[0][0], str) and t2[0][0].strip():
+            first_prompt = t2[0][0].strip()
+            break
+    fallback_heading = " ".join((first_prompt.splitlines()[0][:100] if first_prompt else "").split()) or "Untitled"
+    existing_title = matches[0][2] if matches else ""
+    if matches and matches[0][0].name == f"{cid}.md" and existing_title == fallback_heading:
+        existing_title = ""
+    available_title = catalog_title or existing_title
+    title = " ".join((available_title or fallback_heading).split()) or "Untitled"
+    if len(title) > 160:
+        title = (title[:157].rsplit(" ", 1)[0].strip() or title[:157].strip()) + "..."
+    path = markdown_path(folder, title if available_title else "", cid, matches)
+    result = {"title": title, "source": source, "file": path.name, "messages": len(chain) * 2}
+
+    if len(matches) > 1:
+        return dict(result, status="held", warning="Conflicting Markdown paths")
+    previous_path = matches[0][0] if matches else None
+    if previous_path and previous_path != path and os.path.lexists(path):
+        return dict(result, status="held", warning=f"Target already exists: {path.name}")
+
+    if matches:
+        metadata = matches[0][1]
+        previous = version(metadata.get("Updated", ""))
+        if not previous:
+            return dict(result, status="held", warning=f"Unknown update time in {path.name}")
+        if previous >= when - 0.001:
+            retitle = bool(catalog_title and title != matches[0][2])
+            same_hash = metadata.get("Capture SHA-256") == capture_hash
+            same_renderer = metadata.get("Renderer") == "1"
+            if previous > when + 0.001 or (same_hash and same_renderer and not retitle):
+                if previous_path and previous_path != path and not dry_run:
+                    atomic(path, previous_path.read_bytes(), replace=False)
+                    previous_path.unlink()
+                moved = previous_path is not None and previous_path != path
+                exact_previous = updated_milliseconds(metadata.get("Updated", ""))
+                changed = sync_mtime(path if not dry_run or not moved else previous_path,
+                                     max(exact_previous, latest), dry_run) or moved
+                status = "would-update" if dry_run and changed else "done" if changed else "up-to-date"
+                return dict(result, status=status)
+            if same_hash and same_renderer and retitle:
+                original = previous_path.read_bytes()
+                heading, newline, rest = original.partition(b"\n")
+                if newline and heading.startswith(b"# "):
+                    replacement = f"# {title}".encode() + (b"\r" if heading.endswith(b"\r") else b"") + newline + rest
+                    if not dry_run:
+                        save_markdown(path, replacement, cid, original)
+                        sync_mtime(path, max(updated_milliseconds(metadata.get("Updated", "")), latest), dry_run)
+                        if previous_path != path:
+                            previous_path.unlink()
+                    return dict(result, status="would-update" if dry_run else "done")
+
+    auth_user = (catalog_entry or {}).get("authUser") or info.get("authUser")
+    link = gemini_chat_url(cid, str(auth_user) if auth_user is not None else None)
+    lines = [f"# {title}", "", f"- Link: {link}", f"- Updated: {stamp(when)}", f"- Capture SHA-256: {capture_hash}"]
+    created_ts = chain[0].get("timestamp")
+    if created_ts:
+        lines.append(f"- Created: {stamp(created_ts)}")
+    account = (matches and matches[0][1].get("Account")) or (catalog_entry or {}).get("accountId") or info.get("accountId")
+    if isinstance(account, str) and account.strip() and "\n" not in account and "\r" not in account:
+        lines.append(f"- Account: {account.strip()}")
+    model = _turn_model(chain)
+    if model and "\n" not in model and "\r" not in model:
+        lines.append(f"- Model: {model}")
+    content = "\n\n".join(render_turn(t) for t in chain) + "\n"
+    replacement = ("\n".join(lines) + "\n- Renderer: 1\n\n" + content).encode()
+    if not dry_run:
+        old = previous_path.read_bytes() if previous_path else None
+        save_markdown(path, replacement, cid, old)
+        sync_mtime(path, latest, dry_run)
+        if previous_path and previous_path != path:
+            previous_path.unlink()
+    status = ("would-update" if matches else "would-create") if dry_run else "done"
+    return dict(result, status=status)
+
+
+def archive(raw: Path, output: Path, dry_run: bool, verbose: bool, format: str) -> int:
+    scope = checksum(json.dumps([str(raw), str(output)]).encode())
+    cache_path = CACHE_DIR / f"raw-{scope}.json"
+    revision = cache_version(Path(__file__))
+    previous = load_cache(cache_path, revision)
+    state: dict[str, Any] = {"version": revision, "markdown": {}, "observations": {}, "sidecars": {}, "catalogs": {}, "chats": {}}
+
+    catalog: dict[str, dict] = {}
+    catalog_path = raw / "catalog.json"
+    if catalog_path.is_file():
+        try:
+            catalog = cached_file(catalog_path, previous.get("catalogs", {}), state["catalogs"],
+                                  lambda p: read_object(p.read_bytes()))
+        except (OSError, ValueError) as exc:
+            typer.echo(f"warning[geminicli-backup]: {catalog_path}: {exc}", err=True)
+
+    current = {entry.name.split(".", 1)[0] for entry in scan(raw, ".json")
+               if re.fullmatch(r"c_[0-9a-f]{8,32}(?:\.backup)?\.json", entry.name, re.I)}
+    observations: dict[str, dict[int | float, dict[str, dict]]] = defaultdict(lambda: defaultdict(dict))
+    cached_obs = previous.get("observations", {})
+    observed = state["observations"]
+    for entry in scan(raw / "observations", ".json"):
+        try:
+            info = cached_file(entry, cached_obs, observed, read_capture_info)
+            observations[info["id"]][info["updateTime"] or 0][info["hash"]] = info
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            typer.echo(f"warning[geminicli-backup]: {entry.name}: {exc}", err=True)
+
+    cached_sidecars = previous.get("sidecars", {})
+    sidecars = state["sidecars"]
+    inputs = []
+    for cid in sorted(current | observations.keys()):
+        capture = raw / f"{cid}.json"
+        info, warning = None, None
+        if cid in current:
+            try:
+                info = cached_file(capture.with_suffix(".backup.json"), cached_sidecars, sidecars, read_capture_info)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                warning = str(exc)
+        eligible = observations[cid]
+        latest = max(max(eligible, default=0), (info and info["updateTime"]) or 0)
+        inputs.append((latest, cid, info, eligible, warning, catalog.get(cid), file_stamp(capture) if info else None))
+
+    if not inputs:
+        raise ValueError(f"No Gemini conversation snapshots in {raw}. Enable Gemini backups in anand-chrome-tools.")
+
+    inputs.sort(key=lambda item: item[0] or math.inf)
+    update_times = {cid: latest for latest, cid, *_ in inputs if latest}
+    normalize_markdown_mtimes(output, dry_run, previous.get("markdown", {}), state["markdown"], update_times)
+    index = markdown_index(output, previous.get("markdown", {}), state["markdown"])
+    failures = 0
+
+    for latest, cid, info, eligible, warning, catalog_entry, capture_stamp in inputs:
+        matches = index[cid]
+        target = output / f"{cid}.md"
+        key = {
+            "current": [capture_stamp, info],
+            "observations": [eligible[when][digest] for when in sorted(eligible) for digest in sorted(eligible[when])],
+            "markdown": [[path.name, state["markdown"][path.name][0]] for path, _, _ in matches],
+            "conflict": not matches and os.path.lexists(target),
+            "catalog": catalog_entry,
+        }
+        version_dir = raw / "versions" / cid
+        saved = previous.get("chats", {}).get(cid)
+        if not warning and saved and key == saved[0] and all(file_stamp(version_dir / path) == st for path, st in saved[1].items()):
+            state["chats"][cid] = saved
+            row, severity = saved[2:]
+        else:
+            history: dict[str, Any] = {}
+            selected, warnings = choose_snapshot(raw, cid, info, eligible, history)
+            if warning:
+                warnings.insert(0, warning)
+            fresh = max((version(m[1].get("Updated", "")) for m in matches), default=0)
+            result: dict[str, Any] = {"title": matches[0][2] if matches else "", "status": "deferred"}
+            selected_time = selected[1]["updateTime"] if selected else 0
+            try:
+                if selected:
+                    result.update(publish(output, cid, selected, latest, matches, dry_run, catalog_entry))
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                result["status"] = "error"
+                warnings.append(str(exc))
+
+            if latest > max(fresh, selected_time) and (selected or result["status"] != "deferred"):
+                if result["status"] == "up-to-date":
+                    result["status"] = "stale"
+                result["reason"] = "Newer capture is incomplete or ambiguous."
+            if not selected and warnings and result["status"] == "deferred":
+                result["status"] = "error"
+            elif result["status"] == "deferred" and (not fresh or latest > fresh):
+                result["reason"] = "No complete Gemini conversation captured."
+
+            reusable = not warnings and result["status"] in {"up-to-date", "stale", "deferred", "held"}
+            if result.get("warning"):
+                warnings.append(result["warning"])
+            severity = None
+            if result["status"] == "error":
+                failures += 1
+            if warnings:
+                severity = "error" if result["status"] == "error" else "warning"
+                result[severity] = " ".join(" ".join(dict.fromkeys(warnings)).splitlines())
+            account_id = (catalog_entry or {}).get("accountId") or (info and info.get("accountId"))
+            row = {"accountId": account_id, "conversationId": cid, "updated": stamp(latest) if latest else None, **result}
+            if reusable:
+                state["chats"][cid] = [key, history, row, severity]
+            if row["status"] == "done" and selected and not warnings:
+                path = output / row["file"]
+                try:
+                    match = cached_file(path, {}, state["markdown"], read_markdown)
+                except OSError:
+                    match = None
+                if match:
+                    written_cid, fields, title = match
+                    published = version(fields.get("Updated", ""))
+                    if (written_cid == cid and title == row["title"] and fields.get("Renderer") == "1"
+                            and fields.get("Capture SHA-256") == selected[3] and abs(published - selected_time) <= 0.001):
+                        key["markdown"] = [[path.name, state["markdown"][path.name][0]]]
+                        key["conflict"] = False
+                        cached_row = dict(row, status="stale" if latest > max(published, selected_time) else "up-to-date")
+                        if cached_row["status"] == "up-to-date":
+                            cached_row.pop("reason", None)
+                        state["chats"][cid] = [key, history, cached_row, None]
+
+        if severity:
+            typer.echo(f"{severity}[geminicli-backup]: {cid} {row[severity]}", err=True)
+        preview = row["status"].startswith("would-")
+        if not (severity or verbose or preview):
+            continue
+        if verbose:
+            icon, label = "🟢", row["status"] if preview else "done"
+            if severity:
+                icon, label = "🔴", "check"
+            elif row["status"] in {"deferred", "stale"}:
+                icon, label = "🟡", "part" if row["status"] == "deferred" else "stale"
+            row = dict(row, label=label, title=" ".join(row["title"].split()))
+        if format == "jsonl":
+            typer.echo(json.dumps(row, ensure_ascii=False))
+        elif verbose:
+            width = len("would-update" if dry_run else "missing")
+            typer.echo(f"{icon} {label:<{width}}\t{cid}\t{row['updated'] or '—'}\t{row['title']}")
+        elif not severity:
+            typer.echo(f"{cid}\t{row['status']}\t{row['title']}")
+
+    if not dry_run and state != previous:
+        try:
+            atomic(cache_path, json.dumps(state, separators=(",", ":")).encode())
+        except OSError:
+            pass
+    return failures
+
+
+def find_pending_targets(raw: Path) -> list[dict]:
+    """Return uncaptured or partial Gemini conversations, newest first."""
+    catalog: dict[str, dict] = {}
+    if (raw / "catalog.json").is_file():
+        try:
+            catalog = read_object((raw / "catalog.json").read_bytes())
+        except (OSError, ValueError):
+            catalog = {}
+    targets: list[dict] = []
+    seen: set[str] = set()
+    for b_entry in scan(raw, ".backup.json"):
+        cid = b_entry.name.removesuffix(".backup.json")
+        seen.add(cid)
+        try:
+            info = read_object(Path(b_entry.path).read_bytes())
+        except (OSError, ValueError):
+            continue
+        if info.get("coverage") == "partial":
+            cat = catalog.get(cid) if isinstance(catalog.get(cid), dict) else {}
+            auth_user = str(cat.get("authUser") or info.get("authUser") or "0")
+            targets.append({
+                "id": cid,
+                "title": str(cat.get("title") or cid),
+                "url": gemini_chat_url(cid, auth_user),
+                "wait_path": raw / f"{cid}.json",
+                "when": info.get("updateTime") or cat.get("updateTime") or 0,
+            })
+    for cid, cat in catalog.items():
+        if cid in seen or not isinstance(cat, dict) or not CONV_ID_RE.fullmatch(cid):
+            continue
+        auth_user = str(cat.get("authUser") or "0")
+        targets.append({
+            "id": cid,
+            "title": str(cat.get("title") or cid),
+            "url": gemini_chat_url(cid, auth_user),
+            "wait_path": raw / f"{cid}.json",
+            "when": cat.get("updateTime") or 0,
+        })
+    targets.sort(key=lambda t: (-(t["when"] or 0), t["id"]))
+    return targets
+
+
+def sync_targets(targets: list[dict], cdp_url: str, dry_run: bool) -> None:
+    if not targets:
+        return
+    if dry_run:
+        for item in targets:
+            typer.echo(f"Sync: Would visit {item['url']} -> {item['wait_path'].name}", err=True)
+        return
+    from playwright.sync_api import sync_playwright
+
+    parsed = urlsplit(cdp_url if "://" in cdp_url else f"http://{cdp_url}")
+    http_base = f"http://{parsed.netloc or parsed.path}"
+    with urlopen(f"{http_base}/json/version", timeout=5) as resp:
+        browser_ws = json.load(resp)["webSocketDebuggerUrl"]
+
+    refreshed = 0
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(browser_ws, timeout=15000)
+        browser_cdp = browser.new_browser_cdp_session()
+        target_id = browser_cdp.send("Target.createTarget", {"url": "about:blank", "background": True})["targetId"]
+        try:
+            page = None
+            for _ in range(25):
+                for ctx in browser.contexts:
+                    for p in ctx.pages:
+                        s = ctx.new_cdp_session(p)
+                        try:
+                            tid = s.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+                        finally:
+                            s.detach()
+                        if tid == target_id:
+                            page = p
+                            break
+                    if page:
+                        break
+                if page:
+                    break
+                time.sleep(0.1)
+            if not page:
+                raise RuntimeError("Could not attach to background CDP tab for Gemini sync")
+            for idx, item in enumerate(targets, 1):
+                wait_path: Path = item["wait_path"]
+                meta_path = wait_path.with_suffix(".backup.json")
+                before_hash = ""
+                if meta_path.is_file():
+                    try:
+                        before_hash = read_object(meta_path.read_bytes()).get("hash", "")
+                    except (OSError, ValueError):
+                        pass
+                typer.echo(f"Sync: [{idx}/{len(targets)}] Opening {item['url']}", err=True)
+                try:
+                    page.goto(item["url"], wait_until="domcontentloaded", timeout=30000)
+                except Exception as exc:
+                    typer.echo(f"Sync: [{idx}/{len(targets)}] navigation error: {exc}", err=True)
+                    continue
+                deadline = time.monotonic() + 12.0
+                captured = False
+                while time.monotonic() < deadline:
+                    if wait_path.is_file() and meta_path.is_file():
+                        try:
+                            meta = read_object(meta_path.read_bytes())
+                            if meta.get("coverage") == "branch" or meta.get("hash") != before_hash:
+                                captured = True
+                                break
+                        except (OSError, ValueError):
+                            pass
+                    time.sleep(0.35)
+                if captured:
+                    refreshed += 1
+                    typer.echo(f"Sync: [{idx}/{len(targets)}] captured {wait_path.name}", err=True)
+                else:
+                    typer.echo(f"Sync: [{idx}/{len(targets)}] timed out waiting for {wait_path.name}", err=True)
+        finally:
+            try:
+                browser_cdp.send("Target.closeTarget", {"targetId": target_id})
+            except Exception:
+                pass
+    typer.echo(f"Sync: {refreshed}/{len(targets)} Gemini captures refreshed", err=True)
+
+
+@backup_app.command()
+def backup(
+    raw_dir: Path = typer.Option(RAW_DIR, help="Local anand-chrome-tools gemini-raw directory."),
+    markdown_dir: Path = typer.Option(MARKDOWN_DIR, help="Markdown archive directory."),
+    dry_run: bool = typer.Option(False, help="Preview changes without writing files."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Report every conversation status."),
+    format: str = typer.Option("text", help="Output format: text (TSV) or jsonl."),
+    sync: bool = typer.Option(False, "--sync", help="Open partial or uncaptured Gemini conversations in a background CDP tab."),
+    limit: int = typer.Option(30, "--limit", "-n", min=1, help="Maximum pending conversations to visit with --sync."),
+    cdp_url: str = typer.Option(CDP_URL, envvar="GEMINICLI_CDP_URL", help="Chrome DevTools Protocol endpoint for --sync."),
+) -> None:
+    """Back up complete Gemini conversations from passively saved snapshots.
+
+    Converts Gemini responses and widgets (Canvas, Deep Research, Maps, YouTube,
+    Shopping, Weather cards, generated media, interactive widgets, sources) into
+    screen-reader friendly Markdown.
+
+    Examples:
+      geminicli backup --dry-run -v
+      geminicli backup -v --format jsonl | jaq .
+      geminicli backup --sync --limit 20 -v
+      geminicli backup --markdown-dir /tmp/gemini-preview
+    """
+    if format not in {"text", "jsonl"}:
+        raise typer.BadParameter("--format must be text or jsonl")
+    raw, output = raw_dir.expanduser().resolve(), markdown_dir.expanduser().resolve()
+    try:
+        if not raw.is_dir() or output.is_relative_to(raw) or raw.is_relative_to(output):
+            raise ValueError("Choose an existing raw directory and a separate Markdown directory")
+        if sync:
+            pending = find_pending_targets(raw)[:limit]
+            if pending:
+                sync_targets(pending, cdp_url, dry_run)
+        if not dry_run:
+            output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with nullcontext() if dry_run else lock_archive(output):
+            failed = archive(raw, output, dry_run, verbose, format)
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(f"error[geminicli-backup]: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if failed:
+        raise typer.Exit(1)
+
+
+# ---------- Browser prompt / inspect / save ----------
+
+def prompt_text(words: tuple[str, ...], stdin: str) -> str:
+    text = " ".join(words).strip() or stdin.strip()
+    if not text:
+        raise ValueError("prompt is required as arguments or stdin")
+    return text
+
+
+def validate_files(files: list[Path]) -> list[Path]:
+    resolved = []
+    for file in files:
+        path = file.expanduser().resolve()
+        if not path.exists():
+            raise ValueError(f"file not found: {file}")
+        if not path.is_file():
+            raise ValueError(f"not a file: {file}")
+        resolved.append(path)
+    return resolved
+
+
+def save_path(target: Path | None) -> Path:
+    path = (target or Path.cwd()).expanduser()
+    if path.is_dir():
+        return path / f"gemini-{datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}.md"
+    return path
+
+
+def saved_markdown(link: str, prompt: str, response: str) -> str:
+    return (
+        f"---\nlink: {link}\n---\n\n"
+        f"## User\n\n{prompt.rstrip()}\n\n"
+        f"## Gemini\n\n{response.rstrip()}\n"
+    )
+
+
+def normalize_save_args(args: list[str]) -> list[str]:
+    result = []
+    for index, arg in enumerate(args):
+        result.append(arg)
+        if arg == "--save" and (index == len(args) - 1 or args[index + 1].startswith("-")):
+            result.append(".")
+    return result
+
+
+def describe() -> dict[str, Any]:
+    return {
+        "name": "geminicli",
+        "default_cdp_url": CDP_URL,
+        "source": URL,
+        "actions": ["inspect", "new_tab", "account", "model", "temporary", "pick", "file", "prompt", "submit", "save"],
+        "subcommands": {
+            "backup": {"flags": ["--raw-dir", "--markdown-dir", "--dry-run", "--verbose", "--format", "--sync", "--limit", "--cdp-url"], "formats": ["text", "jsonl"], "defaults": {"limit": 30}},
+            "open": {"arguments": ["text"], "description": "Open the newest saved conversation matching the title."},
+        },
+        "formats": ["text", "json"],
+        "default_format": "text",
+        "input": {
+            "prompt": "Arguments are joined with spaces. If omitted, stdin is used.",
+            "files": "Repeat --file for attachments. Paths are validated before browser automation.",
+            "model": "Gemini mode label (exact or unique substring), e.g. Auto, Helium, Neon, Carbon.",
+            "account": "Google account index (0, 1, ...) or email substring from accounts.json.",
+            "temporary": "Turn on Gemini temporary chat before submitting.",
+            "pick": "Repeat --pick to click visible UI text (or tool inside Upload & tools).",
+            "save": "Optional target file or directory. Bare --save writes a timestamped file in cwd.",
+        },
+        "examples": [
+            'geminicli --dry-run --model Neon "Summarize this"',
+            "geminicli --inspect --format json | jaq .",
+            'geminicli --file report.pdf --save ./answer.md "Analyze this"',
+            'cat prompt.md | geminicli --no-submit',
+            "geminicli backup --dry-run -v --format jsonl | jaq .",
+        ],
+    }
+
+
+def _visible_first(page, selectors: list[str], name: str, timeout: int = 15000):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    combined = page.locator(", ".join(selectors)).filter(visible=True).first
+    try:
+        combined.wait_for(state="visible", timeout=timeout)
+    except PlaywrightTimeoutError:
+        raise RuntimeError(f"could not find {name}; tried: {', '.join(selectors)}") from None
+    for selector in selectors:
+        loc = page.locator(selector).filter(visible=True).first
+        if loc.count():
+            return loc
+    return combined
+
+
+def _composer_mode(page) -> str:
+    return page.evaluate(
+        """(selectors) => {
+          const btn = selectors.map(s => document.querySelector(s)).find(Boolean);
+          return btn ? (btn.innerText || btn.getAttribute("aria-label") || "").trim() : "";
+        }""",
+        MODE_BUTTON_SELECTORS,
+    )
+
+
+def _open_mode_menu(page, settle_ms: int) -> bool:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    btn = page.locator(", ".join(MODE_BUTTON_SELECTORS)).filter(visible=True).first
+    if not btn.count():
+        return False
+    menu_items = page.locator('[data-test-id^="bard-mode-option-"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"]').filter(visible=True)
+    for _ in range(3):
+        btn.click()
+        try:
+            menu_items.first.wait_for(state="visible", timeout=max(settle_ms, 1500))
+            return True
+        except PlaywrightTimeoutError:
+            page.wait_for_timeout(400)
+    return False
+
+
+def _select_mode(page, mode: str, settle_ms: int) -> str:
+    _visible_first(page, MODE_BUTTON_SELECTORS, "mode picker", timeout=5000)
+    if not _open_mode_menu(page, settle_ms):
+        raise RuntimeError("could not open Gemini mode picker menu")
+    items = page.locator('[data-test-id^="bard-mode-option-"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="option"]').filter(visible=True)
+    count = items.count()
+    options: list[tuple[int, str]] = []
+    for i in range(count):
+        raw = items.nth(i).inner_text().strip()
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if lines:
+            options.append((i, " / ".join(lines)))
+    wanted = mode.casefold()
+    exact = [opt for opt in options if any(part.strip().casefold() == wanted for part in opt[1].split(" / "))]
+    partial = [opt for opt in options if wanted in opt[1].casefold()]
+    chosen = exact or (partial if len(partial) == 1 else [])
+    if not chosen:
+        page.keyboard.press("Escape")
+        avail = ", ".join(opt[1] for opt in options) or "none"
+        raise RuntimeError(f"model {mode!r} {'is ambiguous' if partial else 'not found'}; modes: {avail}")
+    items.nth(chosen[0][0]).click()
+    page.wait_for_timeout(settle_ms)
+    return chosen[0][1]
+
+
+def _click_ui_text(page, text: str, settle_ms: int, timeout: int = 4000) -> None:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    def try_click() -> bool:
+        candidates = [
+            page.get_by_role("menuitem", name=text, exact=False),
+            page.get_by_role("button", name=text, exact=False),
+            page.get_by_text(text, exact=False),
+        ]
+        for cand in candidates:
+            vis = cand.filter(visible=True)
+            if vis.count():
+                try:
+                    vis.first.click(timeout=timeout)
+                    return True
+                except PlaywrightTimeoutError:
+                    continue
+        return False
+
+    if try_click():
+        page.wait_for_timeout(settle_ms)
+        return
+    # Try opening the Upload and tools drawer if the label lives inside it.
+    for sel in TOOLS_BUTTON_SELECTORS:
+        tbtn = page.locator(sel).filter(visible=True).first
+        if tbtn.count():
+            tbtn.click()
+            page.wait_for_timeout(min(settle_ms, 600))
+            if try_click():
+                page.wait_for_timeout(settle_ms)
+                return
+            page.keyboard.press("Escape")
+            break
+    raise RuntimeError(f"could not click requested UI text: {text!r}")
+
+
+def _attach_files(page, files: list[Path], settle_ms: int) -> None:
+    if not files:
+        return
+    image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".mp4", ".mov", ".webm"}
+    all_media = all(p.suffix.casefold() in image_exts for p in files)
+    selector = 'input[type="file"][accept*="image"]' if all_media else 'input[type="file"]:not([accept*="image"])'
+    inp = page.locator(selector).first
+    if not inp.count():
+        inp = page.locator('input[type="file"]').first
+    if not inp.count():
+        raise RuntimeError("could not find Gemini file input")
+    inp.set_input_files([str(p) for p in files], timeout=10000)
+    page.wait_for_timeout(settle_ms)
+
+
+def inspect_gemini(cdp_url: str, url: str, settle_ms: int) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
+        page = browser.contexts[0].new_page()
+        session = page.context.new_cdp_session(page)
+        cdp_id = session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+        session.detach()
+        eprint(f"geminicli: cdp_id={cdp_id}")
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            _visible_first(page, PROMPT_SELECTORS, "prompt box", timeout=30000)
+            page.wait_for_timeout(settle_ms)
+            modes: list[str] = []
+            if _open_mode_menu(page, settle_ms):
+                modes = page.evaluate(
+                    """() => [...document.querySelectorAll('[data-test-id^="bard-mode-option-"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"]')]
+                       .map(el => (el.innerText || "").replace(/\\s+/g, " ").trim()).filter(Boolean)"""
+                )
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(200)
+            tools: list[str] = []
+            tools_btn = page.locator(", ".join(TOOLS_BUTTON_SELECTORS)).filter(visible=True).first
+            if tools_btn.count():
+                tools_btn.click()
+                page.wait_for_timeout(400)
+                tools = page.evaluate(
+                    """() => [...document.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"], button.toolbox-drawer-item-list-button')]
+                       .map(el => (el.innerText || el.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim()).filter(Boolean)"""
+                )
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(200)
+            snapshot_data = page.evaluate(
+                """() => {
+                  const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width>0 && r.height>0 && s.visibility!=="hidden" && s.display!=="none"; };
+                  const unique = arr => [...new Set(arr.map(x => x.replace(/\\s+/g, " ").trim()).filter(Boolean))];
+                  const buttons = unique([...document.querySelectorAll("button, a[role='button']")].filter(vis).map(el => el.innerText || el.getAttribute("aria-label") || ""));
+                  const conversations = unique([...document.querySelectorAll('a[href*="/app/"]')].map(el => el.innerText || el.getAttribute("aria-label") || ""));
+                  const file_inputs = [...document.querySelectorAll('input[type="file"]')].map(el => ({accept: el.getAttribute("accept") || "", cls: el.className || ""}));
+                  const prompt_inputs = [...document.querySelectorAll('div[role="textbox"], textarea')].filter(vis).map(el => ({tag: el.tagName.toLowerCase(), aria: el.getAttribute("aria-label") || "", placeholder: el.getAttribute("data-placeholder") || ""}));
+                  return {buttons, conversations: conversations.slice(0, 50), file_inputs, prompt_inputs};
+                }"""
+            )
+            return {
+                "cdp_id": cdp_id,
+                "url": page.url,
+                "composer_mode": _composer_mode(page),
+                "modes": modes,
+                "tools": list(dict.fromkeys(tools)),
+                **snapshot_data,
+            }
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+            browser.close()
+
+
+def browser_prompt(request: dict[str, Any]) -> dict[str, Any]:
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(request["cdp_url"], timeout=15000)
+        page = browser.contexts[0].new_page()
+        session = page.context.new_cdp_session(page)
+        cdp_id = session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+        session.detach()
+        eprint(f"geminicli: cdp_id={cdp_id}")
+        try:
+            page.goto(request["url"], wait_until="domcontentloaded", timeout=60000)
+            box = _visible_first(page, PROMPT_SELECTORS, "prompt box", timeout=30000)
+            page.wait_for_timeout(request["settle_ms"])
+            if "accounts.google.com" in page.url:
+                raise RuntimeError("Gemini is not authenticated in the CDP browser. Log in manually, then rerun.")
+            if request["temporary"]:
+                temp_btn = page.locator('button[aria-label*="temporary chat" i]').filter(visible=True).first
+                if not temp_btn.count():
+                    raise RuntimeError("Could not find temporary chat button")
+                temp_btn.click()
+                page.wait_for_timeout(request["settle_ms"])
+            chosen_mode = _select_mode(page, request["model"], request["settle_ms"]) if request["model"] else _composer_mode(page)
+            for pick in request["picks"]:
+                _click_ui_text(page, pick, request["settle_ms"])
+            _attach_files(page, request["files"], request["settle_ms"])
+            box = _visible_first(page, PROMPT_SELECTORS, "prompt box")
+            box.click()
+            box.fill(request["prompt"])
+            page.wait_for_timeout(min(request["settle_ms"], 500))
+            if request["submit"]:
+                btn = _visible_first(page, SEND_SELECTORS, "send button", timeout=10000)
+                btn.click()
+                page.wait_for_timeout(request["settle_ms"])
+            response = None
+            saved_to = None
+            if request["submit"] and request["save"]:
+                if not request["temporary"]:
+                    page.wait_for_url(LINK_RE, timeout=60000)
+                # Wait for response to appear and finish streaming.
+                page.wait_for_function(
+                    """() => {
+                      const stop = document.querySelector('button[aria-label*="Stop" i]');
+                      if (stop && stop.getClientRects().length) return false;
+                      const replies = document.querySelectorAll('model-response message-content, model-response');
+                      const last = replies[replies.length - 1];
+                      return Boolean(last && (last.innerText || "").trim());
+                    }""",
+                    timeout=300000,
+                    polling=500,
+                )
+                last_reply = page.locator("model-response").last
+                prev_text = ""
+                stable = 0
+                for _ in range(60):
+                    page.wait_for_timeout(500)
+                    cur_text = clean_label(last_reply.inner_text())
+                    stop_vis = page.locator('button[aria-label*="Stop" i]').filter(visible=True).count() > 0
+                    if not stop_vis and cur_text and cur_text == prev_text:
+                        stable += 1
+                        if stable >= 2:
+                            break
+                    else:
+                        prev_text = cur_text
+                        stable = 0
+                # Intercept clipboard write so user's clipboard is untouched.
+                page.evaluate("() => { navigator.clipboard.writeText = async text => { window.geminicliCopy = text; }; }")
+                copy_btn = last_reply.locator('button[aria-label="Copy"]').filter(visible=True).first
+                if copy_btn.count():
+                    copy_btn.scroll_into_view_if_needed(timeout=3000)
+                    copy_btn.click(timeout=10000)
+                    try:
+                        response = page.wait_for_function("window.geminicliCopy || false", timeout=4000).json_value()
+                    except Exception:
+                        response = None
+                if not isinstance(response, str) or not response.strip():
+                    content = last_reply.locator("message-content").last
+                    response = (content.inner_text() if content.count() else last_reply.inner_text()).strip()
+                target = save_path(request["save"]).resolve()
+                atomic(target, saved_markdown(page.url, request["prompt"], response).encode(), replace=True)
+                saved_to = str(target)
+            return {
+                "cdp_id": cdp_id,
+                "url": page.url,
+                "title": page.title(),
+                "submitted": request["submit"],
+                "mode": chosen_mode,
+                "temporary": request["temporary"],
+                "files": [str(f) for f in request["files"]],
+                "save": saved_to,
+                "response_chars": len(response) if response is not None else None,
+            }
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+            browser.close()
+
+
+@app.command(help=__doc__)
+def prompt_command(
+    words: list[str] = typer.Argument(None, help="Prompt words. Reads stdin when omitted."),
+    describe_schema: bool = typer.Option(False, "--describe", help="Print machine-readable CLI metadata and exit."),
+    file: list[Path] | None = typer.Option(None, "--file", "-f", help="File to attach. Repeatable."),
+    model: str | None = typer.Option(None, "--model", help="Gemini mode label, e.g. Auto, Helium, Neon, Carbon."),
+    account: str | None = typer.Option(None, "--account", "-a", help="Google account index (0, 1, ...) or email."),
+    temporary: bool = typer.Option(False, "--temporary", help="Turn on Gemini temporary chat."),
+    pick: list[str] | None = typer.Option(None, "--pick", help="Visible UI text or tool name to click. Repeatable."),
+    inspect_ui: bool = typer.Option(False, "--inspect", help="Inspect live Gemini labels and controls without submitting."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate and print the planned action without opening the browser."),
+    no_submit: bool = typer.Option(False, "--no-submit", help="Prepare the prompt in Gemini but do not submit."),
+    save: Path | None = typer.Option(None, "--save", help="Save the completed Gemini response to TARGET file or directory."),
+    cdp_url: str = typer.Option(CDP_URL, envvar="GEMINICLI_CDP_URL", help="Chrome DevTools Protocol endpoint."),
+    settle_ms: int = typer.Option(1000, "--settle-ms", min=0, help="Delay after UI actions, in milliseconds."),
+    format: str = typer.Option("text", "--format", help="Output format: text or json."),
+) -> None:
+    if describe_schema:
+        typer.echo(compact_json(describe()))
+        return
+    if format not in {"text", "json"}:
+        raise typer.BadParameter("--format must be text or json")
+    if save and no_submit:
+        raise typer.BadParameter("--save requires submission")
+    try:
+        url = gemini_app_url(account)
+        if inspect_ui:
+            result = inspect_gemini(cdp_url, url, settle_ms)
+            if format == "json":
+                typer.echo(compact_json(result))
+            else:
+                typer.echo(f"url\t{result['url']}")
+                for key in ["composer_mode", "modes", "tools", "conversations", "buttons", "file_inputs", "prompt_inputs"]:
+                    typer.echo(f"{key}\t{compact_json(result[key])}")
+            return
+        files = validate_files(file or [])
+        stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+        prompt = prompt_text(tuple(words or ()), stdin)
+        if save:
+            target = save.expanduser()
+            if not target.is_dir() and os.path.lexists(target):
+                raise ValueError(f"save target already exists: {target}")
+        request = {
+            "prompt": prompt,
+            "files": files,
+            "model": model,
+            "account": account,
+            "url": url,
+            "temporary": temporary,
+            "picks": pick or [],
+            "submit": not no_submit and not dry_run,
+            "save": save,
+            "cdp_url": cdp_url,
+            "settle_ms": settle_ms,
+        }
+        if dry_run:
+            typer.echo(compact_json({**request, "files": [str(f) for f in files], "save": str(save) if save else None}))
+            return
+        result = browser_prompt(request)
+    except Exception as exc:
+        typer.echo(f"geminicli: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if format == "json":
+        typer.echo(compact_json(result))
+    else:
+        action = "submitted" if result["submitted"] else "prepared"
+        typer.echo(result["save"] or f"{action}: {result['url']}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["backup"]:
+        backup_app(args=sys.argv[2:], prog_name="geminicli backup")
+    elif sys.argv[1:2] == ["open"]:
+        from conversation_open import open_app
+
+        open_app(MARKDOWN_DIR, "geminicli open", sys.argv[2:])
+    else:
+        app(args=normalize_save_args(sys.argv[1:]))
