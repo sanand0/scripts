@@ -10,7 +10,7 @@ fastmcp := "3.4.7"
 verify: test
 
 # Run the complete test suite, failing on the first test module with an error.
-test: test-git-sync test-drivegit test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-chatgpt-space test-feedlysync test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-usage test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-music-intro test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-weekly test-citeshift test-call test-meetcall test-meetjobs test-callprompt test-transcribe test-translate test-timestamp
+test: test-git-sync test-drivegit test-agentlog test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-chatgpt-space test-darwinbox test-feedlysync test-browsing-history test-fish-usage test-chatcli test-claudecli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-usage test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-music-intro test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-weekly test-citeshift test-call test-meetcall test-meetjobs test-callprompt test-transcribe test-translate test-timestamp
 
 # Test safe Git reconciliation with disposable local repositories.
 test-git-sync:
@@ -207,3 +207,7 @@ test-meetjobs:
 # Run caption matching and safe transcription queue contracts without model requests.
 test-callprompt:
     {{ pytest }} --with typer --with dateparser --with google-genai --with python-dotenv --with pyyaml pytest -q tests/test_callprompt.py
+
+# Run Darwinbox CLI tests without live HTTP or CDP calls.
+test-darwinbox:
+    {{ pytest }} --with typer --with httpx --with websocket-client pytest -q tests/test_darwinbox.py

@@ -1,0 +1,410 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer>=0.12", "httpx>=0.27", "websocket-client>=1.8"]
+# ///
+"""List and approve pending Darwinbox tasks using the backend API directly.
+
+Authenticates in-memory with cookies from Edge CDP (localhost:9222); no credentials
+are persisted and no browser tabs are opened or focused.
+
+Examples:
+  darwinbox tasks
+  darwinbox approve --dry-run
+  darwinbox approve --category leave_task --format jsonl | jaq .
+  darwinbox tasks --format json | jaq '.[] | [.category, .employee, .summary]'
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from contextlib import closing
+from html import unescape
+from typing import Any, Self
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import typer
+import websocket
+
+app = typer.Typer(help=__doc__, add_completion=False, no_args_is_help=True)
+
+DEFAULT_HOST = os.environ.get("DARWINBOX_HOST", "straive.darwinbox.com")
+DEFAULT_CDP = os.environ.get("DARWINBOX_CDP_URL", "http://localhost:9222")
+CSRF_FIELD = "pbqBeYWPUn"
+
+HIDDEN_SPAN_RE = re.compile(r'<span[^>]*class=["\'][^"\']*hidden[^"\']*["\'][^>]*>.*?</span>', re.IGNORECASE | re.DOTALL)
+SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+TAG_RE = re.compile(r"<[^>]+>")
+TABS_RE = re.compile(r"\blet\s+vertical_tabs\s*=\s*(\[.*?\]);", re.DOTALL)
+GOAL_URL_RE = re.compile(r"/goals/list/(\d+)")
+
+
+def _holiday_payload(t: dict[str, Any], c: str) -> dict[str, Any]:
+    return {"action": "approve", "id": t["id"], "opid": t["meta"].get("attachment_id", ""), "message": c}
+
+
+def _timesheet_payload(t: dict[str, Any], c: str) -> dict[str, Any]:
+    return {"timesheet_ids[]": t["id"], "action": "approve", "comment": c, "user_id": t["raw"].get("user_sql_id", "")}
+
+
+# Map Taskbox action_buttons[].name -> (endpoint, payload builder)
+TASK_ACTIONS: dict[str, tuple[str, Any]] = {
+    "leave_app_rej_approve": (
+        "/messages/LeaveActionEmailOrRequestPage",
+        lambda t, c: {"action": "approve", "Messages[id]": t["id"], "Leave[id]": t["meta"].get("attachment_id", ""), "Leave[manager_message]": c},
+    ),
+    "leave_response_revoke": (
+        "/messages/leaveAction",
+        lambda t, c: {"action": "revoke", "Leave[id]": t["id"], "Messages[id]": t["id"], "Leave[manager_message]": c, "Leave[employee_revoke_message]": c},
+    ),
+    "attendance_app_rej_accept": ("/request/process", lambda t, c: {"action": "accept", "id": t["id"], "managerresponse": c}),
+    "request_optional_holiday_approve": ("/Optionalholiday/process", _holiday_payload),
+    "request_flexible_holiday_approve": ("/leaves/FlexibleHolidays/process", _holiday_payload),
+    "request_leave_encash_approve": ("/leaves/leaves/leaveEncashProcess", _holiday_payload),
+    "checkin_app": ("/attendance/index/checkinaction", lambda t, _c: {"resource": f"app_{t['id']}"}),
+    "timesheet_app": ("/timesheet/TimeSheetsApi/processTimeSheets", _timesheet_payload),
+    "req_revoke_app": ("/timesheet/TimeSheetsApi/processTimeSheets", _timesheet_payload),
+    "sch_Approve": ("/request/schedulingRequestProcess", lambda t, c: {"action": "Approve", "id": t["id"], "message": c}),
+}
+
+
+def strip_html(value: Any) -> str:
+    """Return clean single-line text from an HTML snippet or scalar."""
+    if value is None:
+        return ""
+    text = TAG_RE.sub(" ", SCRIPT_STYLE_RE.sub(" ", HIDDEN_SPAN_RE.sub(" ", str(value))))
+    return " ".join(unescape(text).split())
+
+
+def is_api_ok(data: Any) -> bool:
+    return isinstance(data, dict) and data.get("status") in ("success", "Success", 1, "1", True)
+
+
+def api_message(data: Any, default_ok: str = "Approved") -> str:
+    """Extract a concise human-readable message from a Darwinbox API response."""
+    if not isinstance(data, dict):
+        return str(data)[:200]
+    for key in ("message", "error", "update"):
+        val = data.get(key)
+        if not isinstance(val, str) or not val:
+            continue
+        # Some endpoints (e.g. leaveAction) return a full HTML sidebar fragment in `update`.
+        if key == "update" and ("<div" in val or "<script" in val or "<style" in val):
+            continue
+        if cleaned := strip_html(val):
+            return cleaned[:200]
+    return default_ok if is_api_ok(data) else str(data)[:200]
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def cdp_cookies(cdp_url: str, host: str) -> httpx.Cookies:
+    """Fetch cookies for host from Edge CDP in-memory via Storage.getCookies."""
+    try:
+        ver = httpx.get(f"{cdp_url.rstrip('/')}/json/version", timeout=5)
+        ver.raise_for_status()
+        ws_url = ver.json()["webSocketDebuggerUrl"]
+    except Exception as exc:
+        raise RuntimeError(f"🔴 Edge CDP unavailable at {cdp_url}. Start Edge with --remote-debugging-port=9222.") from exc
+
+    with closing(websocket.create_connection(ws_url, timeout=10, suppress_origin=True)) as ws:
+        ws.send(json.dumps({"id": 1, "method": "Storage.getCookies"}))
+        while (msg := json.loads(ws.recv())).get("id") != 1:
+            pass
+    if "error" in msg:
+        raise RuntimeError(f"🔴 CDP Storage.getCookies failed: {msg['error']}")
+
+    host_l = host.lower().strip(".")
+    jar = httpx.Cookies()
+    count = 0
+    for c in msg.get("result", {}).get("cookies", []):
+        domain = c.get("domain", "").lower().lstrip(".")
+        if domain and (host_l == domain or host_l.endswith("." + domain)):
+            jar.set(c["name"], c["value"], domain=domain, path=c.get("path", "/"))
+            count += 1
+    if not count:
+        raise RuntimeError(f"🔴 No cookies found for {host}. Sign in first: edge open https://{host}")
+    return jar
+
+
+def parse_vertical_tabs(html: str) -> list[dict[str, Any]]:
+    """Extract assigned Taskbox categories from /tasksApi/GetTasks HTML."""
+    if not (match := TABS_RE.search(html)):
+        return []
+    return [t for t in json.loads(match.group(1)) if t.get("category", "assigned") == "assigned"]
+
+
+def parse_goal_plan_target(action_url: str) -> tuple[str, str] | None:
+    """Extract (user_id, goal_plan_id) from a PMS goal plan action_url."""
+    if not action_url:
+        return None
+    parsed = urlparse(action_url)
+    m = GOAL_URL_RE.search(parsed.path)
+    gp_id = parse_qs(parsed.query).get("gpID", [None])[0]
+    return (m.group(1), gp_id) if m and gp_id else None
+
+
+def normalize_task(category: str, cat_label: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a raw LoadTasksByCategory row into a uniform task dict."""
+    meta = row.get("meta") or {}
+    employee = meta.get("employee_name") or strip_html(row.get("Employee") or row.get("user_name"))
+    summary = meta.get("request_type") or strip_html(row.get("Task Name") or row.get("type")) or cat_label
+    details = meta.get("applied_for") or strip_html(
+        row.get("{alias_pms_new_goal_plan} Name") or row.get("applied_for") or row.get("Due Date")
+    )
+    if meta.get("applied_for_subtext"):
+        details = f"{details} ({meta['applied_for_subtext']})".strip()
+
+    buttons = row.get("action_buttons") or []
+    action_name = next((b.get("name", "") for b in buttons if b.get("name") in TASK_ACTIONS), "")
+    if not action_name and category == "new_goal_plan" and parse_goal_plan_target(meta.get("action_url", "")):
+        action_name = "goal_plan_approve"
+
+    return {
+        "category": category,
+        "category_label": cat_label,
+        "id": str(row.get("id") or row.get("task_id") or ""),
+        "employee": employee,
+        "summary": summary,
+        "details": details,
+        "action": action_name or "manual",
+        "action_url": meta.get("action_url", ""),
+        "buttons": [b.get("label", "") for b in buttons],
+        "meta": meta,
+        "raw": row,
+    }
+
+
+class DarwinboxClient:
+    """Direct HTTP client for Darwinbox using cookies from Edge CDP."""
+
+    def __init__(self, host: str = DEFAULT_HOST, cdp_url: str = DEFAULT_CDP) -> None:
+        self.host = host
+        self.client = httpx.Client(
+            base_url=f"https://{host}",
+            cookies=cdp_cookies(cdp_url, host),
+            headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json, text/plain, */*"},
+            timeout=30,
+            follow_redirects=True,
+        )
+        self._csrf: str | None = None
+        self._user: dict[str, Any] | None = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.client.close()
+
+    def _req(self, method: str, url: str, **kw: Any) -> Any:
+        r = self.client.request(method, url, **kw)
+        r.raise_for_status()
+        return r.json()
+
+    def csrf(self) -> str:
+        if not self._csrf:
+            data = self._req("GET", "/Commondata/getCSRF")
+            if not data.get("data"):
+                raise RuntimeError(f"🔴 Darwinbox session expired. Re-authenticate: edge open https://{self.host}")
+            self._csrf = data["data"]
+        return self._csrf
+
+    def whoami(self) -> dict[str, Any]:
+        if not self._user:
+            data = self._req("GET", "/Commondata/getemployeeDetails")
+            if not data.get("user_details"):
+                raise RuntimeError(f"🔴 Darwinbox session expired. Re-authenticate: edge open https://{self.host}")
+            self._user = data["user_details"]
+        return self._user
+
+    def list_tasks(self, category_filter: str | None = None) -> list[dict[str, Any]]:
+        tabs = parse_vertical_tabs(self.client.get("/tasksApi/GetTasks").text)
+        if not tabs:
+            self.whoami()
+            return []
+        token = self.csrf()
+        tasks: list[dict[str, Any]] = []
+        for tab in tabs:
+            cat_id = tab["id"]
+            if category_filter and category_filter.lower() not in (cat_id.lower(), tab.get("label", "").lower()):
+                continue
+            start, page_size = 0, 100
+            while True:
+                payload = self._req(
+                    "POST",
+                    "/tasksApi/LoadTasksByCategory",
+                    data={"category": cat_id, "request_type": cat_id, "type": "1", "start": str(start), "length": str(page_size), "limit": str(page_size), "table_data": "0", CSRF_FIELD: token},
+                )
+                rows = payload.get("data") or []
+                tasks.extend(normalize_task(cat_id, tab.get("label", cat_id), r) for r in rows)
+                start += len(rows)
+                if not rows or start >= int(payload.get("recordsTotal") or len(rows)):
+                    break
+        return tasks
+
+    def priority_quick_actions(self) -> dict[str, dict[str, Any]]:
+        """Fallback map of task_id -> quickAction approve descriptor from dashboardApi."""
+        uid = self.whoami()["user_id"]
+        data = self._req("GET", f"/dashboardApi/getPriorityTasks?user_id={uid}&skipLoader=true&count=50")
+        out: dict[str, dict[str, Any]] = {}
+        for group in data.get("tasks") or []:
+            details = group.get("details") or {}
+            for item in (details.values() if isinstance(details, dict) else details):
+                for act in (item.get("params") or {}).get("actions") or []:
+                    if act.get("actionType") == "approve" and act.get("quickAction") and act.get("url"):
+                        out[str(item.get("id") or "")] = act
+        return out
+
+    def approve_task(self, task: dict[str, Any], comment: str = "", quick_actions: dict[str, dict[str, Any]] | None = None) -> tuple[bool, str]:
+        """Approve a single normalized task. Returns (ok, message)."""
+        token, action = self.csrf(), task["action"]
+        if action in TASK_ACTIONS:
+            endpoint, build = TASK_ACTIONS[action]
+            data = self._req("POST", endpoint, data={**build(task, comment), CSRF_FIELD: token})
+            return is_api_ok(data), api_message(data)
+
+        if action == "goal_plan_approve":
+            if not (target := parse_goal_plan_target(task["action_url"])):
+                return False, f"Cannot parse goal plan URL: {task['action_url']}"
+            user_id, gp_id = target
+            gp = self._req("POST", "/Pmsapi/getEmployeeGoalPlan", json={"user_id": user_id, "goal_plan_id": gp_id, CSRF_FIELD: token})
+            payload: dict[str, Any] = {"user_id": user_id, "goal_plan_id": gp_id, CSRF_FIELD: token}
+            if gp.get("current_checkin_status"):
+                payload["checkin_approve"] = True
+                if comment:
+                    payload["overall_comment"] = comment
+            data = self._req("POST", "/Pmsapi/approveAllChanges", json=payload)
+            return is_api_ok(data), api_message(data)
+
+        if qa := (quick_actions or {}).get(task["id"]):
+            params = {**(qa.get("params") or {}), CSRF_FIELD: token}
+            if comment and "comment" in params:
+                params["comment"] = comment
+            data = self._req(qa.get("method", "POST"), qa["url"], data=params)
+            return is_api_ok(data), api_message(data)
+
+        return False, f"Manual action required ({', '.join(task['buttons']) or task['action_url']})"
+
+
+def filter_tasks(tasks: list[dict[str, Any]], name: str | None = None, task_id: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
+    out = tasks
+    if name:
+        needle = name.lower()
+        out = [t for t in out if needle in f"{t['employee']} {t['summary']} {t['details']}".lower()]
+    if task_id:
+        out = [t for t in out if t["id"] == task_id]
+    return out[:limit] if limit is not None else out
+
+
+def stream_row(row: dict[str, Any], fmt: str, columns: list[str], header_sent: list[bool], buf: list[dict[str, Any]]) -> None:
+    if fmt == "json":
+        buf.append(row)
+    elif fmt == "jsonl":
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+    else:
+        if not header_sent[0]:
+            print("\t".join(columns), flush=True)
+            header_sent[0] = True
+        print("\t".join(str(row.get(c, "")).replace("\t", " ") for c in columns), flush=True)
+
+
+@app.command()
+def whoami(
+    host: str = typer.Option(DEFAULT_HOST, "--host", help="Darwinbox host"),
+    cdp_url: str = typer.Option(DEFAULT_CDP, "--cdp-url", help="Edge CDP endpoint"),
+    fmt: str = typer.Option("text", "--format", help="Output format: text|json"),
+) -> None:
+    """Show the currently authenticated Darwinbox user from Edge cookies."""
+    with DarwinboxClient(host, cdp_url) as db:
+        u = db.whoami()
+    info = {k: u.get(k, "") for k in ("user_id", "employee_no", "name", "email", "role")}
+    print(json.dumps(info, indent=2, ensure_ascii=False) if fmt == "json" else f"{info['name']} ({info['employee_no']}, id={info['user_id']}) <{info['email']}>")
+
+
+@app.command()
+def tasks(
+    category: str | None = typer.Option(None, "--category", "-c", help="Filter by category id or label"),
+    name: str | None = typer.Option(None, "--name", help="Filter by substring in employee/task/details"),
+    limit: int | None = typer.Option(None, "--limit", "-n", help="Max tasks to show"),
+    fmt: str = typer.Option("text", "--format", help="Output format: text|json|jsonl"),
+    host: str = typer.Option(DEFAULT_HOST, "--host", help="Darwinbox host"),
+    cdp_url: str = typer.Option(DEFAULT_CDP, "--cdp-url", help="Edge CDP endpoint"),
+) -> None:
+    """List pending tasks across all Darwinbox Taskbox categories."""
+    t0 = time.monotonic()
+    with DarwinboxClient(host, cdp_url) as db:
+        items = filter_tasks(db.list_tasks(category), name=name, limit=limit)
+    cols = ["category", "id", "employee", "summary", "details", "action"]
+    header_sent, buf = [False], []
+    for t in items:
+        stream_row({k: t[k] for k in (*cols, "action_url")}, fmt, cols, header_sent, buf)
+    if fmt == "json":
+        print(json.dumps(buf, indent=2, ensure_ascii=False))
+    approvable = sum(1 for t in items if t["action"] != "manual")
+    log(f"🟢 {len(items)} pending ({approvable} auto-approvable, {len(items) - approvable} manual) in {time.monotonic() - t0:.1f}s")
+
+
+@app.command()
+def approve(
+    category: str | None = typer.Option(None, "--category", "-c", help="Only approve this category"),
+    name: str | None = typer.Option(None, "--name", help="Filter by substring in employee/task/details"),
+    task_id: str | None = typer.Option(None, "--id", help="Approve a single task ID"),
+    comment: str = typer.Option("", "--comment", help="Optional approval comment"),
+    limit: int | None = typer.Option(None, "--limit", "-n", help="Max tasks to process"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview approvals without submitting"),
+    fmt: str = typer.Option("text", "--format", help="Output format: text|json|jsonl"),
+    host: str = typer.Option(DEFAULT_HOST, "--host", help="Darwinbox host"),
+    cdp_url: str = typer.Option(DEFAULT_CDP, "--cdp-url", help="Edge CDP endpoint"),
+) -> None:
+    """Automatically approve all approvable pending Darwinbox tasks."""
+    t0, ok_n, skip_n, fail_n = time.monotonic(), 0, 0, 0
+    cols = ["status", "category", "id", "employee", "summary", "details", "message"]
+    header_sent, buf = [False], []
+
+    with DarwinboxClient(host, cdp_url) as db:
+        items = filter_tasks(db.list_tasks(category), name=name, task_id=task_id, limit=limit)
+        if not items:
+            log("🟢 No pending tasks.")
+            if fmt == "json":
+                print("[]")
+            return
+        quick = db.priority_quick_actions() if any(t["action"] == "manual" for t in items) else {}
+
+        for t in items:
+            if t["action"] == "manual" and t["id"] not in quick:
+                status, msg = "skipped", f"Manual action required ({t['action_url'] or ', '.join(t['buttons'])})"
+                skip_n += 1
+                log(f"🟡 skip  {t['category']:18s} {t['employee']} — {t['summary']} ({msg})")
+            elif dry_run:
+                status, msg = "dry-run", f"Would approve via {t['action']}"
+                ok_n += 1
+                log(f"🟢 dry   {t['category']:18s} {t['employee']} — {t['summary']} ({t['details']})")
+            else:
+                ok, msg = db.approve_task(t, comment=comment, quick_actions=quick)
+                status = "approved" if ok else "failed"
+                ok_n, fail_n = ok_n + int(ok), fail_n + int(not ok)
+                log(f"{'🟢 ok  ' if ok else '🔴 fail'}  {t['category']:18s} {t['employee']} — {t['summary']} ({msg})")
+
+            stream_row({**{k: t[k] for k in ("category", "id", "employee", "summary", "details", "action")}, "status": status, "message": msg}, fmt, cols, header_sent, buf)
+
+    if fmt == "json":
+        print(json.dumps(buf, indent=2, ensure_ascii=False))
+    verb = "would approve" if dry_run else "approved"
+    prefix = "🔴" if fail_n else ("🟡" if skip_n and not ok_n else "🟢")
+    log(f"{prefix} {ok_n} {verb}, {skip_n} skipped, {fail_n} failed in {time.monotonic() - t0:.1f}s")
+    if fail_n:
+        raise typer.Exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        app()
+    except RuntimeError as exc:
+        log(str(exc))
+        raise typer.Exit(1) from exc
