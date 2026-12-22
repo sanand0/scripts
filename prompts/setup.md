@@ -2,6 +2,21 @@
 
 Prompts for setup.{fish,bash}, setup/*
 
+## Sync screen recorder, 22 Dec 2026
+
+<!--
+cd ~/code/scripts
+claude --model opus --effort medium
+-->
+
+Add a fish function `phonerecordings` in setup.fish that uses rsync command to move (copy and delete) all non-hidden files
+from `termux-phone:~/storage/dcim/ScreenRecorder/*`
+and `termux-phone:~/storage/shared/Recordings/*`
+to `~/Downloads/`.
+Test it.
+
+<!-- claude --resume 93011f98-c793-4ada-a1a1-c4a9b10a82a6 -->
+
 ## Termux background SSH and battery, 12–14 Dec 2026
 
 <!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->

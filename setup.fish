@@ -184,6 +184,17 @@ abbr --add temperature-gpu 'nvidia-smi --query-gpu=temperature.gpu --format=csv,
 # Adjust mic volume. mic-volume 2.0 increases volume by 2.0x, mic-volume 1.0 is default.
 abbr --add mic-volume 'wpctl set-volume @DEFAULT_AUDIO_SOURCE@'
 
+# Show phone screen via tailscale. After phone reboot, connect on USB, run `adb -d tcpip 5555`, unplug.
+abbr --add phonescreen 'scrcpy --tcpip=redmi-note-14-pro-5g --keep-active --no-audio'
+
+# Hidden files include Android's .trashed-* files. --backup keeps any same-named file in ~/Downloads as FILE~
+function phonerecordings --description "Move screen & audio recordings from phone to ~/Downloads"
+    rsync -rtvh --progress --omit-dir-times --exclude='.*' --backup --remove-source-files \
+        termux-phone:storage/dcim/ScreenRecorder/ \
+        :storage/shared/Recordings/ \
+        ~/Downloads/
+end
+
 # 7zz is a faster, better 7z (installed via mise use -g github:ip7z/7zip)
 # abbr --add 7z 7zz
 # But prefer .tar.zstd for speed and compression
