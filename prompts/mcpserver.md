@@ -1,5 +1,38 @@
 # MCP Server
 
+## Modernize, enable on Claude and Gemini, 22 Dec 2026
+
+<!--
+cd ~/code/scripts/
+claude --model opus --effort high
+-->
+
+I'd like `mcpserver.py` to work on Claude and Gemini, apart from ChatGPT.
+Currently, I use `npx @wonderwhy-er/desktop-commander@latest remote` - https://mcp.desktopcommander.app/ - to do something similar, and it works well, so any learnings from its architecture and approach can help us.
+Set it up so that I can use `mcpserver.py` as an MCP server on Claude and Gemini as well, and test it out.
+Feel free to use Edge via CDP localhost:9222 (devtools skill, prefer background browsing) to test out on claude.ai, chatgpt.com, gemini.google.com.
+My system is running `mcpserver -p ~/Downloads,~/code,~/r2,~/Dropbox/notes:ro,~/Dropbox/Apps:ro,~/Documents,~/Music:ro,~/Dropbox/Anand:ro` right now. Feel free to kill it and restart with any parameters.
+It's also running desktop-commander - which too can be stopped / restarted.
+
+---
+
+Name the MCP server @LocalMCP2 on all three apps - I want to refer to it as @LocalMCP2 everywhere.
+Create a separate tunnel for mcpserver and clearly document it (e.g. the cf commands required to set it up).
+I don't use the `pages` script any more. Archive it (move it to archive/ and update README.md, etc.)
+Test as required.
+
+---
+
+I enable Cloudflare tunnels via `cloudflared tunnel run --token (secret CLOUDFLARE_TUNNEL_LOCALHOST_TOKEN)` only for forms.s-anand.net.
+Delete the routes for pages and auth-pages. Retain forms.s-anand.net.
+Nothing else was using the old localhost tunnel that I know of.
+Update ~/Dropbox/notes/cloudflare.md.
+Clean up unnecessary files, config, code, etc. Commit files you changed in this repo (including prompts/mcpserver.md). Don't push.
+
+<!-- claude --resume e3b15d28-4af5-4b40-9675-93c975bbb05a -->
+
+## Rotate events.jsonl monthly, 12 Nov 2026
+
 <!--
 cd ~/code/scripts
 codex --model gpt-6.1-sol --config model_reasoning_effort=medium

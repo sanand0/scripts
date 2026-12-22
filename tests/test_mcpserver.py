@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -30,6 +32,10 @@ def isolate_log_dir(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(mcpserver, "LOG_DIR", tmp_path / "logs")
 
 
+KEY = "k" * 32
+CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+
+
 class BashContext:
     request_id = "test-request"
 
@@ -48,9 +54,10 @@ def test_http_app_uses_mcp2428_endpoint() -> None:
     assert [route.path for route in app.routes] == ["/mcp2428"]
 
 
-def test_main_starts_http_server_without_cloudflare_token(monkeypatch) -> None:
+def test_main_starts_http_server_with_auth(monkeypatch) -> None:
     calls = []
-    monkeypatch.delenv("CLOUDFLARE_TUNNEL_LOCALHOST_TOKEN", raising=False)
+    monkeypatch.setenv("MCPSERVER_KEY", KEY)
+    monkeypatch.setattr(mcpserver.mcp, "auth", None)
     monkeypatch.setattr(sys, "argv", ["mcpserver.py"])
     monkeypatch.setattr(mcpserver, "log_startup_record", lambda: {})
     monkeypatch.setattr(mcpserver.mcp, "run", lambda **kwargs: calls.append(kwargs))
@@ -63,6 +70,129 @@ def test_main_starts_http_server_without_cloudflare_token(monkeypatch) -> None:
         "path": "/mcp2428",
         "stateless_http": True,
     }]
+    assert isinstance(mcpserver.mcp.auth, mcpserver.OwnerOAuthProvider)
+
+
+@pytest.mark.parametrize("key", ["", "short"])
+def test_main_refuses_to_start_without_a_strong_key(monkeypatch, key) -> None:
+    monkeypatch.setenv("MCPSERVER_KEY", key)
+    monkeypatch.setattr(sys, "argv", ["mcpserver.py"])
+    monkeypatch.setattr(mcpserver.mcp, "run", lambda **kwargs: pytest.fail("started without auth"))
+
+    with pytest.raises(SystemExit, match="MCPSERVER_KEY"):
+        mcpserver.main()
+
+
+def oauth_exercise(monkeypatch, tmp_path, steps):
+    """Run async `steps(client, new_client)` against an authenticated app. new_client() simulates a restart."""
+    state = tmp_path / "cache" / "oauth.json"
+
+    async def run():
+        @contextlib.asynccontextmanager
+        async def new_client():
+            monkeypatch.setattr(mcpserver.mcp, "auth", mcpserver.OwnerOAuthProvider(KEY, state))
+            app = mcpserver.mcp.http_app(path=mcpserver.MCP_PATH, stateless_http=True)
+            async with app.lifespan(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=mcpserver.PUBLIC_URL
+            ) as client:
+                yield client
+
+        async with new_client() as client:
+            await steps(client, new_client)
+
+    asyncio.run(run())
+    return state
+
+
+async def list_tools_status(client, token=None) -> int:
+    headers = {"Accept": "application/json, text/event-stream"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    return (await client.post(mcpserver.MCP_PATH, json=body, headers=headers)).status_code
+
+
+async def register(client, redirect=CLAUDE_CALLBACK, name="Claude"):
+    return await client.post("/register", json={
+        "client_name": name, "redirect_uris": [redirect], "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+    })
+
+
+async def start_login(client, client_id, verifier="v" * 43) -> str:
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    response = await client.get("/authorize", params={
+        "client_id": client_id, "redirect_uri": CLAUDE_CALLBACK, "response_type": "code",
+        "code_challenge": challenge, "code_challenge_method": "S256", "state": "s1",
+    })
+    return parse_qs(urlsplit(response.headers["location"]).query)["ticket"][0]
+
+
+def test_oauth_needs_the_key_then_survives_restart_and_refresh(tmp_path, monkeypatch) -> None:
+    async def steps(client, new_client):
+        response = await client.post(mcpserver.MCP_PATH, json={})
+        assert response.status_code == 401
+        metadata_url = f"{mcpserver.PUBLIC_URL}/.well-known/oauth-protected-resource{mcpserver.MCP_PATH}"
+        assert metadata_url in response.headers["www-authenticate"]
+        assert (await client.get(metadata_url)).json()["resource"] == mcpserver.PUBLIC_URL + mcpserver.MCP_PATH
+        assert await list_tools_status(client, "wrong") == 401
+        assert await list_tools_status(client, KEY) == 200
+
+        client_id = (await register(client, name="<b>Claude</b>")).json()["client_id"]
+        ticket = await start_login(client, client_id)
+        page = await client.get("/approve", params={"ticket": ticket})
+        assert "&lt;b&gt;Claude" in page.text and CLAUDE_CALLBACK in page.text and "code=" not in page.text
+        assert (await client.post("/approve", data={"ticket": ticket, "key": "wrong"})).status_code == 403
+        approved = await client.post("/approve", data={"ticket": ticket, "key": KEY})
+        location = approved.headers["location"]
+        assert location.startswith(CLAUDE_CALLBACK + "?")
+        code = parse_qs(urlsplit(location).query)["code"][0]
+        assert (await client.post("/approve", data={"ticket": ticket, "key": KEY})).status_code == 400
+
+        grant = {
+            "grant_type": "authorization_code", "code": code, "client_id": client_id,
+            "redirect_uri": CLAUDE_CALLBACK,
+        }
+        stolen = await client.post("/token", data={**grant, "code_verifier": "x" * 43})
+        assert stolen.json()["error"] == "invalid_grant"
+        token = (await client.post("/token", data={**grant, "code_verifier": "v" * 43})).json()
+        assert token["expires_in"] == mcpserver.ACCESS_TOKEN_SECONDS
+        assert await list_tools_status(client, token["access_token"]) == 200
+
+        async with new_client() as restarted:
+            assert await list_tools_status(restarted, token["access_token"]) == 200
+            refresh = {"grant_type": "refresh_token", "refresh_token": token["refresh_token"], "client_id": client_id}
+            renewed = (await restarted.post("/token", data=refresh)).json()
+            assert await list_tools_status(restarted, token["access_token"]) == 401
+            assert await list_tools_status(restarted, renewed["access_token"]) == 200
+
+    state = oauth_exercise(monkeypatch, tmp_path, steps)
+    assert state.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("redirect, status", [
+    (CLAUDE_CALLBACK, 201),
+    ("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123-mcp_example_com", 201),
+    ("https://oauth-redirect.googleusercontent.com/r/someone-elses-project", 400),
+    ("https://claude.ai.evil.example/api/mcp/auth_callback", 400),
+    ("https://claude.ai@evil.example/api/mcp/auth_callback", 400),
+    ("http://localhost:3000/callback", 400),
+])
+def test_oauth_registers_only_known_apps(tmp_path, monkeypatch, redirect, status) -> None:
+    async def steps(client, _):
+        assert (await register(client, redirect)).status_code == status
+
+    oauth_exercise(monkeypatch, tmp_path, steps)
+
+
+def test_oauth_registration_drops_unknown_redirects(tmp_path, monkeypatch) -> None:
+    async def steps(client, _):
+        response = await client.post("/register", json={
+            "redirect_uris": [CLAUDE_CALLBACK, "https://evil.example/cb"], "token_endpoint_auth_method": "none",
+        })
+        assert response.json()["redirect_uris"] == [CLAUDE_CALLBACK]
+
+    oauth_exercise(monkeypatch, tmp_path, steps)
 
 
 def test_trim_long_lines_keeps_each_line_under_50kb() -> None:
@@ -149,16 +279,18 @@ def test_run_bash_command_records_nonzero_timeout_and_cwd(tmp_path) -> None:
 
 def test_run_bash_command_does_not_leak_mcpserver_uv_environment(monkeypatch) -> None:
     server_bin = str(Path(sys.executable).parent)
+    monkeypatch.setenv("MCPSERVER_KEY", KEY)
     monkeypatch.setenv("VIRTUAL_ENV", str(Path(sys.executable).parent.parent))
     monkeypatch.setenv("UV_RUN_RECURSION_DEPTH", "1")
     monkeypatch.setenv("PATH", f"{server_bin}:/usr/bin")
 
     output, result = mcpserver.run_bash_command(
-        "env | grep -E '^(VIRTUAL_ENV|UV_RUN_RECURSION_DEPTH|PATH)=' || true",
+        "env | grep -E '^(MCPSERVER_KEY|VIRTUAL_ENV|UV_RUN_RECURSION_DEPTH|PATH)=' || true",
         timeout_ms=1000,
     )
 
     assert result["exit_code"] == 0
+    assert "MCPSERVER_KEY=" not in output
     assert "VIRTUAL_ENV=" not in output
     assert "UV_RUN_RECURSION_DEPTH=" not in output
     assert server_bin not in output
@@ -1011,6 +1143,7 @@ def test_server_instructions_are_returned_on_initialize() -> None:
 
     result = asyncio.run(initialize())
 
+    assert result.serverInfo.name == "LocalMCP2"  # Gemini shows this as the @name
     assert result.instructions == mcpserver.SERVER_INSTRUCTIONS
     assert "Prefer read_file/read_files/search/list_directory/file_info" in result.instructions
     assert "Never automatically retry bash" in result.instructions
@@ -1252,6 +1385,8 @@ def test_tool_call_audit_logs_structured_error(tmp_path, capsys, monkeypatch) ->
 def test_main_can_opt_back_into_stateful_http(monkeypatch) -> None:
     calls = []
     monkeypatch.setenv("MCPSERVER_STATEFUL_HTTP", "1")
+    monkeypatch.setenv("MCPSERVER_KEY", KEY)
+    monkeypatch.setattr(mcpserver.mcp, "auth", None)
     monkeypatch.setattr(sys, "argv", ["mcpserver.py"])
     monkeypatch.setattr(mcpserver, "log_startup_record", lambda: {})
     monkeypatch.setattr(mcpserver.mcp, "run", lambda **kwargs: calls.append(kwargs))

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
-# Run mcpserver.py through dev.sh, then start the LocalMCP2 OpenAI tunnel.
+# Run mcpserver.py through dev.sh, then connect it to ChatGPT (OpenAI tunnel)
+# and to Claude and Gemini (Cloudflare tunnel + OAuth).
 # All arguments are passed to dev.sh before its `--` separator.
 
 set -euo pipefail
@@ -10,6 +11,8 @@ ENV_FILE="$SCRIPT_DIR/.env"
 TUNNEL_ALIAS="localmcp2"
 TUNNEL_ID="tunnel_6ab0b44c148c8191ab70479ddbf9baca"
 MCP_URL="http://127.0.0.1:2428/mcp2428"
+PUBLIC_URL="https://mcp.s-anand.net/mcp2428"
+CLOUDFLARED_LOG="$HOME/.local/state/tunnel-client/logs/cloudflared.log"
 MAX_POLL_AGE_SECONDS="${MCPSERVER_MAX_POLL_AGE_SECONDS:-90}"
 WATCHDOG_INTERVAL_SECONDS="${MCPSERVER_WATCHDOG_INTERVAL_SECONDS:-10}"
 WATCHDOG_REPAIR_TIMEOUT_SECONDS="${MCPSERVER_WATCHDOG_REPAIR_TIMEOUT_SECONDS:-45}"
@@ -28,7 +31,11 @@ usage() {
 Usage: mcpserver [DEV.SH OPTIONS]
 
 Run mcpserver.py in dev.sh, wait for it to become reachable, then start the
-LocalMCP2 OpenAI tunnel. All options are passed to dev.sh as before.
+LocalMCP2 OpenAI tunnel (ChatGPT) and the Cloudflare tunnel (Claude, Gemini).
+All options are passed to dev.sh as before.
+
+Claude, Gemini: add https://mcp.s-anand.net/mcp2428 as a custom connector, and
+approve it with MCPSERVER_KEY from ~/code/scripts/.env. See setup/localmcp.md.
 
 Examples:
   mcpserver
@@ -72,16 +79,25 @@ if [[ ! -r "$ENV_FILE" ]]; then
   exit 1
 fi
 
-if ! (
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
-  [[ -n ${OPENAI_API_KEY_LOCALMCP2:-} ]]
-); then
+env_value() {
+  (
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    printf '%s' "${!1:-}"
+  )
+}
+
+if [[ -z "$(env_value OPENAI_API_KEY_LOCALMCP2)" ]]; then
   printf 'ERROR: OPENAI_API_KEY_LOCALMCP2 is missing from %s\n' "$ENV_FILE" >&2
   exit 1
 fi
+
+MCPSERVER_KEY="$(env_value MCPSERVER_KEY)"
+if [[ ${#MCPSERVER_KEY} -lt 32 ]]; then
+  printf 'ERROR: MCPSERVER_KEY is missing or short. Run:\n  echo MCPSERVER_KEY=$(openssl rand -hex 32) >> %s\n' "$ENV_FILE" >&2
+  exit 1
+fi
+export MCPSERVER_KEY
 
 if [[ ! -t 0 ]]; then
   printf 'ERROR: mcpserver must be started from an interactive terminal\n' >&2
@@ -90,8 +106,10 @@ fi
 
 server_pid=""
 watchdog_pid=""
+cloudflared_pid=""
 tunnel_managed=false
 cleanup() {
+  [[ -z "$cloudflared_pid" ]] || kill "$cloudflared_pid" 2>/dev/null || true
   [[ -z "$watchdog_pid" ]] || kill "$watchdog_pid" 2>/dev/null || true
   if [[ "$tunnel_managed" == true ]]; then
     tunnel-client runtimes stop "$TUNNEL_ALIAS" --json >/dev/null 2>&1 || true
@@ -123,12 +141,15 @@ tunnel_is_healthy() {
 }
 
 connect_tunnel() {
+  # Health needs one completed poll. The default first poll waits 30s for work.
   (
     set -a
     # shellcheck disable=SC1090
     source "$ENV_FILE"
     set +a
-    MCP_STARTUP_WAIT_TIMEOUT=10s tunnel-client runtimes connect \
+    MCP_EXTRA_HEADERS="Authorization: Bearer $MCPSERVER_KEY" \
+      CONTROL_PLANE_INITIAL_POLL_TIMEOUT=1s \
+      MCP_STARTUP_WAIT_TIMEOUT=10s tunnel-client runtimes connect \
       --alias "$TUNNEL_ALIAS" \
       --tunnel-id "$TUNNEL_ID" \
       --runtime-api-key env:OPENAI_API_KEY_LOCALMCP2 \
@@ -148,6 +169,28 @@ log_watchdog_snapshot() {
       --require-control-plane-poll \
       --json 2>&1 || true
   } >>"$WATCHDOG_LOG"
+}
+
+run_cloudflared() {
+  # cloudflared reconnects by itself after network changes. Restart it only if it exits.
+  # Like watch_tunnel, this runs in a background subshell. The parent stops it.
+  local pid=""
+  trap - EXIT INT
+  trap 'kill "$pid" 2>/dev/null; exit' TERM
+  while true; do
+    TUNNEL_TOKEN="$(env_value CLOUDFLARE_TUNNEL_MCPSERVER_TOKEN)" \
+      cloudflared tunnel --no-autoupdate --logfile "$CLOUDFLARED_LOG" run >/dev/null 2>&1 &
+    pid=$!
+    wait "$pid" || true
+    sleep 10 &
+    pid=$!
+    wait "$pid" || true
+  done
+}
+
+public_url_is_ready() {
+  # 401 proves that Cloudflare reaches this server AND that it demands auth.
+  [[ "$(curl --silent --request POST --output /dev/null --max-time 5 --write-out '%{http_code}' "$PUBLIC_URL" || true)" == 401 ]]
 }
 
 watch_tunnel() {
@@ -184,7 +227,7 @@ watch_tunnel() {
 
 # Start the MCP server first so an existing or new tunnel can reach it.
 status_line "Starting MCP server at $MCP_URL..."
-dev_args=(-v "$SCRIPT_DIR/mcpserver.py:$SCRIPT_DIR/mcpserver.py:ro")
+dev_args=(-v "$SCRIPT_DIR/mcpserver.py:$SCRIPT_DIR/mcpserver.py:ro" -e MCPSERVER_KEY)
 if [[ -n "${MCPSERVER_STATEFUL_HTTP:-}" ]]; then
   dev_args+=(-e "MCPSERVER_STATEFUL_HTTP=$MCPSERVER_STATEFUL_HTTP")
 fi
@@ -209,6 +252,12 @@ if ! kill -0 "$server_pid" 2>/dev/null; then
   printf 'ERROR: MCP server exited while another process is answering at %s\n' "$MCP_URL" >&2
   wait "$server_pid" || exit $?
   exit 1
+fi
+
+# Start both tunnels together: each takes several seconds.
+if [[ -n "$(env_value CLOUDFLARE_TUNNEL_MCPSERVER_TOKEN)" ]] && command -v cloudflared >/dev/null 2>&1; then
+  run_cloudflared &
+  cloudflared_pid=$!
 fi
 
 if tunnel_is_healthy; then
@@ -241,7 +290,20 @@ until tunnel_is_healthy; do
   sleep 0.25
 done
 
-status_line "LocalMCP2 is ready at $MCP_URL"
+status_line "🟢 ChatGPT: LocalMCP2 is ready at $MCP_URL"
+
+# Claude and Gemini are optional: ChatGPT keeps working if this tunnel is blocked.
+if [[ -z "$cloudflared_pid" ]]; then
+  status_line "🟡 Claude, Gemini: off. Needs cloudflared and CLOUDFLARE_TUNNEL_MCPSERVER_TOKEN in $ENV_FILE"
+else
+  deadline=$((SECONDS + 20))
+  until public_url_is_ready || ((SECONDS >= deadline)); do sleep 0.5; done
+  if public_url_is_ready; then
+    status_line "🟢 Claude, Gemini: ready at $PUBLIC_URL"
+  else
+    status_line "🟡 Claude, Gemini: $PUBLIC_URL is not reachable yet; still retrying. This network may block port 7844. See: tail $CLOUDFLARED_LOG"
+  fi
+fi
 watch_tunnel &
 watchdog_pid=$!
 wait "$server_pid"

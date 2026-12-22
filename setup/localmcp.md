@@ -1,7 +1,20 @@
-# LocalMCP2: ChatGPT to local MCP through an OpenAI tunnel
+# LocalMCP2: ChatGPT, Claude and Gemini to local MCP
 
-LocalMCP2 lets ChatGPT call `mcpserver.py` on this laptop without exposing the
-server directly to the internet. OpenAI's
+LocalMCP2 lets ChatGPT, Claude and Gemini call `mcpserver.py` on this laptop.
+Every request needs auth, because the server runs shell commands.
+
+| App | Route | Auth |
+| --- | --- | --- |
+| ChatGPT | OpenAI tunnel | `tunnel-client` adds `Authorization: Bearer $MCPSERVER_KEY` |
+| Claude, Gemini | `https://mcp.s-anand.net/mcp2428` via Cloudflare tunnel | OAuth, approved once with `MCPSERVER_KEY` |
+| Scripts, other MCP clients | either URL | `Authorization: Bearer $MCPSERVER_KEY` |
+
+Refer to it as `@LocalMCP2` in all three. In ChatGPT and Gemini, pick it from the `@` menu. Claude's
+`@` menu does not list connectors ("No matches"): type the name anyway and Claude uses it.
+
+To add Claude or Gemini, see [Connect Claude and Gemini](#connect-claude-and-gemini).
+
+For ChatGPT, OpenAI's
 [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 uses an outbound HTTPS connection from `tunnel-client`; requests are forwarded
 to the private MCP endpoint on localhost. The ChatGPT-side steps follow
@@ -15,7 +28,7 @@ ChatGPT plugin LocalMCP2
   -> mcpserver.py in the dev.sh container
 ```
 
-This is a private, developer-mode connection. Secure MCP Tunnel does not make
+The ChatGPT plugin is a private, developer-mode connection. Secure MCP Tunnel does not make
 the plugin eligible for public distribution; public plugins need a stable,
 publicly reachable HTTPS MCP endpoint.
 
@@ -39,7 +52,7 @@ mcpserver -p ~/code/scripts,~/code/talks,~/Downloads,~/code:ro,~/r2:ro
 
 The [mcpserver wrapper](../mcpserver):
 
-1. Validates `OPENAI_API_KEY_LOCALMCP2` in `~/code/scripts/.env`.
+1. Validates `OPENAI_API_KEY_LOCALMCP2` and `MCPSERVER_KEY` in `~/code/scripts/.env`.
 2. Starts `dev.sh <options> -- mcpserver.py` and proves the MCP listener is reachable.
 3. Reuses the managed `localmcp2` runtime only when it points at the expected
    MCP URL, is ready, and has completed a successful control-plane poll.
@@ -50,11 +63,103 @@ The [mcpserver wrapper](../mcpserver):
    no successful control-plane poll has been observed for 90 seconds, it logs a
    snapshot and recreates the managed runtime using the same tunnel ID.
 
-Ctrl-C or an MCP server exit also stops the managed tunnel runtime, so ChatGPT
-does not keep routing calls to a dead local endpoint. Tunnel health uses
+It also runs `cloudflared` for Claude and Gemini, and checks that the public URL
+answers 401: reachable, and demanding auth. If this fails, it shows 🟡 and ChatGPT
+keeps working. `cloudflared` reconnects by itself after network changes.
+
+Ctrl-C or an MCP server exit also stops both tunnels, so apps
+do not keep routing calls to a dead local endpoint. Tunnel health uses
 `tunnel-client health --require-control-plane-poll`, not process liveness alone.
 
-## One-time setup
+## Connect Claude and Gemini
+
+One-time setup in `~/code/scripts/.env` (`mcpserver` will not start without the key):
+
+```bash
+echo MCPSERVER_KEY=$(openssl rand -hex 32) >> ~/code/scripts/.env
+```
+
+`CLOUDFLARE_TUNNEL_MCPSERVER_TOKEN` must also be there. See [Cloudflare tunnel](#cloudflare-tunnel).
+
+With `mcpserver` running, copy the key: `sed -n 's/^MCPSERVER_KEY=//p' ~/code/scripts/.env | xclip -selection clipboard`
+
+**Claude**: open <https://claude.ai/customize/connectors?modal=add-custom-connector>,
+enter `https://mcp.s-anand.net/mcp2428` and select **Continue**. Change the name to `LocalMCP2`
+(Claude suggests `S-anand MCP`), then select **Add** and **Connect**.
+Paste the key on the approval page. It then works on web, desktop and mobile.
+
+**Gemini**: open <https://gemini.google.com/customize/connectors> with a personal account
+(work accounts are not supported). Select **+ Custom**, enter
+`https://mcp.s-anand.net/mcp2428?app=LocalMCP2`, accept the warnings, and paste the key on the approval page. If the "Connect this MCP server" dialog
+reappears, tick the box and select **Connect** again. Gemini takes the name from
+`FastMCP("LocalMCP2")` in `mcpserver.py`. It asks before `bash` and other writes.
+
+**To rename**: neither app has a rename option. Delete the connector and add it again. Gemini
+remembers the old name for each URL, so also change the `?app=...` ending, which the server ignores.
+
+How it works:
+
+- Apps register themselves, but get a token only after someone enters `MCPSERVER_KEY`.
+- Codes are sent only to the Claude and Gemini callbacks in `OAUTH_REDIRECTS` in `mcpserver.py`.
+- Logins are saved in `~/.cache/sanand-scripts/mcpserver/oauth.json` and survive restarts.
+  Access tokens last 7 days and refresh automatically.
+
+To revoke all app logins, stop `mcpserver` and delete `oauth.json`. To revoke the key,
+replace `MCPSERVER_KEY` in `.env` and restart. **These are separate: changing the key does
+not log apps out.**
+
+Watch out:
+
+- `cloudflared` needs outbound port 7844. A network that blocks it stops Claude and Gemini,
+  but not ChatGPT, which uses port 443.
+
+## Cloudflare tunnel
+
+Claude and Gemini reach this laptop through a tunnel used only by `mcpserver`:
+
+| What | Value |
+| --- | --- |
+| Tunnel | [`mcpserver`](https://dash.cloudflare.com/2c483e1dd66869c9554c6949a2d17d96/tunnels/bd497944-a8ae-4834-867c-b344b2c3d20d/overview), ID `bd497944-a8ae-4834-867c-b344b2c3d20d` |
+| Route | `mcp.s-anand.net` to `http://localhost:2428`; anything else gets 404 |
+| DNS | `mcp.s-anand.net` CNAME `bd497944-a8ae-4834-867c-b344b2c3d20d.cfargotunnel.com`, proxied |
+| Token | `CLOUDFLARE_TUNNEL_MCPSERVER_TOKEN` in `~/code/scripts/.env` |
+
+The `mcpserver` wrapper runs `cloudflared` with this token. To recreate the tunnel from scratch
+(tested with `cf` 1.0.0-beta.21 on 22 Dec 2026):
+
+```bash
+cd ~/code/scripts
+cf auth whoami   # Needs argotunnel.write and dns.write. If it fails: cf auth login
+
+# 1. Create a tunnel whose routes are stored at Cloudflare
+ID=$(cf tunnels create --name mcpserver --config-source cloudflare | jaq -r .id)
+
+# 2. Route only mcp.s-anand.net. Use --body: the --tunnel-config-ingress flag also demands Access settings.
+cf tunnels config update $ID --body '{"config":{"ingress":[
+  {"hostname":"mcp.s-anand.net","service":"http://localhost:2428"},
+  {"service":"http_status:404"}]}}'
+
+# 3. Save the token without printing it. First delete any old CLOUDFLARE_TUNNEL_MCPSERVER_TOKEN line.
+echo "CLOUDFLARE_TUNNEL_MCPSERVER_TOKEN=$(cf tunnels token get $ID | jaq -r .)" >> .env
+
+# 4. Point DNS at the tunnel. To change the existing record:
+RECORD=$(cf dns records list -z s-anand.net --name mcp.s-anand.net | jaq -r '.[0].id')
+cf dns records edit $RECORD -z s-anand.net --body "{\"content\":\"$ID.cfargotunnel.com\"}"
+#    If there is no record yet:
+cf dns records create -z s-anand.net --body "{\"type\":\"CNAME\",\"name\":\"mcp.s-anand.net\",\"content\":\"$ID.cfargotunnel.com\",\"proxied\":true}"
+```
+
+Restart `mcpserver`, then check:
+
+```bash
+cf tunnels list --is-deleted false | jaq -c '.[] | {name, status}'                                     # mcpserver: healthy
+cf tunnels config get $ID | jaq -c .config.ingress                                                     # only mcp.s-anand.net
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://mcp.s-anand.net/mcp2428                       # 401
+```
+
+The other tunnel, `localhost`, serves only `forms.s-anand.net`. `mcpserver` does not use it.
+
+## One-time setup for ChatGPT
 
 ### 1. Check access and networking
 
@@ -94,9 +199,7 @@ asserts that FastMCP advertises exactly this route:
 just test-mcpserver
 ```
 
-`mcpserver.py` no longer starts the older Cloudflare tunnel. The
-`CLOUDFLARE_TUNNEL_LOCALHOST_TOKEN` setting and public
-`https://mcp.s-anand.net/mcp` route are not part of LocalMCP2 startup.
+`mcpserver.py` itself starts no tunnel. The `mcpserver` wrapper starts both.
 
 ### 3. Create the OpenAI tunnel
 
@@ -163,8 +266,7 @@ git check-ignore -v .env
 
 Never put the literal key in `mcpserver`, the tunnel profile, shell history, or
 documentation. The generated profile stores `env:OPENAI_API_KEY_LOCALMCP2`, not
-the secret value. The older `CLOUDFLARE_TUNNEL_LOCALHOST_TOKEN` is no longer
-required by `mcpserver.py`.
+the secret value.
 
 ### 6. Attach the local server to the tunnel
 
@@ -176,6 +278,7 @@ set -a
 source .env
 set +a
 
+MCP_EXTRA_HEADERS="Authorization: Bearer $MCPSERVER_KEY" \
 tunnel-client runtimes connect \
   --alias localmcp2 \
   --tunnel-id tunnel_6ab0b44c148c8191ab70479ddbf9baca \
@@ -196,6 +299,7 @@ Current local state lives at:
 | Runtime profile | `~/.config/tunnel-client/localmcp2.yaml` |
 | Runtime log | `~/.local/state/tunnel-client/logs/localmcp2.log` |
 | Health URL pointer | `~/.local/state/tunnel-client/health/localmcp2.url` |
+| Cloudflare tunnel log | `~/.local/state/tunnel-client/logs/cloudflared.log` |
 | MCP request and session logs | `~/.local/share/sanand-scripts/mcpserver/` |
 
 The health listener uses an ephemeral loopback port, so read the URL pointer or
@@ -238,8 +342,8 @@ Enable developer mode if necessary, then open
    `Inspect and edit local files or run bash commands on Anand's machine via Secure MCP Tunnel.`
 4. Under **Connection**, choose **Tunnel**.
 5. Select the `LocalMCP2` tunnel.
-6. Select **No Auth**. The local MCP server does not implement user OAuth; the
-   tunnel runtime separately authenticates to OpenAI with its runtime key.
+6. Select **No Auth**. `tunnel-client` adds the `MCPSERVER_KEY` header itself, and
+   separately authenticates to OpenAI with its runtime key.
 7. Acknowledge the tool-risk warning and create the app.
 8. Review the discovered file tools (`read_file`, `read_files`, `list_directory`,
    `file_info`, `search`, `edit_block`, `download_file`, `save_file`) plus `bash`,
@@ -314,7 +418,11 @@ Never ask the model to display it, and do not treat read-only mounts as secret
 isolation. The tunnel runtime key limits transport access, but exposure still
 requires revoking and replacing the key.
 
-The tunnel adds no inbound firewall port. It needs outbound HTTPS and uses the
+The Cloudflare URL is public, so `MCPSERVER_KEY` and the OAuth tokens are all that protect
+this laptop's shell. `MCPSERVER_KEY` is hidden from the `bash` tool's environment, but
+`.env` is still readable where mounted, as above.
+
+The OpenAI tunnel adds no inbound firewall port. It needs outbound HTTPS and uses the
 runtime key to poll OpenAI. The local health UI is loopback-only by default;
 leave it that way unless remote operator access is intentional.
 
@@ -387,13 +495,15 @@ Common issues:
   optional probe. ChatGPT successfully falls back to standard MCP `initialize`
   and `tools/list`; treat it as benign only if discovery and a real tool call
   still succeed.
-- **OAuth discovery warning:** this server intentionally uses **No Auth** and
-  does not publish OAuth metadata. The warning is expected while `/readyz`
-  remains ready and tool calls succeed.
+- **ChatGPT gets 401:** the tunnel started without the key header. Restart `mcpserver`.
+- **Claude or Gemini cannot connect:** run `curl -i -X POST https://mcp.s-anand.net/mcp2428`.
+  401 is healthy. 530 means `cloudflared` is not connected; see its log.
+- **"Redirect URL was rejected":** the app uses a new callback. Find it with
+  `jaq -c 'select(.operation=="oauth")' ~/.local/share/sanand-scripts/mcpserver/events-*.jsonl`
+  and, if you trust it, add it to `OAUTH_REDIRECTS`.
 - **Repeated `tools/call` failures:** these are not benign. Check the MCP logs,
   tunnel log, current endpoint, and ChatGPT plugin metadata.
-- **A bare GET to `/mcp2428` returns 406:** the request may simply lack MCP's
-  required streamable-HTTP headers. Use MCP Inspector, tunnel readiness, or a
+- **A bare GET to `/mcp2428` returns 405:** stateless mode accepts only POST. Use MCP Inspector, tunnel readiness, or a
   real ChatGPT tool call rather than treating that GET as the protocol test.
 
 To inspect the local endpoint independently, use

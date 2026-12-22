@@ -5,9 +5,10 @@
 # dependencies = ["fastmcp==3.4.7", "pygments>=2.19,<3"]
 # ///
 
-# Usage: uv run mcpserver.py
+# Usage: MCPSERVER_KEY=$(openssl rand -hex 32) uv run mcpserver.py
 #   Exposes an MCP server on localhost:2428 for local file work and bash commands.
-#   curl localhost:2428/mcp2428 to test
+#   Every request needs auth: `Authorization: Bearer $MCPSERVER_KEY` or OAuth (Claude, Gemini).
+#   curl -i localhost:2428/mcp2428 to test. Expect 401
 # Test with
 #   just test-mcpserver
 
@@ -18,10 +19,12 @@ import codecs
 import errno
 import gzip
 import hashlib
+import html
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shlex
 import signal
 import stat
@@ -41,9 +44,14 @@ from urllib import parse, request
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
+from fastmcp.server.auth.redirect_validation import validate_redirect_uri
 from fastmcp.server.dependencies import get_context, get_http_request
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.tool import ToolResult
+from mcp.server.auth.provider import AccessToken, RefreshToken, RegistrationError
+from mcp.server.auth.settings import ClientRegistrationOptions
+from mcp.shared.auth import OAuthClientInformationFull
 from mcp.types import (
     BlobResourceContents,
     EmbeddedResource,
@@ -54,10 +62,22 @@ from pygments import highlight as pygments_highlight
 from pygments.formatters import Terminal256Formatter
 from pygments.lexers import BashLexer, get_lexer_for_filename
 from pygments.util import ClassNotFound
+from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.routing import Route
 
 SERVER_INSTRUCTIONS = """Prefer read_file/read_files/search/list_directory/file_info for local inspection and edit_block for exact text edits; use bash only when those tools cannot express the operation cleanly. Never automatically retry bash or a write after timeout/connection loss because side effects may already have happened. Re-read before retrying edit_block conflicts. Permission/read-only errors usually require changing the path or mount, not repeated retries."""
-mcp = FastMCP("Local files and shell commands", instructions=SERVER_INSTRUCTIONS)
+mcp = FastMCP("LocalMCP2", instructions=SERVER_INSTRUCTIONS)
 MCP_PATH = "/mcp2428"
+PUBLIC_URL = "https://mcp.s-anand.net"
+OAUTH_STATE = Path.home() / ".cache/sanand-scripts/mcpserver/oauth.json"
+# Only these apps can receive an authorization code
+OAUTH_REDIRECTS = [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*",
+]
+ACCESS_TOKEN_SECONDS = 7 * 24 * 3600
+APPROVAL_SECONDS = 10 * 60
 LOG_DIR = Path.home() / ".local/share/sanand-scripts/mcpserver"
 MAX_LINE_BYTES = 50 * 1024
 TRIM_PREFIX_BYTES = 49 * 1024
@@ -1029,6 +1049,7 @@ def finalize_output(
 def bash_environment() -> dict[str, str]:
     """Return the container environment without mcpserver's private uv runtime."""
     env = os.environ.copy()
+    env.pop("MCPSERVER_KEY", None)
     env.pop("VIRTUAL_ENV", None)
     env.pop("UV_RUN_RECURSION_DEPTH", None)
     server_bin = str(Path(sys.executable).parent)
@@ -2374,12 +2395,144 @@ def mcp_rate(args: list[str]) -> int:
     return 0
 
 
+APPROVE_PAGE = """<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>Approve LocalMCP2</title>
+<meta name="viewport" content="width=device-width"><style>:root{{color-scheme:light dark}}
+body{{font:1rem/1.5 system-ui;max-width:30rem;margin:4rem auto;padding:0 1rem}}
+input,button{{font:inherit;padding:.5rem;width:100%;box-sizing:border-box;margin:.5rem 0}}</style>
+<h1>Approve access?</h1>
+<p><strong>{client}</strong> wants to read and edit files and run commands on this computer.</p>
+<p>Access goes to <code>{redirect}</code>. Continue only if you just started this yourself.</p>
+<p role="alert">{error}</p>
+<form method="post"><input type="hidden" name="ticket" value="{ticket}">
+<label>MCPSERVER_KEY <input type="password" name="key" autocomplete="current-password" required autofocus></label>
+<button>Approve</button></form></html>"""
+
+
+class OwnerOAuthProvider(InMemoryOAuthProvider):
+    """Let Claude/Gemini self-register, but only issue tokens after the owner enters MCPSERVER_KEY.
+
+    The key also works directly as a bearer token, e.g. for tunnel-client. State survives restarts.
+    """
+
+    STORES = {"clients": OAuthClientInformationFull, "access_tokens": AccessToken, "refresh_tokens": RefreshToken}
+    LINKS = ("_access_to_refresh_map", "_refresh_to_access_map")
+
+    def __init__(self, key: str, state_path: Path = OAUTH_STATE) -> None:
+        super().__init__(
+            base_url=PUBLIC_URL,
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+        )
+        self.key = key
+        self.state_path = state_path
+        self.pending: dict[str, tuple[float, Any, Any]] = {}
+        if state_path.exists():
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            for name, model in self.STORES.items():
+                setattr(self, name, {k: model.model_validate(v) for k, v in state[name].items()})
+            for name in self.LINKS:
+                setattr(self, name, state[name])
+
+    def save(self) -> None:
+        approved = {token.client_id for token in self.refresh_tokens.values()}
+        state: dict[str, Any] = {name: getattr(self, name) for name in self.LINKS}
+        for name in self.STORES:
+            state[name] = {
+                k: v.model_dump(mode="json")
+                for k, v in getattr(self, name).items()
+                if name != "clients" or k in approved
+            }
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        # mkstemp creates the file readable only by the owner
+        handle, temporary = tempfile.mkstemp(dir=self.state_path.parent, prefix=".oauth-")
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump(state, file)
+        os.replace(temporary, self.state_path)
+
+    def is_key(self, value: str) -> bool:
+        return secrets.compare_digest(value.encode(), self.key.encode())
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if self.is_key(token):
+            return AccessToken(token=token, client_id="owner", scopes=[])
+        return await super().verify_token(token)
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        # Gemini also registers sandbox and test hosts. Keep only the allowed URIs (RFC 7591 permits this).
+        requested = client_info.redirect_uris or []
+        client_info.redirect_uris = [uri for uri in requested if validate_redirect_uri(uri, OAUTH_REDIRECTS)]
+        action = "registered" if client_info.redirect_uris else "register_rejected"
+        log_event("oauth", action=action, client=client_info.client_name, requested=[str(uri) for uri in requested])
+        if not client_info.redirect_uris:
+            raise RegistrationError("invalid_redirect_uri", "No redirect_uri is in OAUTH_REDIRECTS")
+        if len(self.clients) >= 100:  # Registration is public. Drop clients that were never approved.
+            approved = {token.client_id for token in self.refresh_tokens.values()}
+            self.clients = {k: v for k, v in self.clients.items() if k in approved}
+        await super().register_client(client_info)
+
+    async def authorize(self, client, params) -> str:
+        now = time.time()
+        self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
+        ticket = secrets.token_urlsafe(32)
+        self.pending[ticket] = (now + APPROVAL_SECONDS, client, params)
+        return f"{PUBLIC_URL}/approve?ticket={ticket}"
+
+    async def approve(self, http_request) -> HTMLResponse | RedirectResponse:
+        form = await http_request.form() if http_request.method == "POST" else http_request.query_params
+        ticket = str(form.get("ticket", ""))
+        expires, client, params = self.pending.get(ticket, (0, None, None))
+        headers = {
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            "Referrer-Policy": "no-referrer",
+        }
+        if expires < time.time():
+            return HTMLResponse("This link expired. Connect again from Claude or Gemini.", 400, headers)
+        error = ""
+        if http_request.method == "POST":
+            approved = self.is_key(str(form.get("key", "")))
+            log_event("oauth", action="approved" if approved else "wrong_key", client=client.client_name)
+            if approved:
+                del self.pending[ticket]
+                return RedirectResponse(await super().authorize(client, params), 303, headers)
+            error = "Wrong key. Copy MCPSERVER_KEY from ~/code/scripts/.env"
+        page = APPROVE_PAGE.format(
+            client=html.escape(client.client_name or "An unnamed app"),
+            redirect=html.escape(str(params.redirect_uri)),
+            error=error,
+            ticket=ticket,
+        )
+        return HTMLResponse(page, 403 if error else 200, headers)
+
+    def issued(self, token):
+        # Long-lived: a laptop is often asleep or restarting when a client wants to refresh.
+        self.access_tokens[token.access_token].expires_at = int(time.time() + ACCESS_TOKEN_SECONDS)
+        token.expires_in = ACCESS_TOKEN_SECONDS
+        self.save()
+        return token
+
+    async def exchange_authorization_code(self, client, authorization_code):
+        return self.issued(await super().exchange_authorization_code(client, authorization_code))
+
+    async def exchange_refresh_token(self, client, refresh_token, scopes):
+        return self.issued(await super().exchange_refresh_token(client, refresh_token, scopes))
+
+    def get_routes(self, mcp_path: str | None = None) -> list[Route]:
+        return [*super().get_routes(mcp_path), Route("/approve", self.approve, methods=["GET", "POST"])]
+
+
 def main() -> None:
     if Path(sys.argv[0]).name == "mcp-rate" or (len(sys.argv) > 1 and sys.argv[1] == "mcp-rate"):
         offset = 1 if Path(sys.argv[0]).name == "mcp-rate" else 2
         raise SystemExit(mcp_rate(sys.argv[offset:]))
     if len(sys.argv) > 1 and sys.argv[1] == "report":
         raise SystemExit(report_main(sys.argv[2:]))
+    key = os.environ.get("MCPSERVER_KEY", "")
+    if len(key) < 32:
+        raise SystemExit(
+            "🔴 MCPSERVER_KEY must have 32+ characters. This server runs shell commands, so it never starts without auth.\n"
+            "Run: echo MCPSERVER_KEY=$(openssl rand -hex 32) >> ~/code/scripts/.env"
+        )
+    mcp.auth = OwnerOAuthProvider(key)
     log_startup_record()
     run_args: dict[str, Any] = {"transport": "http", "port": 2428, "path": MCP_PATH}
     if stateless_http_enabled():

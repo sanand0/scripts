@@ -12,3 +12,4 @@ test-audio.opus
 # Claude Code syncs skills from the server. Don't commit those.
 # I also disabled it via "syncClaudeAiSkills": false in ~/.claude/settings.json.
 agents/synced/
+.cloudflare/
