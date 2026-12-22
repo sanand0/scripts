@@ -63,50 +63,9 @@ matches:
         params:
           format: "%a, %d %b %Y %T GMT"
 
-  - trigger: "-codex "
-    force_clipboard: true
-    replace: |
-      <!--
-      cd $PWD
-      codex --model gpt-6.2-sol --config model_reasoning_effort=medium
-      -->
-
-  - trigger: "-luna "
-    force_clipboard: true
-    replace: |
-      <!--
-      cd $PWD
-      codex --model gpt-6-luna --config model_reasoning_effort=high
-      -->
-
-  - trigger: "-agy "
-    force_clipboard: true
-    replace: |
-      <!--
-      cd $PWD
-      agy --model gemini-4-hydrogen --effort medium
-      -->
-
-  - trigger: "-copilot "
-    force_clipboard: true
-    replace: |
-      <!--
-      cd $PWD
-      copilot --model fusion
-      -->
-
-  - trigger: "-steer "
-    force_clipboard: true
-    replace: |
-      --- <!-- steering -->
-
-  - trigger: "-claude "
-    force_clipboard: true
-    replace: |
-      <!--
-      cd $PWD
-      claude --model opus --effort medium
-      -->
+  # Note: Migrated -codex, -claude, -copilot, -agy, -steer, etc. to ~/.config/Code/User/snippets/markdown.json
+  # since I use these almost exclusively in prompts.md files.
+  # It requires "editor.tabCompletion": "onlySnippets"
 
   # Special characters
   # 4 hyphens trigger an em-dash. Avoid 3 hyphens - I use that for YAML frontmatter.
