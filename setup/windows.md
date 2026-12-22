@@ -94,6 +94,7 @@ $user = @(
   'C:\code\scripts'
   'C:\Dropbox\scripts'
   'C:\Apps\utils'                                         # portable CLIs, e.g. uv, sqlite3
+  'C:\Apps\llama.cpp'                                     # llama-server
   'C:\Program Files\Git\usr\bin'
   "$env:LOCALAPPDATA\Programs\cursor\resources\app\bin"
 )
@@ -287,6 +288,7 @@ $env:UV_NO_MODIFY_PATH = '1'; powershell -ExecutionPolicy ByPass -NoProfile -c '
 uv tool install llm ($llmPlugins | ForEach-Object { '--with'; $_ })
 
 irm https://antigravity.google/cli/install.ps1 | iex  # antigravity CLI
+irm https://ollama.com/install.ps1 | iex  # Ollama
 
 # Apply the Windows shell after the shared tmux config
 @('source-file C:/code/scripts/.tmux.conf', 'set -g default-shell C:/cygwin/bin/fish.exe') |
@@ -354,6 +356,83 @@ No restart is required when updating tasks - they are run as sub-processes. Only
 Stop any manually launched runner, then run `Start-ScheduledTask -TaskName Tailrun`.
 Check `Get-ScheduledTaskInfo -TaskName Tailrun`, `tailscale serve status`, and <https://plutonium.tail87dc61.ts.net:10000/tailrun/> from another tailnet device.
 S4U runs without a password or admin privileges. Point direct Tailrun clients at `https://plutonium.tail87dc61.ts.net:10000/tailrun/run`. Keep port 443 for the launcher and the direct `/~/` file mount.
+
+## Local models
+
+llama.cpp's `llama-server` starts at boot, without a login, and serves three models:
+
+- `qwen`: Qwen3.6-35B-A3B, the default
+- `ornith`: Ornith-1.5-9B, a fast agent that fits on the GPU
+- `gemma`: Gemma 4 26B A4B, for chat
+
+Open it at:
+
+- <https://plutonium.tail87dc61.ts.net/ai>: chat from any tailnet device. The launcher links to it and redirects to port 9931
+- <http://127.0.0.1:9931>: chat and OpenAI-compatible API (`/v1`) on Plutonium. In Pi, run `/login llama.cpp` and accept this default
+
+Install or update llama.cpp in **Admin PowerShell**. It needs NVIDIA driver 551.61 or newer (check with `nvidia-smi`):
+
+```powershell
+Stop-ScheduledTask -TaskName LlamaServer -ErrorAction SilentlyContinue   # unlock the files when updating
+# Not `winget install ggml.llamacpp`: that's the Vulkan build. This is the CUDA build, with its own CUDA DLLs
+$rel = (irm 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10') | ? { $_.assets.name -like 'llama-b*-bin-win-cuda-12.4-x64.zip' } | select -First 1
+$rel.assets | ? name -like '*-bin-win-cuda-12.4-x64.zip' | % {
+  curl.exe -L --fail -o "$env:TEMP\$($_.name)" $_.browser_download_url
+  & 'C:\Program Files\7-Zip\7z.exe' x "$env:TEMP\$($_.name)" '-oC:\Apps\llama.cpp' -y
+}
+C:\Apps\llama.cpp\llama-server.exe --list-devices   # should list CUDA0
+Start-ScheduledTask -TaskName LlamaServer -ErrorAction SilentlyContinue
+```
+
+Download the models (37 GB) and write their settings:
+
+```powershell
+uvx --from huggingface_hub hf download unsloth/Qwen3.6-35B-A3B-GGUF Qwen3.6-35B-A3B-UD-IQ4_XS.gguf --local-dir C:\models
+uvx --from huggingface_hub hf download ornith-ai/Ornith-1.5-9B-GGUF Ornith-1.5-9B-Q4_K_M.gguf --local-dir C:\models
+uvx --from huggingface_hub hf download unsloth/gemma-4-26B-A4B-it-GGUF gemma-4-26B-A4B-it-UD-IQ4_XS.gguf --local-dir C:\models
+
+# No GPU layer counts: llama.cpp fits each model to free GPU memory and keeps the rest in RAM
+@'
+version = 1
+[*]
+ctx-size = 65536
+parallel = 1
+cache-type-k = q8_0
+cache-type-v = q8_0
+[qwen]
+model = C:\models\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+[ornith]
+model = C:\models\Ornith-1.5-9B-Q4_K_M.gguf
+[gemma]
+model = C:\models\gemma-4-26B-A4B-it-UD-IQ4_XS.gguf
+'@ | Set-Content C:\models\models.ini -Encoding ascii
+```
+
+Run it at boot and share it on the tailnet. In **Admin PowerShell**:
+
+```powershell
+$options = @(
+  '--models-preset C:\models\models.ini'
+  '--models-max 1'               # one model in memory at a time
+  '--sleep-idle-seconds 900'     # free the GPU and RAM after 15 idle minutes; the next message reloads the model
+  '--host 127.0.0.1 --port 9931' # only Tailscale can share it
+  '--cors-origins https://plutonium.tail87dc61.ts.net:9931'   # stop other websites using it through my browser
+)
+$action = New-ScheduledTaskAction -Execute 'C:\Apps\llama.cpp\llama-server.exe' -Argument ($options -join ' ') -WorkingDirectory 'C:\models'
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$trigger.Delay = 'PT45S'
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$principal = New-ScheduledTaskPrincipal -UserId 'PLUTONIUM\Anand' -LogonType S4U -RunLevel Limited   # S4U: runs without a login or password
+Register-ScheduledTask -TaskName LlamaServer -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force
+Start-ScheduledTask -TaskName LlamaServer
+
+# Its own port, like the other apps: on 443, a page could read the /~/ files. Persists across reboots
+tailscale serve --bg --https=9931 http://127.0.0.1:9931
+```
+
+Stop any manually launched `llama-server` first. After editing `models.ini`, run `Stop-ScheduledTask -TaskName LlamaServer; Start-ScheduledTask -TaskName LlamaServer`.
+
+Anyone on the tailnet can use the models. Don't add `--tools` or `--agent`: they let the chat page run commands and edit files on Plutonium.
 
 ## Personal Apps
 
@@ -474,7 +553,7 @@ Sager NP7881E laptop - Windows 11.
 - GeForce RTX 4070 8GB GDDR6
 - 144Hz 17.3 inches Thin Bezel Full HD (1920 x 1080)
 - 13th Gen Intel Core i9-13900HX 24-Core Processor, 36MB Cache, up to 5.4GHz Turbo Boost
-- Ram: 32GB DDR5 4800MHz
+- Ram: 64GB DDR5 4800MHz
 - Storage: 1TB PCIe Gen4 NVMe SSD
 
 Setup:
