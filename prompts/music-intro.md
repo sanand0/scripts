@@ -1,5 +1,49 @@
 # music-intro
 
+## Fix errors, 22 Dec 2026
+
+<!--
+cd ~/code/scripts
+agy --model gemini-4-hydrogen --effort medium
+-->
+
+`music-intro` reported this error:
+
+🔴 Live of Pazham: Gemini TTS returned no audio: {"candidates": [{"finishReason": "SAFETY", "index": 0, "finishMessage": "The audio stream could not be completed. Please retry your request, or try your request in unary mode if streaming continues to fail. You can also modify your input text slightly, or select a different voice. If you think this was an error, [send feedback](https://aistudio.google.com/docs/troubleshooting)."}], "usageMetadata": {"promptTokenCount": 328, "totalTokenCount": 328, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 328}], "serviceTier": "standard"}, "modelVersion": "gemini-3.1-flash-tts-preview", "responseId": "ZjYqa5yHM4C_694P5ILrqAo"}
+
+Why did this happen? I know errors happens often for transcripts as well - some of the other scripts in this repo deal with this / work around it in a variety of ways. What do you suggest here?
+
+Here are some songs I'd like to get the `music-intro` for. Feel free to use these to try out the script.
+
+Velai Illa Pattadhaari.Amma Amma.mp3
+Poovilangu.Aathadi Paavadai.mp3
+Vishwaroopam.Unnai Kaanadhu Naan.mp3
+Vikram.Porkonda Singam.mp3
+Beast.Beast Mode.mp3
+Jailer.Alappara Theme Instrumental.mp3
+Thiruchitrambalam.Thenmozhi.mp3
+Petta.Ilamai Thirumbudhe.mp3
+Naanum Rowdy Dhaan.Thangamey.mp3
+Jailer.Kaavaalaa.mp3
+Vishwanath & Sons.Pattampoochi.mp3
+Poovilangu.Aathadi Paavadai.mp3
+Mudhal Mariyadhai.Poongaatru Thirumbuma.mp3
+Mudhal Mariyadhai.Vetti.mp3
+Sindhu Bhairavi.Naanoru Sindhu Kaavadichchindhu.mp3
+Devar Magan.Manamagale Manamagale.mp3
+Devar Magan.Masaru Ponne Varuga.mp3
+
+---
+
+Yes. Add the SAFETY retry + voice fallback but not a model (gemini-2.5-flash-preview-tts) fallback. Log a warning without aborting the batch. Generate the remaining intros.
+
+---
+
+Any obvious improvements based on the latest run? Feel free to make them.
+Clean up unnecessary files, config, code, etc. Commit changes you made, as well as prompts/music-intro.md.
+
+<!-- agy --conversation=5bb1ed7e-f8d0-4a22-90f3-e08acdc8af35 -->
+
 ## Improve scripts, 22 Dec 2026
 
 <!--

@@ -57,6 +57,7 @@ PROMPT_VERSION = 11
 # faster/cheaper runner-up (~0.9c/script) or --model gemini-3.5-flash-lite for ultra-cheap runs (~0.06c).
 DEFAULT_MODEL = "gemini-4-hydrogen"
 SEARCH_ATTEMPTS = 3
+TTS_SAFETY_ATTEMPTS = 2
 THINKING = {"thinkingConfig": {"thinkingLevel": "medium"}}
 # USD per 1M tokens (input, output) on the paid tier, from aistudio.google.com/docs/pricing on 22 Dec 2026.
 # Output includes thinking tokens; TTS output is audio (~25 tokens a second).
@@ -155,6 +156,7 @@ def match_score(query: str, stem: str) -> float:
 
 def find_song(query: str, music_dir: Path, cutoff: float = 0.6) -> Path:
     """Return the best-matching song or fail with the closest names."""
+    query = re.sub(r"\.mp3$", "", query.strip(), flags=re.IGNORECASE)
     songs = song_files(music_dir)
     if not songs:
         raise typer.BadParameter(f"No MP3s in {music_dir}")
@@ -368,6 +370,32 @@ def parse_audio(result: dict[str, Any]) -> bytes:
     return base64.b64decode(data)
 
 
+def tts_finish_reason(result: dict[str, Any]) -> str | None:
+    candidates = result.get("candidates") or []
+    return candidates[0].get("finishReason") if candidates else None
+
+
+def synthesize_audio(tts_model: str, text: str, voice: str) -> tuple[bytes, str, list[dict[str, Any]]]:
+    """Synthesize TTS audio, retrying SAFETY blocks and falling back to the alternate voice."""
+    voices = [voice, *(v for v in VOICES if v != voice)]
+    calls: list[dict[str, Any]] = []
+    for v_index, candidate_voice in enumerate(voices):
+        if v_index:
+            log(f"🟡 TTS SAFETY with {voices[v_index - 1]}; falling back to voice {candidate_voice}")
+        for attempt in range(1, TTS_SAFETY_ATTEMPTS + 1):
+            raw = gemini(tts_model, build_tts_payload(text, candidate_voice))
+            calls.append(call_record("voice", tts_model, raw))
+            try:
+                return parse_audio(raw), candidate_voice, calls
+            except RuntimeError:
+                if tts_finish_reason(raw) != "SAFETY":
+                    raise
+                if attempt < TTS_SAFETY_ATTEMPTS:
+                    log(f"🟡 TTS SAFETY ({candidate_voice}, attempt {attempt}/{TTS_SAFETY_ATTEMPTS}); retrying")
+    raise RuntimeError(f"Gemini TTS returned no audio (SAFETY after retries and voice fallback): "
+                       f"{json.dumps(raw)[:1000]}")
+
+
 def cached(path: Path, make):
     """Return cached JSON at path, or make it, store it and return it."""
     if path.exists():
@@ -471,12 +499,14 @@ def make_intro(query: str, music_dir: Path, model: str, tts_model: str, voice: s
     pcm_path = cache_dir / f"tts-{key(tts_model, voice, TTS_STYLE, script['text'])}.pcm"
     if pcm_path.exists():
         log(f"🟢 cache hit {pcm_path.name}")
+        pcm = pcm_path.read_bytes()
     else:
+        pcm, actual_voice, tts_calls = synthesize_audio(tts_model, script["text"], voice)
+        spent.extend(tts_calls)
+        result["voice"] = actual_voice
+        pcm_path = cache_dir / f"tts-{key(tts_model, actual_voice, TTS_STYLE, script['text'])}.pcm"
         pcm_path.parent.mkdir(parents=True, exist_ok=True)
-        raw = gemini(tts_model, build_tts_payload(script["text"], voice))
-        spent.append(call_record("voice", tts_model, raw))
-        pcm_path.write_bytes(parse_audio(raw))
-    pcm = pcm_path.read_bytes()
+        pcm_path.write_bytes(pcm)
     output.parent.mkdir(parents=True, exist_ok=True)
     encode_mp3(pcm, output, tags, number, bitrate, script["text"], script["sources"])
     result.update(status="ok", seconds=round(len(pcm) / 48000, 1), bytes=output.stat().st_size)

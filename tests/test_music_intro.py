@@ -54,6 +54,7 @@ def music(tmp_path: Path) -> Path:
         ("nee paadhi", "Keladi Kanmani.Nee Paadhi Naan Paadhi.mp3"),
         ("thaandavam", "Thaandavam.Oru Paadhi Kadhavu.mp3"),  # Earlier word hit beats "Anandha Thaandavam"
         ("nila ath", "Nayagan.Nila Athu.mp3"),  # Word prefixes
+        ("Nayagan.Nila Athu.mp3", "Nayagan.Nila Athu.mp3"),  # Pasted .mp3 filename
         ("vennilave", "Minsara Kanavu.Vennilavae.mp3"),  # Fuzzy spelling
     ],
 )
@@ -276,3 +277,51 @@ def test_text_only_does_not_voice_or_save(music: Path, tmp_path: Path, monkeypat
     result = music_intro.make_intro("nila athu", music, "m", "tts", None, tmp_path, False, True, "16k")
     assert result["status"] == "text-only" and calls == [("m", False)]
     assert not list(music.glob("*Intro*"))
+
+
+def test_tts_safety_retries_then_falls_back_to_alternate_voice(music: Path, tmp_path: Path, monkeypatch) -> None:
+    tts_voices: list[str] = []
+    pcm = b"\x00\x10" * 24000
+
+    def fake(model: str, payload: dict) -> dict:
+        if "tools" in payload:
+            return {"candidates": [{"content": {"parts": [{"text": "இது ஒரு சோதனை."}]}, **SOURCE}],
+                    "usageMetadata": SCRIPT_USAGE}
+        voice = payload["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
+        tts_voices.append(voice)
+        if voice == "Achird":
+            return {"candidates": [{"finishReason": "SAFETY", "index": 0}], "usageMetadata": VOICE_USAGE}
+        return {"candidates": [{"content": {"parts": [{"inlineData": {"data": base64.b64encode(pcm).decode()}}]}}],
+                "usageMetadata": VOICE_USAGE}
+
+    monkeypatch.setattr(music_intro, "gemini", fake)
+    result = RUNNER.invoke(music_intro.app, ["oru paadhi", "--voice", "Achird", "--music-dir", str(music),
+                                             "--cache-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert tts_voices == ["Achird", "Achird", "Sulafat"]
+    assert "🟡 TTS SAFETY (Achird, attempt 1/2); retrying" in result.output
+    assert "🟡 TTS SAFETY with Achird; falling back to voice Sulafat" in result.output
+    assert (music / "Intro" / "Thaandavam.Oru Paadhi Kadhavu.Intro 1.mp3").exists()
+
+
+def test_tts_safety_exhaustion_fails_song_without_aborting_batch(music: Path, tmp_path: Path, monkeypatch) -> None:
+    pcm = b"\x00\x10" * 24000
+
+    def fake(model: str, payload: dict) -> dict:
+        if "tools" in payload:
+            text = payload["contents"][0]["parts"][0]["text"]
+            return {"candidates": [{"content": {"parts": [{"text": f"ஸ்கிரிப்ட்: {'fail' if 'Oru Paadhi' in text else 'ok'}"}]}, **SOURCE}],
+                    "usageMetadata": SCRIPT_USAGE}
+        if "fail" in payload["contents"][0]["parts"][0]["text"]:
+            return {"candidates": [{"finishReason": "SAFETY", "index": 0}], "usageMetadata": VOICE_USAGE}
+        return {"candidates": [{"content": {"parts": [{"inlineData": {"data": base64.b64encode(pcm).decode()}}]}}],
+                "usageMetadata": VOICE_USAGE}
+
+    monkeypatch.setattr(music_intro, "gemini", fake)
+    result = RUNNER.invoke(music_intro.app, ["oru paadhi", "nila athu", "--music-dir", str(music),
+                                             "--cache-dir", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "🔴 oru paadhi: Gemini TTS returned no audio (SAFETY after retries and voice fallback)" in result.output
+    assert "1 of 2 songs failed" in result.output
+    assert (music / "Intro" / "Nayagan.Nila Athu.Intro 1.mp3").exists()
+    assert not (music / "Intro" / "Thaandavam.Oru Paadhi Kadhavu.Intro 1.mp3").exists()
