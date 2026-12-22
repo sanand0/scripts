@@ -99,12 +99,13 @@ def test_script_payload_insists_on_search_and_preferences() -> None:
     assert payload["tools"] == [{"google_search": {}}]
     assert "generationConfig" not in payload  # First try is the cheap one, without thinking
     system = payload["systemInstruction"]["parts"][0]["text"]
-    for rule in ("Tamil", "Open with the film and the song", "Skip stats and credits", "song beats trivia about the film",
-                 "not on the song's name", "Length follows the material", "count the genuinely interesting trivia",
-                 "about 20 words to name the film and song", "about 35 words for each piece of trivia", "never pad", "always"):
+    for rule in ("Tamil", "Hook + ID", "Skip stats and credits", "trivia about the song beats trivia about the film",
+                 "not on the song's name", "Zero FM-radio clichés", "Length follows the material",
+                 "count the genuinely interesting trivia", "about 20 words to name the film and song",
+                 "about 35 words for each piece of trivia", "never pad", "always"):
         assert rule in system
     user = payload["contents"][0]["parts"][0]["text"]
-    assert "male" in user and "Search Google first" in user and '"Nayagan Nila Athu song trivia"' in user
+    assert "male" in user and "Search Google first" in user and '"Nayagan Nila Athu Tamil song making interview"' in user
 
 
 @pytest.mark.parametrize("seconds, words", [(15, "45 to 55 words"), (60, "178 to 218 words")])
@@ -242,6 +243,7 @@ def test_must_search_saves_nothing_when_gemini_never_searches(music: Path, tmp_p
 
 
 def test_cost_counts_only_calls_made_this_run(music: Path, tmp_path: Path, monkeypatch) -> None:
+    assert music_intro.DEFAULT_MODEL == "gemini-4-hydrogen" and music_intro.DEFAULT_MODEL in music_intro.PRICES
     calls: list = []
     monkeypatch.setattr(music_intro, "gemini", fake_gemini(calls))
     args = {"music_dir": music, "model": "gemini-3.5-flash-lite", "tts_model": "gemini-3.1-flash-tts-preview",

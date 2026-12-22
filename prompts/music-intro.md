@@ -1,5 +1,30 @@
 # music-intro
 
+## Improve scripts, 22 Dec 2026
+
+<!--
+cd ~/code/scripts
+agy --model gemini-4-neon --effort medium
+-->
+
+Try out `music-intro --text-only $SONG` for a few diverse Tamil songs in ~/Music/. It feels a little... soulless.
+I want something more. Insights. Niche tidbits. Engaging behind-the-scenes of what happened in that song, for example.
+Try out a few variations of the prompt and see what gives us good results.
+Share a report comparing the variations you tried and the best examples of the output, and what you finally picked and why.
+
+---
+
+Would switching to gemini-3.8-flash instead of gemini-3.5-flash or gemini-4-hydrogen help? Check quality. Go for the best quality among these.
+
+---
+
+Use gemini-4-hydrogen as the default. Incorporate its prices. I'm not fussed about the length.
+Clean up unnecessary files, config, code, etc. Commit (including prompts/music-intro.md). Don't push.
+
+<!-- agy --conversation=c208e439-d5a6-44bf-8c71-cc2653a01530 -->
+
+## Report cost in cents, 19 Dec 2026
+
 <!--
 cd ~/code/scripts
 codex --model gpt-6-luna --config model_reasoning_effort=high

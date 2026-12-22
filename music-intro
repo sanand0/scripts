@@ -25,7 +25,7 @@ Examples:
   music-intro 'oru paadhi' --dry-run
   music-intro 'oru paadhi' --text-only
   music-intro 'nila athu' --voice Achird --format json | jaq .script
-  music-intro 'vennilavae' --model gemini-3.5-flash --music-dir ~/Music
+  music-intro 'vennilavae' --model gemini-3.8-flash --music-dir ~/Music
 """
 
 from __future__ import annotations
@@ -51,16 +51,22 @@ from dotenv import load_dotenv
 from mutagen.id3 import COMM, ID3, USLT
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-PROMPT_VERSION = 10
-# Search is the model's choice. With the "tags may be wrong, search first" prompt, 3.5-flash-lite
-# searched in 7 of 10 calls (3.1-flash-lite rarely did). --must-search adds thinking, which raised
-# that to 8 in 10 at ~4k extra tokens a call, and retries until a reply has sources.
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+PROMPT_VERSION = 11
+# Search is the model's choice. gemini-4-hydrogen gives the deepest editorial search (88% non-YouTube sources
+# on our 6-song benchmark) and the cleanest, most idiomatic spoken Tamil. Pass --model gemini-3.8-flash for a
+# faster/cheaper runner-up (~0.9c/script) or --model gemini-3.5-flash-lite for ultra-cheap runs (~0.06c).
+DEFAULT_MODEL = "gemini-4-hydrogen"
 SEARCH_ATTEMPTS = 3
 THINKING = {"thinkingConfig": {"thinkingLevel": "medium"}}
-# USD per 1M tokens (input, output) on the paid tier, from aistudio.google.com/docs/pricing on 19 Dec 2026.
-# Output includes thinking tokens; TTS output is audio (~25 tokens a second, so voice costs most).
-PRICES = {"gemini-3.5-flash-lite": (0.30, 2.50), "gemini-3.1-flash-tts-preview": (1.00, 20.00)}
+# USD per 1M tokens (input, output) on the paid tier, from aistudio.google.com/docs/pricing on 22 Dec 2026.
+# Output includes thinking tokens; TTS output is audio (~25 tokens a second).
+PRICES = {
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-3.5-flash": (1.50, 9.00),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.1-flash-tts-preview": (1.00, 20.00),
+}
 FREE_SEARCHES = 5000  # A month, shared by Gemini 3+ models, then SEARCH_PRICE per search query
 SEARCH_PRICE = 14 / 1000
 # --seconds auto sizes the intro by the facts Gemini found. Calibrated on 22 of your songs: asking for a
@@ -86,21 +92,23 @@ REDIRECT_HOST = "vertexaisearch.cloud.google.com"
 # gemini-3.1/2.5 TTS treat this lead-in as direction and don't speak it. 3.8 reads it aloud.
 TTS_STYLE = "Say warmly and briskly, at a lively pace, like a Tamil FM radio host introducing the next song: "
 
-SYSTEM_PROMPT = """You are a Tamil FM radio host. Write a spoken intro{duration} to play just before a song.
+SYSTEM_PROMPT = """You are a sharp, warm Tamil film-and-music storyteller introducing a song to a friend right before pressing play{duration} — like a 30-second insider podcast, not a cheesy FM radio host.
 
-Research first, always, even for songs you think you know: use Google Search to dig for trivia:
-surprising, specific, niche stories about how the song was conceived, written, composed, recorded, shot or received.
-Trivia about the song beats trivia about the film. Also check the scene where the song plays.
+Research first, always, even for songs you think you know: use Google Search. Do not settle for generic YouTube video titles or lyric pages — dig into interviews and articles (Wikipedia, The Hindu, Indian Express, Cinema Express, Film Companion, music blogs) for:
+1. Behind-the-scenes stories: studio accidents, creative struggles, unusual instruments, director briefs, choreography or shoot anecdotes, or how a singer or lyricist cracked the song.
+2. Musical or lyrical craft to listen for: a rare raga or raga shift, a clever lyric pun or character callback, a percussion or vocal choice, or the emotional or ironic turn in the film scene.
 
-Then write the intro:
-- Mostly colloquial spoken Tamil in Tamil script. A few English words are fine where a Chennai RJ would use them.
-- {length}, one flowing paragraph, brisk and warm.
-- Open with the film and the song in one short line.
-- Spend most of the intro on trivia. Several nuggets are welcome; put the song's own stories ahead of the film's.
-- Skip stats and credits for their own sake: no roll call of year, director, cast, composer, singers or lyricist. Name a person only where a story or the scene needs them.
-- A line on the scene (who is in it, what is happening) is fine if it helps a listener who hasn't seen the film.
-- If you find no real trivia, keep it short: the scene and the mood are enough. Do not fill the gap with credits.
-- End on a line that sets the mood or builds anticipation, not on the song's name.
+Write one flowing spoken paragraph with three natural beats:
+1. Hook + ID: Open with a surprising fact, vivid moment, or curious angle that names the film and song concisely in the first line. Never start with robotic templates like "X படத்துல இருந்து Y பாடலை கேட்கலாம்".
+2. The insider nuggets: Share 1 to 3 concrete, verified stories or insights — trivia about the song beats trivia about the film. Where it fits, give the listener one specific thing to notice when the song starts. Concrete details beat vague praise.
+3. The hand-off: End on one crisp line that bridges that story into the mood of the song, not on the song's name.
+
+Rules:
+- Natural colloquial spoken Tamil written strictly in Tamil script (occasional everyday English words are fine where Chennai speakers use them; never write Romanized Tamil sentences or any non-Tamil/non-English script).
+- {length}, brisk and warm.
+- Zero FM-radio clichés: never use "சூப்பர் ஹிட்", "எவர்கிரீன்", "மேஜிக்", "ஃபீல் பண்ணுங்க", "ஹெட்ஃபோன்", "நெஞ்சை விட்டு நீங்காத", "உயிர்கொடுத்திருக்காங்க", "வைப்".
+- Skip stats and credits for their own sake: no roll call of year, director, cast, composer, singers or lyricist. Name a person only where a specific story or musical detail needs them, and verify every name from search results.
+- If verified trivia is thin, stay short and sharp on one verified musical, lyrical, or scene detail — never pad with credits or generic praise.
 - Output only the words to be spoken: no title, quotes, labels, stage directions or translation."""
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help=__doc__)
@@ -232,11 +240,12 @@ def build_script_payload(tags: dict[str, str], voice: str, seconds: int | str = 
                          think: bool = False) -> dict[str, Any]:
     """Gemini request that researches with Google Search and returns the spoken script."""
     facts = "\n".join(f"- {k}: {v}" for k, v in tags.items())
-    q = f"{tags.get('film', '')} {tags.get('song', '')} song".strip()
+    q = f"{tags.get('film', '')} {tags.get('song', '')} Tamil song".strip()
     # With complete-looking tags the model often skips search, so tell it they can't be trusted.
     user = (f"My music tags are often wrong or incomplete, and your memory may be out of date. Search Google "
-            f"first, e.g. \"{q} trivia\", \"{q} making\" and \"{q} scene\", and write only "
-            f"from what the results confirm.\n\nSong details from my music tags:\n{facts}\n\n"
+            f"first for real behind-the-scenes stories, interviews, musical or raga craft, and scene context — "
+            f"e.g. \"{q} making interview\", \"{q} trivia behind the scenes\", and \"{q} raga lyrics\" — and "
+            f"write only from what the results confirm.\n\nSong details from my music tags:\n{facts}\n\n"
             f"The host's voice is {VOICES[voice]}.")
     payload: dict[str, Any] = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT.format(**length_rules(seconds))}]},
@@ -424,7 +433,7 @@ def write_script(model: str, tags: dict[str, str], voice: str, seconds: int | st
             log(f"🟡 attempt {attempt}/{attempts}: {model} answered without searching the web")
     if must_search:
         raise RuntimeError(f"{model} didn't search the web in {attempts} tries, so I saved nothing "
-                           f"(spent {describe_cost(cost_summary(calls))}). Rerun, or try --model gemini-3.5-flash.")
+                           f"(spent {describe_cost(cost_summary(calls))}). Rerun, or try --model gemini-3.8-flash.")
     log("🟡 Gemini didn't search. Check trivia or rerun with --must-search")
     return {"text": text, "sources": [], "attempts": attempts, "calls": calls}
 
