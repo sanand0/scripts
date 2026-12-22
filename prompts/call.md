@@ -1,5 +1,11 @@
 # Transcribe Calls
 
+## Fix mis-spellings, 22 Dec 2026
+
+<!-- https://claude.ai/duet?pane=tasks&task=ub1646aeb778eb5fa532c57c9cf7ab925 -->
+
+I prefer a different approach. I've updated spellings.md and deleted fixnames.py. Just make sure that my call transcription scripts ~/code/scripts/ on graphene (which is back online now) use not just the transcription prompt but also append spellings.md.
+
 ## Improve reliability, 27 Nov 2026
 
 <!--

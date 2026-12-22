@@ -650,6 +650,22 @@ def test_resolve_prompts_omits_user_prompt_when_stored_prompt_matches_system_pro
     assert prompts.note_prompt == "Same prompt"
 
 
+def test_append_spellings_adds_list_after_prompt(tmp_path, monkeypatch) -> None:
+    module = load_module()
+    spellings = tmp_path / "spellings.md"
+    spellings.write_text("# Spellings\n\n- Wrong -> Right\n", encoding="utf-8")
+    monkeypatch.setenv("TRANSCRIBE_CALLS_SPELLINGS", str(spellings))
+
+    assert module.append_spellings("Transcribe\n") == "Transcribe\n\n# Spellings\n\n- Wrong -> Right"
+
+
+def test_append_spellings_keeps_prompt_without_list(tmp_path, monkeypatch) -> None:
+    module = load_module()
+    monkeypatch.setenv("TRANSCRIBE_CALLS_SPELLINGS", str(tmp_path / "missing.md"))
+
+    assert module.append_spellings("Transcribe") == "Transcribe"
+
+
 def test_script_creates_transcripts_for_multiple_audio_files(tmp_path: Path) -> None:
     script_path = Path(__file__).resolve().parents[1] / "call"
     input_dir = tmp_path / "calls"

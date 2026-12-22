@@ -30,7 +30,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
@@ -51,6 +51,8 @@ except ModuleNotFoundError:
 DEFAULT_INPUT_DIR = Path("/home/sanand/Documents/calls")
 DEFAULT_OUTPUT_DIR = Path("/home/sanand/Dropbox/notes/transcripts")
 DEFAULT_PROMPT_FILE = Path("/home/sanand/code/blog/pages/prompts/transcribe-call-recording.md")
+# Name spellings stay in private notes, not this public repo. Edit that file, not this script.
+DEFAULT_SPELLINGS_FILE = Path.home() / "Dropbox/notes/spellings.md"
 DEFAULT_SYSTEM_PROMPT = "Transcribe"
 DEFAULT_MODEL = "gemini-3.8-flash"
 DEFAULT_CHUNK_MINUTES = 30.0
@@ -242,6 +244,13 @@ def load_system_prompt(prompt_file: Path) -> str:
         )
         return DEFAULT_SYSTEM_PROMPT
     raise typer.BadParameter(f"Prompt file does not exist: {prompt_file}")
+
+
+def append_spellings(system_prompt: str) -> str:
+    """Append the spelling list so names come out right first time. A missing or empty list changes nothing."""
+    path = Path(os.environ.get("TRANSCRIBE_CALLS_SPELLINGS", DEFAULT_SPELLINGS_FILE))
+    spellings = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+    return f"{system_prompt.rstrip()}\n\n{spellings}" if spellings else system_prompt
 
 
 def has_transcript_content(markdown: str) -> bool:
@@ -581,7 +590,7 @@ def run_cli() -> None:
         "executables": {name: shutil.which(name) for name in ("ffmpeg", "ffprobe")},
         "configuration": {key: os.environ[key] for key in ("TRANSCRIBE_CALLS_MODEL", "TRANSCRIBE_CALLS_CACHE_DIR",
             "TRANSCRIBE_CALLS_PRICES_CACHE", "TRANSCRIBE_CALLS_PRICES_URL", "TRANSCRIBE_CALLS_THINKING",
-            "TRANSCRIBE_CALLS_CONTEXT_LINES", "TRANSCRIBE_CALLS_CONTEXT_CHARS") if key in os.environ},
+            "TRANSCRIBE_CALLS_CONTEXT_LINES", "TRANSCRIBE_CALLS_CONTEXT_CHARS", "TRANSCRIBE_CALLS_SPELLINGS") if key in os.environ},
         "status": "running"}
     atomic_write(RUN_DIR / "summary.json", json.dumps(summary, indent=2))
     exit_code = 0
@@ -1459,6 +1468,8 @@ def process_audio(
     # Verify local prerequisites before credentials, pricing fetches or paid requests.
     timestamp_tools()  # Required sibling module must be available before paid requests.
     prompts = resolve_prompts(load_system_prompt(system_prompt_file), stored_prompt, cleaned_prompt)
+    # Send the spellings to Gemini, but keep them out of the note's stored prompt so editing the list never looks like a changed prompt.
+    prompts = replace(prompts, system_prompt=append_spellings(prompts.system_prompt))
     settings = generation_settings(model)
     context_limits()
     if len(windows) > 1 and shutil.which("ffmpeg") is None:
