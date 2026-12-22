@@ -173,6 +173,9 @@ def test_oauth_needs_the_key_then_survives_restart_and_refresh(tmp_path, monkeyp
 @pytest.mark.parametrize("redirect, status", [
     (CLAUDE_CALLBACK, 201),
     ("https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123-mcp_example_com", 201),
+    ("https://chatgpt.com/connector_platform_oauth_redirect", 201),
+    ("https://chatgpt.com/connector/oauth/abc123", 201),
+    ("https://chatgpt.com/share/abc123", 400),
     ("https://oauth-redirect.googleusercontent.com/r/someone-elses-project", 400),
     ("https://claude.ai.evil.example/api/mcp/auth_callback", 400),
     ("https://claude.ai@evil.example/api/mcp/auth_callback", 400),

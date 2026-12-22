@@ -1,7 +1,36 @@
 # LocalMCP2: ChatGPT, Claude and Gemini to local MCP
 
-LocalMCP2 lets ChatGPT, Claude and Gemini call `mcpserver.py` on this laptop.
-Every request needs auth, because the server runs shell commands.
+`mcpserver.py` lets ChatGPT, Claude and Gemini read files and run commands on my laptops:
+`@LocalMCP2` is graphene, `@Plutonium` is Plutonium. Prefer `@LocalMCP2`.
+
+## Turn on and off
+
+**graphene**: run this in a terminal and leave it open. Ctrl-C turns it off.
+
+```bash
+cd ~/Downloads
+mcpserver -p ~/Downloads,~/code,~/r2,~/Dropbox,~/Documents,~/Music
+```
+
+**Plutonium**: run these from any machine with SSH over Tailscale.
+
+```bash
+ssh plutonium powershell -nop mcpserver on      # Now and at every boot. Run again to load new code
+ssh plutonium powershell -nop mcpserver off     # Stays off after a reboot
+ssh plutonium powershell -nop mcpserver status
+```
+
+**Access**:
+
+- `@LocalMCP2`: runs as me in a Docker container. It sees the folders after `-p` (`:ro` is read-only), the current
+  folder, and tool logins and caches that `dev.sh` adds. This is [not a firm boundary](#mounts-and-permissions).
+- `@Plutonium`: runs directly on Windows **as administrator**. It can read, change or delete anything, and
+  sees all secrets, including API keys in my Windows environment.
+
+## How it connects
+
+Every request needs auth, because the server runs shell commands. This is graphene's setup.
+Plutonium uses only [Cloudflare and OAuth](#plutonium-windows), for all three apps.
 
 | App | Route | Auth |
 | --- | --- | --- |
@@ -32,23 +61,10 @@ The ChatGPT plugin is a private, developer-mode connection. Secure MCP Tunnel do
 the plugin eligible for public distribution; public plugins need a stable,
 publicly reachable HTTPS MCP endpoint.
 
-## Daily use
+## What the graphene wrapper does
 
-Run the wrapper from the directory that `dev.sh` should mount as the current
-working directory:
-
-```bash
-mcpserver -p ~/code/talks,~/Downloads,~/code:ro,~/r2:ro
-```
-
-Pass the same options that would normally appear before `--` in a `dev.sh`
-command. Do **not** add `-- mcpserver.py`; the wrapper adds it. For example:
-
-```bash
-mcpserver
-mcpserver -p ~/Downloads,~/Documents/data:ro
-mcpserver -p ~/code/scripts,~/code/talks,~/Downloads,~/code:ro,~/r2:ro
-```
+`mcpserver` mounts the current folder read-write, so run it from one whose contents may change.
+It passes its options to `dev.sh`. Do **not** add `-- mcpserver.py`; the wrapper adds it.
 
 The [mcpserver wrapper](../mcpserver):
 
@@ -100,7 +116,7 @@ remembers the old name for each URL, so also change the `?app=...` ending, which
 How it works:
 
 - Apps register themselves, but get a token only after someone enters `MCPSERVER_KEY`.
-- Codes are sent only to the Claude and Gemini callbacks in `OAUTH_REDIRECTS` in `mcpserver.py`.
+- Codes are sent only to the Claude, Gemini and ChatGPT callbacks in `OAUTH_REDIRECTS` in `mcpserver.py`.
 - Logins are saved in `~/.cache/sanand-scripts/mcpserver/oauth.json` and survive restarts.
   Access tokens last 7 days and refresh automatically.
 
@@ -157,7 +173,49 @@ cf tunnels config get $ID | jaq -c .config.ingress                              
 curl -s -o /dev/null -w '%{http_code}\n' -X POST https://mcp.s-anand.net/mcp2428                       # 401
 ```
 
-The other tunnel, `localhost`, serves only `forms.s-anand.net`. `mcpserver` does not use it.
+The `localhost` tunnel serves only `forms.s-anand.net`. `mcpserver` does not use it.
+The `mcpserver-plutonium` tunnel is for [Plutonium](#plutonium-windows).
+
+## Plutonium (Windows)
+
+`mcpserver.py` runs directly on Windows, without Docker. All three apps use one Cloudflare tunnel and OAuth,
+so Plutonium needs no `tunnel-client`. To turn it on or off, see [Turn on and off](#turn-on-and-off).
+
+| What | Value |
+| --- | --- |
+| URL | `https://mcp-plutonium.s-anand.net/mcp2428` |
+| Server | [mcpserver.ps1](../mcpserver.ps1). `on` adds the scheduled task `Mcpserver`, which runs at boot without a login. `off` removes it |
+| Tunnel | Windows service `Cloudflared`, always on. Tunnel [`mcpserver-plutonium`](https://dash.cloudflare.com/2c483e1dd66869c9554c6949a2d17d96/tunnels/0be9a61a-129f-485c-abcb-c4bf2578d52c/overview), token in `C:\ProgramData\cloudflared\token` |
+| Key | The same `MCPSERVER_KEY`, in `C:\code\scripts\.env` |
+| Logs | `~/.local/share/sanand-scripts/mcpserver/`: `console.log` (this run), `console.old.log` (last run), and the usual JSONL |
+
+Commands run in Git Bash, where `~` is `C:\Users\Anand` and `C:\code` is `/c/code`.
+
+To set it up from scratch:
+
+1. On graphene, create the tunnel and DNS record:
+
+   ```bash
+   ID=$(cf tunnels create --name mcpserver-plutonium --config-source cloudflare | jaq -r .id)
+   cf tunnels config update $ID --body '{"config":{"ingress":[
+     {"hostname":"mcp-plutonium.s-anand.net","service":"http://localhost:2428"},
+     {"service":"http_status:404"}]}}'
+   cf dns records create -z s-anand.net --body "{\"type\":\"CNAME\",\"name\":\"mcp-plutonium.s-anand.net\",\"content\":\"$ID.cfargotunnel.com\",\"proxied\":true}"
+   ```
+
+2. Still on graphene, install the tunnel service. This sends the token without showing it:
+
+   ```bash
+   cf tunnels token get $ID | jaq -r . | ssh plutonium 'powershell -NoProfile -Command "cloudflared service install ([Console]::In.ReadLine())"'
+   ```
+
+3. Ensure `C:\code\scripts\.env` on Plutonium has `MCPSERVER_KEY`. The hourly sync copies `.env` from graphene.
+4. Turn it on: `ssh plutonium powershell -nop mcpserver on`
+5. Add the URL above to each app, named `Plutonium`, and paste `MCPSERVER_KEY` on the approval page:
+   - Claude and Gemini: as in [Connect Claude and Gemini](#connect-claude-and-gemini). Gemini fills in the name itself.
+   - ChatGPT: [Plugins](https://chatgpt.com/plugins?view=personal) > **Add** > **Add custom MCP server**. Keep **Server URL** and **OAuth**.
+
+To log all apps out of Plutonium, delete `~/.cache/sanand-scripts/mcpserver/oauth.json` there and run `mcpserver on`.
 
 ## One-time setup for ChatGPT
 
@@ -354,11 +412,7 @@ its workspace association or install it for people who should not have access.
 
 ### 8. Test end to end
 
-Start the service:
-
-```bash
-mcpserver -p ~/code/talks,~/Downloads,~/code:ro,~/r2:ro
-```
+Run `mcpserver` as in [Turn on and off](#turn-on-and-off).
 
 In a fresh ChatGPT conversation, run a harmless test such as:
 

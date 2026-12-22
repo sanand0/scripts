@@ -1,5 +1,34 @@
 # MCP Server
 
+## Run on Plutonium, 22 Dec 2026
+
+<!--
+cd ~/code/scripts/
+claude --model opus --effort high
+-->
+
+I would like `mcpserver.py` to run on Plutonium (accessible via `ssh plutonium`, connected via tailscale) as well.
+I don't need a Docker container running there. It can run directly on the Windows machine.
+I would like it run on startup, exposed as @Plutonium on ChatGPT, Gemini, and Claude.
+It should, of course, continue running on graphene.
+What's the cleanest way of doing this? Do you need any inputs from me that you can't decide by yourself?
+Feel free to use Edge via CDP localhost:9222 (devtools skill, prefer background browsing) to test out on claude.ai, chatgpt.com, gemini.google.com, etc.
+You may set up a Cloudflare tunnel as required. Make sure these are documented in `~/Dropbox/notes/cloudflare.md`
+Implement and test.
+
+---
+
+Kill the tmux session that's running mcpserver on graphene - I'll run it manually myself.
+I would like to be able to turn mcpserver.py on and off on Plutonium - ideally via ssh via tailscale. If possible, make it simple, e.g. via mcpserver.ps1.
+Document the commands for doing that on top of localmcp.md. Mention concisely what access it has.
+Also document the command I typically run on graphene.
+
+Update ~/code/skills/anand-laptops/ and any other content in ~/code/skills/ and ~/code/blog/pages/prompts/ concisely to prefer @LocalMCP2 > @Plutonium > @Remote Desktop Commander (graphene > plutonium).
+
+Clean up unnecessary files, config, code, etc in ~/code/scripts. Commit (including prompts/mcpserver.md.md). Don't push.
+
+<!-- claude --resume 5fe55fea-9527-4c77-83fe-d1be56af4564 -->
+
 ## Modernize, enable on Claude and Gemini, 22 Dec 2026
 
 <!--

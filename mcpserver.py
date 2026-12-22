@@ -7,8 +7,9 @@
 
 # Usage: MCPSERVER_KEY=$(openssl rand -hex 32) uv run mcpserver.py
 #   Exposes an MCP server on localhost:2428 for local file work and bash commands.
-#   Every request needs auth: `Authorization: Bearer $MCPSERVER_KEY` or OAuth (Claude, Gemini).
+#   Every request needs auth: `Authorization: Bearer $MCPSERVER_KEY` or OAuth (Claude, Gemini, ChatGPT).
 #   curl -i localhost:2428/mcp2428 to test. Expect 401
+# On Windows, commands run in Git Bash. mcpserver.ps1 runs it as @Plutonium
 # Test with
 #   just test-mcpserver
 
@@ -16,6 +17,7 @@ import argparse
 import asyncio
 import base64
 import codecs
+import ctypes
 import errno
 import gzip
 import hashlib
@@ -37,6 +39,7 @@ import uuid
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from ctypes import wintypes
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -66,15 +69,21 @@ from starlette.responses import HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
 SERVER_INSTRUCTIONS = """Prefer read_file/read_files/search/list_directory/file_info for local inspection and edit_block for exact text edits; use bash only when those tools cannot express the operation cleanly. Never automatically retry bash or a write after timeout/connection loss because side effects may already have happened. Re-read before retrying edit_block conflicts. Permission/read-only errors usually require changing the path or mount, not repeated retries."""
-mcp = FastMCP("LocalMCP2", instructions=SERVER_INSTRUCTIONS)
+IS_WINDOWS = os.name == "nt"
+GIT = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git"
+BASH = str(GIT / "bin/bash.exe") if IS_WINDOWS else "/bin/bash"
+SERVER_NAME = os.environ.get("MCPSERVER_NAME", "LocalMCP2")  # Gemini shows this as the @name
+mcp = FastMCP(SERVER_NAME, instructions=SERVER_INSTRUCTIONS)
 MCP_PATH = "/mcp2428"
-PUBLIC_URL = "https://mcp.s-anand.net"
+PUBLIC_URL = os.environ.get("MCPSERVER_PUBLIC_URL", "https://mcp.s-anand.net")
 OAUTH_STATE = Path.home() / ".cache/sanand-scripts/mcpserver/oauth.json"
 # Only these apps can receive an authorization code
 OAUTH_REDIRECTS = [
     "https://claude.ai/api/mcp/auth_callback",
     "https://claude.com/api/mcp/auth_callback",
     "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/*",
 ]
 ACCESS_TOKEN_SECONDS = 7 * 24 * 3600
 APPROVAL_SECONDS = 10 * 60
@@ -208,6 +217,14 @@ MOUNTED_PATHS = [
     ("~/Documents/activities/", "daily activity logs"),
     ("~/Documents/data/phone-*/", "Android archives; manifest.json selects current snapshots"),
 ]
+
+
+WINDOWS_NOTE = """
+This is Plutonium, Anand's Windows laptop. LocalMCP2 is a different laptop, graphene (Linux).
+Commands run in Git Bash with administrator rights: change Windows itself only when asked. `C:\\code` is `/c/code`; quote paths with backslashes.
+For Windows tasks, use `powershell.exe -NoProfile -Command '...'`.
+`~/Documents`, `~/r2` and `~/Music` are one-way copies from graphene: make lasting changes there.
+"""
 
 
 class ChatGPTUpload(TypedDict):
@@ -1059,8 +1076,26 @@ def bash_environment() -> dict[str, str]:
     return env
 
 
+def start_windows_job(process: subprocess.Popen) -> None:
+    """Resume a suspended process inside a job, so it can be stopped with all its children.
+
+    `taskkill /T` misses Git Bash's children, which then hold the output pipes open.
+    """
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    process.job = wintypes.HANDLE(kernel32.CreateJobObjectW(None, None))
+    handle = wintypes.HANDLE(int(process._handle))
+    if not kernel32.AssignProcessToJobObject(process.job, handle):
+        process.kill()
+        raise ctypes.WinError()
+    ctypes.windll.ntdll.NtResumeProcess(handle)
+
+
 def _stop_process_group(process: subprocess.Popen) -> tuple[str, str]:
     """Terminate the whole shell process group and collect remaining output."""
+    if IS_WINDOWS:
+        ctypes.windll.kernel32.TerminateJobObject(process.job, 1)
+        return process.communicate()
     with suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGTERM)
     try:
@@ -1089,25 +1124,31 @@ def run_bash_command(
         "error": None,
         "error_code": None,
         "retryable": False,
-        "cwd": str(Path(cwd).expanduser().resolve() if cwd else Path.cwd().resolve()),
+        "cwd": str(local_path(cwd).resolve() if cwd else Path.cwd().resolve()),
         "stdout_bytes": 0,
         "stderr_bytes": 0,
     }
     stdout = stderr = ""
+    process = None
     try:
         if not commands.strip():
             raise ValueError("commands must not be empty")
         if timeout_ms <= 0:
             raise ValueError("timeout_ms must be greater than zero")
         process = subprocess.Popen(
-            ["/bin/bash", "-c", commands],
+            [BASH, "-c", commands],
+            stdin=subprocess.DEVNULL if IS_WINDOWS else None,  # A scheduled task has no usable stdin
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             start_new_session=True,
-            cwd=Path(cwd).expanduser() if cwd else None,
+            creationflags=0x4 if IS_WINDOWS else 0,  # CREATE_SUSPENDED, until it is in a job
+            cwd=local_path(cwd) if cwd else None,
             env=bash_environment(),
         )
+        if IS_WINDOWS:
+            start_windows_job(process)
         deadline = time.monotonic() + timeout_ms / 1000
         while True:
             if cancel_event is not None and cancel_event.is_set():
@@ -1143,6 +1184,9 @@ def run_bash_command(
     except Exception as error:
         result["error"] = repr(error)
         output = str(error)
+    finally:
+        if hasattr(process, "job"):
+            ctypes.windll.kernel32.CloseHandle(process.job)
     if result["timed_out"]:
         result["status"] = "timeout"
     elif result["error"] is not None:
@@ -1159,6 +1203,14 @@ def run_bash_command(
     return finalize_output(output, result)
 
 
+def local_path(path: str) -> Path:
+    """Expand ~. On Windows, also accept Git Bash paths such as /c/code and /tmp."""
+    if IS_WINDOWS and path.startswith("/"):
+        cygpath = [str(GIT / "usr/bin/cygpath.exe"), "-w", "--", path]
+        path = subprocess.run(cygpath, capture_output=True, check=True, encoding="utf-8").stdout.rstrip("\r\n")
+    return Path(path).expanduser()
+
+
 def display_path(path: Path) -> str:
     path = path.absolute()
     home = Path.home().absolute()
@@ -1166,10 +1218,12 @@ def display_path(path: Path) -> str:
         relative = path.relative_to(home)
     except ValueError:
         return str(path)
-    return "~" if relative == Path(".") else f"~/{relative}"
+    return "~" if relative == Path(".") else f"~/{relative.as_posix()}"
 
 
 def path_access_mode(path: Path) -> str:
+    if IS_WINDOWS:  # Checks only the read-only flag, not permissions
+        return "rw" if os.access(path, os.W_OK) else "ro"
     writable = os.access(path, os.W_OK, effective_ids=True)
     with suppress(OSError):
         writable = writable and not os.statvfs(path).f_flag & os.ST_RDONLY
@@ -1200,7 +1254,7 @@ def build_bash_description(
 ) -> str:
     cwd = cwd or Path.cwd()
     return f"""Runs multiline bash script. Prints output.
-
+{WINDOWS_NOTE if IS_WINDOWS else ""}
 cwd: {display_path(cwd)} ({path_access_mode(cwd)})
 
 {mounted_paths_text(mounted_paths)}
@@ -1321,7 +1375,7 @@ def retry_transient_io(operation):
 
 
 def _resolved_existing_path(path: str) -> Path:
-    resolved = Path(path).expanduser().resolve()
+    resolved = local_path(path).resolve()
     try:
         retry_transient_io(resolved.stat)
     except FileNotFoundError as error:
@@ -1429,7 +1483,7 @@ def _read_files(
         try:
             files.append(_read_file(path, start_line, line_count))
         except ToolError as error:
-            files.append({"path": str(Path(path).expanduser()), **structured_tool_error(error)})
+            files.append({"path": str(local_path(path)), **structured_tool_error(error)})
     return {"files": files}
 
 
@@ -1606,7 +1660,7 @@ def _edit_block(
             "read_only",
             f"File is read-only: {file_path}",
             path=file_path,
-            suggestion="Restart LocalMCP2 with this path mounted writable if modification is required.",
+            suggestion=f"Restart {SERVER_NAME} with this path mounted writable if modification is required.",
         )
 
     try:
@@ -1676,7 +1730,8 @@ def _run_search_command(args: list[str]) -> str:
             lambda: subprocess.run(
                 args,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=SEARCH_TIMEOUT_SECONDS,
                 env=bash_environment(),
             )
@@ -2100,7 +2155,7 @@ def read_error(action: str, path: Path, error: OSError) -> ToolError:
 
 
 def _download_file(path: str) -> ToolResult:
-    file_path = Path(path).expanduser().resolve()
+    file_path = local_path(path).resolve()
     try:
         file_stat = retry_transient_io(file_path.stat)
     except FileNotFoundError as error:
@@ -2192,13 +2247,13 @@ def _save_file(file: ChatGPTUpload, destination: str, overwrite: bool = False) -
     if parse.urlsplit(url).scheme.lower() != "https":
         raise LocalToolError("insecure_url", "download_url must use HTTPS")
 
-    path = Path(destination).expanduser().resolve()
+    path = local_path(destination).resolve()
     if not any(path.is_relative_to(root) for root in writable_roots()):
         raise LocalToolError(
             "outside_writable_root",
             f"Destination is not under a detected writable root: {path}",
             path=path,
-            suggestion="Choose a writable mounted path or restart LocalMCP2 with the required mount.",
+            suggestion="Choose a writable mounted path or restart the server with the required mount.",
         )
     if path.exists() and not overwrite:
         raise LocalToolError(
@@ -2395,11 +2450,11 @@ def mcp_rate(args: list[str]) -> int:
     return 0
 
 
-APPROVE_PAGE = """<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>Approve LocalMCP2</title>
+APPROVE_PAGE = """<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>Approve {server}</title>
 <meta name="viewport" content="width=device-width"><style>:root{{color-scheme:light dark}}
 body{{font:1rem/1.5 system-ui;max-width:30rem;margin:4rem auto;padding:0 1rem}}
 input,button{{font:inherit;padding:.5rem;width:100%;box-sizing:border-box;margin:.5rem 0}}</style>
-<h1>Approve access?</h1>
+<h1>Approve access to {server}?</h1>
 <p><strong>{client}</strong> wants to read and edit files and run commands on this computer.</p>
 <p>Access goes to <code>{redirect}</code>. Continue only if you just started this yourself.</p>
 <p role="alert">{error}</p>
@@ -2409,7 +2464,7 @@ input,button{{font:inherit;padding:.5rem;width:100%;box-sizing:border-box;margin
 
 
 class OwnerOAuthProvider(InMemoryOAuthProvider):
-    """Let Claude/Gemini self-register, but only issue tokens after the owner enters MCPSERVER_KEY.
+    """Let Claude/Gemini/ChatGPT self-register, but only issue tokens after the owner enters MCPSERVER_KEY.
 
     The key also works directly as a bearer token, e.g. for tunnel-client. State survives restarts.
     """
@@ -2486,7 +2541,7 @@ class OwnerOAuthProvider(InMemoryOAuthProvider):
             "Referrer-Policy": "no-referrer",
         }
         if expires < time.time():
-            return HTMLResponse("This link expired. Connect again from Claude or Gemini.", 400, headers)
+            return HTMLResponse("This link expired. Connect again from the app.", 400, headers)
         error = ""
         if http_request.method == "POST":
             approved = self.is_key(str(form.get("key", "")))
@@ -2496,6 +2551,7 @@ class OwnerOAuthProvider(InMemoryOAuthProvider):
                 return RedirectResponse(await super().authorize(client, params), 303, headers)
             error = "Wrong key. Copy MCPSERVER_KEY from ~/code/scripts/.env"
         page = APPROVE_PAGE.format(
+            server=html.escape(SERVER_NAME),
             client=html.escape(client.client_name or "An unnamed app"),
             redirect=html.escape(str(params.redirect_uri)),
             error=error,

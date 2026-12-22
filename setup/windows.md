@@ -332,6 +332,10 @@ This runs `npx` through WinGet's stable `mise.exe` link, so Node upgrades don't 
 
 After reboot, check `Get-ScheduledTaskInfo -TaskName DesktopCommanderRemote` and verify Plutonium is online at [Desktop Commander](https://mcp.desktopcommander.app/).
 
+## MCP server
+
+`@Plutonium` lets ChatGPT, Claude and Gemini run commands here. In **Admin PowerShell**, run `mcpserver on`, `mcpserver off` or `mcpserver status`. See [setup](localmcp.md#plutonium-windows).
+
 ## Tailrun
 
 Tailrun is a separate repo at `C:\code\tailrun`. One Python HTTP server handles static pages, `/run`, and `/upload`; Tailscale proxies `/tailrun/` to it and persists the route across reboots. In **Admin PowerShell**:
