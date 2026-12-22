@@ -1,5 +1,20 @@
 # tests
 
+## Fix failing tests, 22 Dec 2026
+
+<!--
+cd ~/code/scripts/
+claude --model opus --effort medium
+-->
+
+Run `just test`. See why tests are failing. Fix them thoughtfully.
+
+---
+
+OK
+
+<!-- claude --resume 099f94b5-aa7b-4dc3-8806-afd64f846363 -->
+
 ## Finish app observability, 11 Dec 2026
 
 <!--

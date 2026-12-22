@@ -179,12 +179,12 @@ def test_music_event_phone_archive_is_one_way_and_replayable(tmp_path, monkeypat
         return SimpleNamespace(stdout=output)
 
     monkeypatch.setattr(music.subprocess, "run", adb)
-    music.collect_events("device")
+    music.collect_events("device", transport="adb")
     assert json.loads((tmp_path / "music-events.jsonl").read_text()) == json.loads(old)
     assert (tmp_path / "music-events" / "phone" / name).read_text() == new
     assert not (tmp_path / "music-events" / "phone" / empty).exists()
     calls.clear()
-    music.collect_events("device")
+    music.collect_events("device", transport="adb")
     assert not any(call[-1].endswith(name) for call in calls)
     config = tomllib.loads(usage.DEFAULT_CONFIG.read_text())
     config["sources"] = {"music-events": {**config["sources"]["music-events"],
