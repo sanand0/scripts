@@ -1,5 +1,7 @@
 #!/bin/bash
 # Files and directories share context actions; the launcher selects one provider.
+# File index config: see FILE_INDEX_* near the top of ../daily-activities.
+# Refresh index now: ./daily-activities --refresh-file-index
 set -euo pipefail
 shopt -s nullglob
 

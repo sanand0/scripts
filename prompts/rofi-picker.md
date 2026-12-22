@@ -1,5 +1,21 @@
 # rofi-picker
 
+## Add Music, 22 Dec 2026
+
+<!--
+cd ~/code/scripts
+agy --model gemini-4-hydrogen --effort medium
+-->
+
+When I press Ctrl+Alt+F, media-keys.dconf triggers `rofi-picker f` which shows files.
+Files from ~/Music/ are not listed here.
+What controls which files are included?
+Include ~/Music/ - I want to open the .m3u and .mp3 files from there.
+Where is this documented? The first place I looked was at the start of rofi/rofi-files.sh but couldn't find it.
+Make sure the config is in one place, near the top of a specific file, and at least rofi/rofi-files.sh (and the most likely places I'd look) mentions where near the top.
+
+<!-- agy --conversation=b662a62c-5156-4707-8be4-cf3379636bd0 -->
+
 ## Extend palette, 09 Dec 2026
 
 <!--

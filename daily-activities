@@ -9,6 +9,25 @@ PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin:/home/sanand/.local
 export PATH
 
 ENV_FILE="/home/sanand/code/scripts/.env"
+
+# File index config for `rofi-picker f` (`rofi/rofi-files.sh`).
+# Paths are relative to $HOME. Apply changes with: ./daily-activities --refresh-file-index
+FILE_INDEX_EXCLUDE_DIRS=(
+  "+"
+  "Downloads/hostgator_backup"
+  "Downloads/mcpserver-tmp"
+  "Downloads/freelancer-database-index"
+  "Downloads/seek-ode-exam-programming-assignments-prod"
+  "Documents/gitlab"
+  "gitlab"
+  "Documents/Codex"
+  "go/pkg"
+  "code/blog/public"
+  "code/blog/content"
+)
+FILE_INDEX_EXCLUDE_NAMES=(node_modules ImageCache google-cloud-sdk)
+# Trees where .gitignore-matched files (e.g. ~/Music/*.mp3) should still be indexed.
+FILE_INDEX_INCLUDE_IGNORED=(Music)
 UV="${DAILY_ACTIVITIES_UV:-/home/sanand/.local/bin/uv}"
 LOCK_DIR="${DAILY_ACTIVITIES_LOCK_DIR:-$HOME/.cache/sanand-scripts/daily-activities}"
 LOCK_FILE="$LOCK_DIR/run.lock"
@@ -62,15 +81,15 @@ run_job() {
 }
 
 refresh_file_index() (
-  local cache="$HOME/.cache/sanand-scripts" staging dir
+  local cache="$HOME/.cache/sanand-scripts" staging dir path
   local -a fd_excludes=() find_excludes=()
 
   # Prune bulky trees from both scans. Rofi keeps previously selected paths.
-  for dir in + Downloads/hostgator_backup + Downloads/mcpserver-tmp + Downloads/freelancer-database-index + Downloads/seek-ode-exam-programming-assignments-prod + Documents/gitlab + gitlab + Documents/Codex + go/pkg + code/blog/public + code/blog/content; do
+  for dir in "${FILE_INDEX_EXCLUDE_DIRS[@]}"; do
     fd_excludes+=(--exclude "/$dir")
     find_excludes+=(-o -path "./$dir")
   done
-  for dir in node_modules ImageCache google-cloud-sdk; do
+  for dir in "${FILE_INDEX_EXCLUDE_NAMES[@]}"; do
     fd_excludes+=(--exclude "$dir")
     find_excludes+=(-o -name "$dir")
   done
@@ -85,7 +104,14 @@ refresh_file_index() (
   staging=$(mktemp -d "$cache/.file-index.XXXXXX") || return
   trap 'rm -rf -- "$staging"' EXIT
 
-  mise exec -- fd --follow "${fd_excludes[@]}" | sort -u > "$staging/files._home.txt" || return
+  {
+    mise exec -- fd --follow "${fd_excludes[@]}"
+    for path in "${FILE_INDEX_INCLUDE_IGNORED[@]}"; do
+      if [[ -e "$path" ]]; then
+        mise exec -- fd --follow --no-ignore "${fd_excludes[@]}" . "$path"
+      fi
+    done
+  } | sort -u > "$staging/files._home.txt" || return
 
   # Keep recent files in modification order, including files ignored by Git.
   find . -ignore_readdir_race \

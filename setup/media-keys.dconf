@@ -47,7 +47,7 @@ binding='<Control><Alt>j'
 command='/home/sanand/code/scripts/rofi-picker c'
 name='Command Palette'
 
-# Ctrl+Alt+F opens the file picker directly
+# Ctrl+Alt+F opens the file picker directly (index config: FILE_INDEX_* in ../daily-activities)
 [custom-keybindings/files]
 binding='<Control><Alt>f'
 command='/home/sanand/code/scripts/rofi-picker f'
