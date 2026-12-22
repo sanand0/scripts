@@ -150,16 +150,6 @@ def run(args):
     return result.stdout.strip()
 
 
-def running(marker):
-    for path in Path("/proc").glob("[0-9]*/cmdline"):
-        try:
-            if marker in path.read_bytes():
-                return "running"
-        except OSError:
-            continue
-    return "stopped"
-
-
 VSCODE_SETTINGS = HOME / ".config/Code/User/settings.json"
 # flight name: (settings.json key, value when flight's target is on, value otherwise, default)
 VSCODE_KEYS = {
@@ -196,7 +186,19 @@ def read(name):
         on_state, off_state = CONTROLS[name][1], opposite(name)
         return on_state if (vscode_setting(key) or default) == on else off_state
     if name == "hex":
-        return running(HEX.encode() + b"\0app")
+        result = subprocess.run(
+            [HEX, "status"],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return "running"
+        if result.returncode == 3:
+            return "stopped"
+        raise RuntimeError(f"hex status exited {result.returncode}")
     if name == "dropbox":
         try:
             pid = int((HOME / ".dropbox/dropbox.pid").read_text())

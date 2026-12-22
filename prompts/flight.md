@@ -1,5 +1,17 @@
 # flight
 
+## Improve detection, 22 Dec 2026
+
+<!--
+cd ~/code/scripts
+agy --model gemini-4-hydrogen --effort medium
+-->
+
+`flight` needs to improve detection of Hex dictation. For example, hex is running now (I started it via GNOME Apps) but is shown as "Hex dictation (quit) stopped".
+Doesn't matter how Hex was started - allow `flight` to toggle it.
+
+<!-- agy --conversation=a2c3a939-829e-4d32-abda-d301007bcd1b -->
+
 ## Check processes, 16 Dec 2026
 
 Check what's eating up my battery. Include the ability to turn on/off the high battery consuming features that are safe to do so. Maybe Hex, /usr/libexec/tracker-miner-fs-* are a few. But should do something about gnome-shell, Xorg, ... and why is its CPU use high? Anything else that consumes battery, e.g. due to GPU or other non-CPU drains?
