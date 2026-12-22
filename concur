@@ -1,0 +1,1105 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer>=0.12", "httpx>=0.27", "websocket-client>=1.8", "pillow>=11.3", "pymupdf>=1.24"]
+# ///
+"""See, fill in and submit SAP Concur expense claims through Concur's own API.
+
+Log in to Concur in Edge first. Only the session cookies are read from Edge CDP
+(localhost:9222), and they are never saved. Receipts come from ~/Documents/straive/Receipts.
+
+Usual order: concur ls, concur fill, concur mail, concur submit. To preview a command that writes, use --dry-run.
+
+\b
+Examples:
+  concur ls                         # what is pending, and the command to run next
+  concur ls 'October 2026'          # expenses in one claim (/regex/i also works)
+  concur fill --dry-run             # match receipts to expenses, preview only
+  concur mail                       # are colleagues' reimbursement emails on a claim?
+  concur mail --add December        # add the ones that are not
+  concur submit 'December'
+  concur ls --all --format jsonl | jaq -c '[.name, .status, .total]'
+
+\b
+CLAIM is part of a claim's name, or its number (ABC123). EXPENSE is an ID from `concur ls`.
+Log of changes: ~/.cache/sanand-scripts/concur/YYYY-MM-runs.jsonl
+"""
+from __future__ import annotations
+
+import base64
+import html
+import io
+import json
+import mimetypes
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import typer
+import websocket
+
+from sanand_observability import append_jsonl
+
+app = typer.Typer(help=__doc__, add_completion=False, no_args_is_help=True, rich_markup_mode=None)
+
+CDP = os.environ.get("CONCUR_CDP_URL", "http://localhost:9222")
+WEB = "https://us2.concursolutions.com"
+GQL = "https://www-us2.api.concursolutions.com/spend-graphql/graphql"
+RECEIPTS = Path(os.environ.get("CONCUR_RECEIPTS", Path.home() / "Documents/straive/Receipts"))
+CACHE = Path.home() / ".cache/sanand-scripts/concur"
+COOKIES = ("JWT", "OTSESSIONAABQRD")  # The form fields need the second one
+LOGIN = f"🔴 Concur is not logged in. Log in, then run this again:\n   edge open {WEB}/nui/expense"
+PURPOSE_MAX = 64
+CURRENCY = {"$": "USD", "S$": "SGD", "€": "EUR", "£": "GBP", "₹": "INR", "INR": "INR"}
+RECEIPT_RE = re.compile(r"^(\d{4}-\d\d-\d\d) (.+?) (S?\$|€|£|₹|INR ?)([\d,]+(?:\.\d\d)?)(?= |\.\w+$)")
+UPLOADABLE = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+CONVERTIBLE = {".webp", ".avif"}
+MAIL_QUERY = "from:straive.com has:attachment filename:pdf {subject:reimbursement subject:receipt subject:invoice subject:subscription}"
+INVOICE_RE = r"\b[A-Z0-9]{6,}-\d{4}\b"
+
+USER = "userId:$u,contextRole:TRAVELER"
+REPORTS = """query($u:String!,$p:Int!){employee(%s){reportsForUser(input:{filterByStatus:ALL,paging:{page:$p,size:100}}){
+  list{id name reportNumber startDate endDate submitDate paidDate approvalStatus paymentStatus
+    approver{first last} reportTotal{value currencyCode} meta{isSubmitted isApproved isSentBack isPaymentConfirmed}}
+  pagination{totalPages}} availableExpensesWithPagination(pagination:{page:1,size:100}){availableExpenses{
+    id vendor transactionDate transactionAmount{value currencyCode}}}}}""" % USER
+ENTRIES = """query($u:String!,$r:String!){
+  reportEntriesDetails(%s,reportId:$r){entries{expenseId summary{transactionDate businessPurpose receiptImageId eReceiptImageId
+    expenseType{id name} location{id name} vendor{name description} transactionAmount{value currencyCode}
+    postedAmount{value currencyCode} meta{hasAffidavit hasSourceCreditCard}}}}
+  reportExceptions(%s,reportId:$r){reportExceptions{exceptionCode isBlocking message}
+    entryExceptions{expenseId entryExceptions{exceptionCode isBlocking message}}}}""" % (USER, USER)
+COMMENTS = "query($u:String!,$r:String!){timelineSummary(%s,reportId:$r){summaryItems{authorName comment commentType creationDate}}}" % USER
+APPROVERS = "query($u:String!,$r:String!){timelineWorkflow(%s,reportId:$r){stepInstances{stepName approverName isVisible}}}" % USER
+POLICIES = "query($u:String!){employee(%s){expensePolicies{policies{id isDefault}}}}" % USER
+FORM_FIELDS = "fields{id label accessMode options{id code value}}"
+REPORT_FORM = "query($u:String!,$r:String!){existingReportForm(%s,reportId:$r){%s}}" % (USER, FORM_FIELDS)
+NEW_REPORT_FORM = "query($u:String!,$p:String){newReportForm(%s,policyId:$p){%s}}" % (USER, FORM_FIELDS)
+UCTX = "userContext:{userId:$u,contextType:TRAVELER}"
+EXPENSE_FORM = """query($u:ID!,$r:ID!,$e:ID!){existingExpenseForm(dataContext:{reportId:$r,expenseId:$e},%s){
+  mainForm(showAttendeeField:false){%s}}}""" % (UCTX, FORM_FIELDS)
+TYPES = """query($u:ID!,$p:ID!,$r:ID!){expenseTypesForReport(userId:$u,contextRole:TRAVELER,policyId:$p,reportId:$r,
+  reportOwnerUserId:$u){id name parentName}}"""
+CITIES = "query($q:String!){CDS_locations(cityName:$q){id preferredDisplay country{code}}}"
+RATE = "query($b:String!,$d:String!){exchangeRate(base:$b,quote:\"INR\",date:$d){rate}}"
+CREATE_REPORT = "mutation($u:String!,$f:CreateReportFieldsInput!){createReport(%s,fields:$f){reportId}}" % USER
+UPDATE_REPORT = "mutation($u:String!,$r:String!,$f:UpdateReportFieldsInput!){updateReport(%s,reportId:$r,fields:$f){reportId}}" % USER
+CREATE_EXPENSE = "mutation($u:ID!,$r:ID!,$f:CreateExpenseFieldsInput!){createExpense(dataContext:{reportId:$r,fields:$f},%s){id}}" % UCTX
+UPDATE_EXPENSE = """mutation($u:ID!,$r:ID!,$e:ID!,$f:UpdateExpenseFieldsInput!){updateExpense(dataContext:{reportId:$r,expenseId:$e,
+  fields:$f,shouldCopyDownFields:false},%s){id}}""" % UCTX
+IN_ENTRY = "mutation($u:String!,$r:String!,$e:String!%s){employee(%s){expenseReport(reportId:$r){entry(expenseId:$e){%s}}}}"
+ATTACH = IN_ENTRY % (",$i:String!", USER, "attachImage(imageId:$i){receiptImageId}")
+APPEND = IN_ENTRY % (",$i:String!", USER, "appendImage(imageId:$i){receiptImageId}")
+ENTRY_COMMENTS = """query($u:String!,$r:String!,$e:String!){employee(%s){expenseReport(reportId:$r){entry(expenseId:$e){
+  entryComments{comment}}}}}""" % USER
+DELETE_IMAGE = "mutation($i:String!){deleteReceipt(imageId:$i)}"
+DECLARE = "mutation($u:String!,$r:String!,$e:[String!]!){createAffidavits(%s,reportId:$r,expenseIds:$e){status{success}}}" % USER
+IN_REPORT = "mutation($u:String!,$r:String!%s){employee(%s){expenseReport(reportId:$r){%s{status{success}}}}}"
+DELETE_EXPENSE = IN_REPORT % (",$e:[String!]", USER, "deleteExpenseEntries(expenseIds:$e)")
+DELETE_REPORT = IN_REPORT % ("", USER, "deleteReport")
+SUBMIT = """mutation($u:ID!,$r:ID!,$v:Boolean!,$a:Boolean!){CDS_expense{report{submit(contextType:TRAVELER,userId:$u,id:$r,
+  validate:$v,approverValidated:$a,reportSource:WEB){status}}}}"""
+RECALL = "mutation($u:String!,$r:String!){recallReport(%s,reportId:$r){approvalStatus}}" % USER
+
+
+class ConcurError(RuntimeError):
+    def __init__(self, message: str, key: str = "") -> None:
+        super().__init__(message)
+        self.key = key
+
+
+def log(msg: str) -> None:
+    sys.stdout.flush()  # Keep the order right when both streams go to one place
+    print(msg, file=sys.stderr, flush=True)
+
+
+# --- Text helpers -----------------------------------------------------------------------------
+
+
+def squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.casefold())
+
+
+def vendor_key(vendor: str) -> str:
+    """Group a vendor's name variants: 'OPENAI OPCO, LLC' and 'CHATGPT' are both 'openai'."""
+    words = re.findall(r"[a-z0-9]+", vendor.casefold())
+    key = words[0] if words and len(words[0]) > 2 else squash(vendor)[:7]
+    return {"chatgpt": "openai"}.get(key, key)
+
+
+def same_vendor(service: str, vendor: str) -> bool:
+    """True if a receipt filename's vendor matches a card statement's vendor."""
+    hay = squash(vendor)
+    words = [w for w in re.findall(r"[a-z0-9]+", service.casefold()) if len(w) > 3]
+    return vendor_key(service) == vendor_key(vendor) or squash(service) in hay or any(w in hay for w in words)
+
+
+def money(value: float, currency: str) -> str:
+    return f"{'₹' if currency == 'INR' else currency + ' '}{value:,.2f}"
+
+
+def day(iso: str | None) -> str:
+    """'23 Dec' in local time."""
+    if not iso:
+        return ""
+    when = datetime.fromisoformat(iso)
+    return (when.astimezone() if when.tzinfo else when).strftime("%d %b").lstrip("0")
+
+
+def matches(phrase: str, text: str) -> bool:
+    """Plain text: ignore case. /regex/ and /regex/i: a regular expression."""
+    if m := re.fullmatch(r"/(.+)/(i?)", phrase):
+        return bool(re.search(m[1], text, re.IGNORECASE if m[2] else 0))
+    return all(word in text.casefold() for word in phrase.casefold().split())
+
+
+def glued(purpose: str, known: set[str]) -> bool:
+    """True if text was typed after Concur's pre-filled purpose: 'Claude Pro for teamOpenAI API usage'."""
+    return any(len(k) > 12 and purpose.startswith(k) and purpose[len(k):][:1].isalnum() for k in known)
+
+
+# --- Local receipts ---------------------------------------------------------------------------
+
+
+def parse_receipt(path: Path) -> dict[str, Any] | None:
+    """Read '2026-12-17 Weaviate $12.50 Card-1234.pdf'. Return None for any other name."""
+    m = RECEIPT_RE.match(path.name)
+    if not m or path.suffix.lower() not in UPLOADABLE | CONVERTIBLE:
+        return None
+    return {"path": path, "date": m[1], "vendor": m[2], "currency": CURRENCY[m[3].strip()], "amount": float(m[4].replace(",", ""))}
+
+
+def local_receipts(folder: Path) -> list[dict[str, Any]]:
+    """Top level only: subfolders such as synthetic/ are not real receipts."""
+    return [r for p in sorted(folder.iterdir()) if p.is_file() and (r := parse_receipt(p))]
+
+
+def gap(receipt: dict[str, Any], exp: dict[str, Any]) -> int | None:
+    """Days between a receipt and an expense of the same amount, else None."""
+    if receipt["currency"] != exp["currency"] or abs(receipt["amount"] - exp["amount"]) > 0.004:
+        return None
+    return abs((date.fromisoformat(receipt["date"]) - date.fromisoformat(exp["date"])).days)
+
+
+def match_receipts(expenses: list[dict], receipts: list[dict], window: int) -> dict[str, dict]:
+    """Pair each expense with its nearest receipt. Use each receipt once. Prefer originals to email copies."""
+    pairs = []
+    for exp in expenses:
+        for r in receipts:
+            days = gap(r, exp)
+            if days is not None and days <= window and same_vendor(r["vendor"], exp["vendor"]):
+                pairs.append((days, "email" in r["path"].name.casefold(), len(r["path"].name), r["path"].name, exp["id"], r))
+    out: dict[str, dict] = {}
+    used: set[str] = set()
+    for *_, name, exp_id, r in sorted(pairs, key=lambda p: p[:5]):
+        if exp_id not in out and name not in used:
+            out[exp_id] = r
+            used.add(name)
+    return out
+
+
+def upload_bytes(path: Path) -> tuple[str, bytes, str]:
+    """Return (name, content, mime). Concur rejects .webp and .avif, so convert those to .jpg."""
+    if path.suffix.lower() in UPLOADABLE:
+        return path.name, path.read_bytes(), mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    if path.suffix.lower() not in CONVERTIBLE:
+        raise ConcurError(f"🔴 Concur does not accept {path.suffix} files: {path}")
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.open(path).convert("RGB").save(buf, "JPEG", quality=88)
+    return path.with_suffix(".jpg").name, buf.getvalue(), "image/jpeg"
+
+
+# --- Reimbursement emails ---------------------------------------------------------------------
+
+
+def gmail(*command: str, **params: Any) -> dict[str, Any]:
+    """Call Gmail through `gws`, which holds the login."""
+    done = subprocess.run(["gws", "gmail", "users", *command, "--params", json.dumps({"userId": "me"} | params)], capture_output=True, text=True, timeout=60, check=False)
+    if done.returncode == 0:
+        return json.loads(done.stdout)
+    text = (done.stdout + done.stderr).strip()
+    if re.search(r"invalid_grant|\b401\b|auth login|no credentials", text, re.IGNORECASE):
+        raise ConcurError("🔴 The Gmail login expired. Run: gws auth login")
+    if "notFound" in text:
+        raise ConcurError(f"🔴 No email {params.get('id')} in this Gmail account. Check: gws gmail users getProfile --params '{{\"userId\":\"me\"}}'")
+    raise ConcurError(f"🔴 gws failed: {text[-300:]}")
+
+
+def gmail_id(text: str) -> str:
+    """Turn a Gmail web address, or the ID at its end (FMfcg...), into the API's thread ID."""
+    token = text.rstrip("/").split("/")[-1]
+    if re.fullmatch(r"[0-9a-f]{16}", token):
+        return token
+    letters, number, code = "BCDFGHJKLMNPQRSTVWXZbcdfghjklmnpqrstvwxz", 0, ""
+    if token and set(token) <= set(letters):
+        for ch in token:
+            number = number * 40 + letters.index(ch)
+        while number:
+            number, digit = divmod(number, 64)
+            code = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[digit] + code
+        if m := re.search(rb"f:(\d+)$", base64.b64decode(code + "=" * (-len(code) % 4))):
+            return f"{int(m[1]):x}"
+    raise ConcurError(f"🔴 Not a Gmail ID: {text!r}. Open the email in Gmail and copy its address, or the FMfcg... part.")
+
+
+def parse_invoice(text: str) -> dict[str, Any] | None:
+    """Read a Stripe-style invoice or receipt, as sent by OpenAI, Anthropic and most software vendors."""
+    number = re.search(r"Invoice number\s+(\S+)", text)
+    paid = re.search(r"(S?\$|€|£|₹)([\d,]+\.\d\d)\s+(?:due|paid on)\s+([A-Z][a-z]+ \d+, \d{4})", text)
+    seller = re.search(r"^(\S[^\n]*?),? (?:PBC|LLC|Inc|Ltd|Limited|GmbH)\b", text, re.MULTILINE)
+    if not (number and paid and seller):
+        return None
+    item = re.search(r"Description\s+Qty\s+Unit price\s+(?:Tax\s+)?Amount\s+([^\n]+?)(?: \(|\s{2,}|\n)", text)
+    return {"invoice": number[1], "currency": CURRENCY[paid[1]], "amount": float(paid[2].replace(",", "")), "vendor": seller[1].split()[0],
+            "date": datetime.strptime(paid[3], "%B %d, %Y").date().isoformat(), "item": item[1] if item else "a subscription", "card": False}
+
+
+def mail_requests(thread: dict[str, Any]) -> list[dict[str, Any]]:
+    """List what colleagues paid for in one email thread, and whether you repaid them."""
+    import pymupdf
+
+    def parts(part: dict) -> list[dict]:
+        return [part] + [x for p in part.get("parts", []) for x in parts(p)]
+
+    messages = []
+    for m in thread["messages"]:
+        head = {h["name"].casefold(): h["value"] for h in m["payload"]["headers"]}
+        own = re.split(r"\bOn (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b", html.unescape(m["snippet"]))[0].strip()  # Without the quoted email
+        messages.append({"id": m["id"], "mine": "SENT" in m["labelIds"], "from": head.get("from", ""), "text": own, "head": head,
+                         "date": datetime.fromtimestamp(int(m["internalDate"]) / 1000).date().isoformat(),
+                         "files": [p for p in parts(m["payload"]) if p.get("filename", "").lower().endswith(".pdf")]})
+    out: dict[str, dict[str, Any]] = {}
+    for i, m in enumerate(messages):
+        for f in [] if m["mine"] else m["files"]:
+            data = base64.urlsafe_b64decode(gmail("messages", "attachments", "get", messageId=m["id"], id=f["body"]["attachmentId"])["data"] + "==")
+            info = parse_invoice("\n".join(page.get_text() for page in pymupdf.open(stream=data, filetype="pdf")))
+            key = info["invoice"] if info else f["filename"]
+            if key in out and not f["filename"].lower().startswith("receipt"):
+                continue  # An invoice and its receipt are one expense. Keep the receipt: it proves payment.
+            repaid = next((x for x in messages[i + 1:] if x["mine"] and re.search(r"(?<!not )(?<!n't )\b(transferred|reimbursed|paid)\b", x["text"], re.IGNORECASE)), None)
+            thanked = next((x for x in messages[i + 1:] if repaid and not x["mine"] and x["date"] >= repaid["date"] and "received" in x["text"].casefold()), None)
+            out[key] = {"thread": thread["id"], "file": f["filename"], "who": m["from"].split("<")[0].strip(' "') or m["from"], "sent": m["date"],
+                        "repaid": repaid and repaid["date"], "confirmed": bool(thanked), "readable": bool(info), "data": data,
+                        "emails": [x for x in (m, repaid, thanked) if x]} | (info or {})
+    return list(out.values())
+
+
+def save_evidence(req: dict[str, Any], folder: Path, dry_run: bool = False) -> Path:
+    """Save the invoice, plus a page with the emails that show the repayment, under the usual receipt name."""
+    import pymupdf
+
+    mark = next(k for k, v in CURRENCY.items() if v == req["currency"] and k != "₹")
+    amount = f"{req['amount']:.0f}" if req["currency"] == "INR" and req["amount"] % 1 == 0 else f"{req['amount']:.2f}"
+    # fetch_receipts.py saves the plain invoice without this suffix. Do not mistake that file for the evidence.
+    path = folder / f"{req['date']} {req['vendor']} {req['who'].split()[0]} {mark}{amount} Invoice and Reimbursement Evidence.pdf"
+    if path.exists():
+        if req["invoice"] in "".join(p.get_text() for p in pymupdf.open(path)):
+            return path
+        path = path.with_stem(f"{path.stem} {req['invoice']}")
+    if dry_run:
+        return path
+    doc = pymupdf.open(stream=req["data"], filetype="pdf")
+    body = "".join(f"<p><b>From:</b> {html.escape(x['from'])}<br><b>Date:</b> {html.escape(x['head'].get('date', ''))}<br>"
+                   f"<b>Subject:</b> {html.escape(x['head'].get('subject', ''))}</p><p>{html.escape(x['text'])}</p><hr>" for x in req["emails"])
+    page = doc.new_page()
+    page.insert_htmlbox(page.rect + (50, 50, -50, -50), f"<h3>Repayment emails for invoice {req['invoice']}</h3><p>Start of each email, copied from Gmail. Not a vendor document.</p><hr>{body}")
+    doc.save(path)
+    return path
+
+
+def find_claimed(cc: Concur, req: dict[str, Any], every: list[dict], used: set[str]) -> tuple[dict, dict, str] | None:
+    """Find a request's expense. Colleagues can pay the same amount on the same day, so an invoice number in the comment decides."""
+    near = [(c, e) for c in every for e in c["expenses"] if e["id"] not in used and not e["card"]
+            and (g := gap(req, e)) is not None and g <= 3 and same_vendor(req["vendor"], e["vendor"])]
+    unsure = None
+    for c, e in near:
+        notes = cc.gql(ENTRY_COMMENTS, r=c["id"], e=e["id"])["employee"]["expenseReport"]["entry"]["entryComments"] or []
+        text = " ".join(n["comment"] or "" for n in notes)
+        if req["invoice"] in text:
+            return c, e, "invoice number"
+        if not re.search(INVOICE_RE, text):
+            unsure = unsure or (c, e, "vendor, date and amount")
+    return unsure
+
+
+# --- Concur API -------------------------------------------------------------------------------
+
+
+def browser_session(wait: float = 20) -> tuple[dict[str, str], str]:
+    """Return (cookies, user agent) from Edge. If the hourly token expired, renew it in a background tab."""
+    try:
+        version = httpx.get(f"{CDP.rstrip('/')}/json/version", timeout=5).raise_for_status().json()
+    except httpx.HTTPError as exc:
+        raise ConcurError(f"🔴 Edge is not reachable at {CDP}. Start Edge with --remote-debugging-port=9222.") from exc
+    with closing(websocket.create_connection(version["webSocketDebuggerUrl"], timeout=15, suppress_origin=True)) as ws:
+
+        def call(method: str, **params: Any) -> dict[str, Any]:
+            ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+            while (msg := json.loads(ws.recv())).get("id") != 1:
+                pass
+            return msg.get("result", {})
+
+        def read() -> dict[str, str]:
+            found = {c["name"]: c["value"] for c in call("Storage.getCookies").get("cookies", [])
+                     if c["name"] in COOKIES and c["domain"] == ".concursolutions.com"}
+            return found if len(found) == len(COOKIES) and claims(found["JWT"])["exp"] > time.time() + 60 else {}
+
+        if cookies := read():
+            return cookies, version["User-Agent"]
+        log("Renewing the Concur session in a background tab...")
+        tab = call("Target.createTarget", url=f"{WEB}/nui/expense", background=True).get("targetId")
+        try:
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                time.sleep(1)
+                if cookies := read():
+                    return cookies, version["User-Agent"]
+        finally:
+            if tab:
+                call("Target.closeTarget", targetId=tab)
+    raise ConcurError(LOGIN)
+
+
+def claims(jwt: str) -> dict[str, Any]:
+    part = jwt.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+def api_error(errors: list[dict[str, Any]]) -> ConcurError:
+    """Find Concur's real message. The top-level one is always 'An error occurred'."""
+    ext = errors[0].get("extensions") or {}
+    data = (ext.get("exception") or {}).get("data") or (ext.get("response") or {}).get("body") or {}
+    data = data if isinstance(data, dict) else {}
+    where = ".".join(map(str, errors[0].get("path") or [])) or "request"
+    return ConcurError(data.get("errorMessage") or f"Concur rejected {where}: {errors[0].get('message')}", data.get("errorId", ""))
+
+
+class Concur:
+    def __init__(self) -> None:
+        cookies, agent = browser_session()
+        self.user = claims(cookies["JWT"])["sub"]
+        # Concur returns 403 unless the user agent matches the browser that owns the session.
+        self.http = httpx.Client(cookies=cookies, timeout=60, headers={"User-Agent": agent, "Origin": WEB, "Referer": f"{WEB}/nui/expense"})
+        self.pool: list[dict] = []
+
+    def gql(self, query: str, **variables: Any) -> dict[str, Any]:
+        r = self.http.post(GQL, json={"query": query, "variables": ({"u": self.user} if "$u:" in query else {}) | variables})
+        if r.status_code in (401, 403):
+            raise ConcurError(LOGIN)
+        body = r.json() if "json" in r.headers.get("content-type", "") else {}
+        if errors := body.get("errors"):
+            raise api_error(errors)
+        r.raise_for_status()
+        return body["data"]
+
+    def load(self) -> tuple[list[dict], list[dict]]:
+        """Return (claims, card charges on no claim). Newest claim first."""
+        rows, page, loose = [], 1, []
+        while True:
+            emp = self.gql(REPORTS, p=page)["employee"]
+            rows += emp["reportsForUser"]["list"]
+            loose = emp["availableExpensesWithPagination"]["availableExpenses"]
+            if page >= emp["reportsForUser"]["pagination"]["totalPages"]:
+                break
+            page += 1
+        cache_file = CACHE / "approved.json"
+        cache = json.loads(cache_file.read_text()) if cache_file.exists() else {}
+        new = [r for r in rows if r["id"] not in cache]
+        with ThreadPoolExecutor(6) as pool:
+            fetched = dict(zip([r["id"] for r in new], pool.map(lambda r: self.gql(ENTRIES, r=r["id"]), new), strict=True))
+        # Approved claims cannot change, so keep their expenses.
+        approved = {r["id"] for r in rows if r["meta"]["isApproved"]}
+        if set(fetched) & approved:
+            CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp = cache_file.with_suffix(".tmp")
+            tmp.touch(mode=0o600)
+            tmp.write_text(json.dumps({k: v for k, v in (cache | fetched).items() if k in approved}))
+            tmp.replace(cache_file)
+        out = [make_claim(r, (cache | fetched)[r["id"]]) for r in rows]
+        self.pool = [e for c in out for e in c["expenses"]]
+        for c in out:
+            for e in c["expenses"] if c["state"] == "draft" else []:
+                if problem := purpose_problem(e, self.pool):
+                    e["problems"].append(problem)
+            if c["state"] == "sent back":
+                # Other people's comments are the reasons. None means that you recalled the claim yourself.
+                items = [i for d in self.gql(COMMENTS, r=c["id"])["timelineSummary"] for i in d["summaryItems"]]
+                me = {i["authorName"] for i in items if i["commentType"] == "Submitted"}
+                items = [i for i in items if i["comment"] and i["authorName"] not in me]
+                c["comment"] = "{authorName}: {comment}".format(**max(items, key=lambda i: i["creationDate"])) if items else ""
+            finish(c)
+        return out, loose
+
+    def attach(self, claim: dict, exp: dict, path: Path) -> None:
+        """Upload a receipt and attach it. This replaces the old receipt, except on a submitted claim, where Concur only
+        lets you add pages to it. Delete the upload if attaching fails."""
+        r = self.http.post(GQL.replace("/graphql", "/upload"), files={"file": upload_bytes(path)},
+                           headers={"concur-correlationid": str(uuid.uuid4())})
+        image = r.json().get("imageId") if r.status_code == 202 else None
+        if not image:
+            raise ConcurError(f"🔴 Concur did not accept {path.name} ({r.status_code}): {r.text[:200]}")
+        try:
+            self.gql(ATTACH if is_open(claim) else APPEND, r=claim["id"], e=exp["id"], i=image)
+        except ConcurError:
+            self.gql(DELETE_IMAGE, i=image)
+            raise
+
+    def update(self, claim: dict, exp: dict, fields: dict[str, Any]) -> None:
+        if fields:
+            self.gql(UPDATE_EXPENSE, r=claim["id"], e=exp["id"], f=fields)
+
+    def option(self, fields: list[dict], label: str, value: str) -> dict[str, Any]:
+        """Turn 'Transport Type', 'tube' into an API field, using the options on Concur's own form."""
+        field = next((f for f in fields if squash(label) in (squash(f["label"]), squash(f["id"]))), None)
+        choices = (field or {}).get("options") or []
+        if not choices or field["accessMode"] != "READ_WRITE":
+            usable = [f["label"] for f in fields if f.get("options") and f["accessMode"] == "READ_WRITE"]
+            raise ConcurError(f"🔴 No list field named {label!r} here. Use one of: {', '.join(usable) or 'none'}")
+        hits = [o for o in choices if squash(value) in squash(o["value"])]
+        exact = [o for o in hits if squash(value) == squash(o["value"])]
+        if len(exact or hits) != 1:
+            raise ConcurError(f"🔴 {label} must be one of: {', '.join(o['value'] for o in choices)}")
+        return {field["id"]: {"value": (exact or hits)[0]["id"]}}
+
+    def policy(self) -> str:
+        policies = self.gql(POLICIES)["employee"]["expensePolicies"]["policies"]
+        return next((p["id"] for p in policies if p["isDefault"]), policies[0]["id"])
+
+    def expense_type(self, claim: dict, name: str) -> str:
+        types = [t for t in self.gql(TYPES, p=self.policy(), r=claim["id"])["expenseTypesForReport"] if t["parentName"]]
+        hits = [t for t in types if squash(name) in squash(t["name"])]
+        exact = [t for t in hits if name.casefold() == t["name"].strip().casefold()] or hits
+        if len(exact) != 1:
+            raise ConcurError(f"🔴 --type {name!r} matches {len(exact)}. Use one of: {', '.join(t['name'].strip() for t in (exact or types))}")
+        return exact[0]["id"]
+
+    def city(self, name: str) -> str:
+        """Find 'Birmingham, GB' or 'Princeton, New Jersey'."""
+        city, _, area = (s.strip().casefold() for s in name.partition(","))
+        hits = [c for c in self.gql(CITIES, q=city)["CDS_locations"] or []
+                if not area or area == c["country"]["code"].casefold() or area in c["preferredDisplay"].casefold()]
+        hits = [c for c in hits if c["preferredDisplay"].split(",")[0].casefold() == city] or hits
+        if len(hits) != 1:
+            options = "; ".join(f"{c['preferredDisplay']} ({c['country']['code']})" for c in hits[:12]) or "nothing"
+            raise ConcurError(f"🔴 --city {name!r} matches {options}. Use 'City, State' or 'City, GB'.")
+        return hits[0]["id"]
+
+
+def make_claim(r: dict, detail: dict) -> dict[str, Any]:
+    """Join one claim's header, expenses and Concur's exceptions into one plain dict."""
+    meta, exc = r["meta"], detail["reportExceptions"] or {}
+    flags = {e["expenseId"]: e["entryExceptions"] or [] for e in exc.get("entryExceptions") or []}
+    who = " ".join(filter(None, (r["approver"] or {}).values()))
+    state = ("paid" if meta["isPaymentConfirmed"] else "approved" if meta["isApproved"] else "submitted" if meta["isSubmitted"]
+             else "sent back" if meta["isSentBack"] else "draft")
+    expenses = []
+    for entry in (detail["reportEntriesDetails"] or {}).get("entries") or []:
+        s = entry["summary"]
+        amount, posted, vendor = s["transactionAmount"], s["postedAmount"] or {}, s["vendor"] or {}
+        e = {"id": entry["expenseId"], "date": s["transactionDate"], "vendor": vendor.get("description") or vendor.get("name") or "",
+             "amount": amount["value"], "currency": amount["currencyCode"], "inr": posted.get("value"),
+             "type": (s["expenseType"] or {}).get("name") or "", "type_id": (s["expenseType"] or {}).get("id"),
+             "city": (s["location"] or {}).get("name"), "city_id": (s["location"] or {}).get("id"),
+             "purpose": s["businessPurpose"] or "", "card": s["meta"]["hasSourceCreditCard"], "claim": r["reportNumber"],
+             "receipt": bool(s["receiptImageId"] or s["eReceiptImageId"]), "declared": s["meta"]["hasAffidavit"]}
+        e["problems"] = expense_problems(e["receipt"], flags.get(e["id"], []))
+        expenses.append(e)
+    header = [x["message"].strip() for x in exc.get("reportExceptions") or [] if x["isBlocking"]]
+    return {"id": r["id"], "number": r["reportNumber"], "name": r["name"], "state": state, "status": r["approvalStatus"],
+            "payment": r["paymentStatus"], "total": r["reportTotal"]["value"], "currency": r["reportTotal"]["currencyCode"],
+            "start": r["startDate"], "end": r["endDate"], "submitted": r["submitDate"], "paid": r["paidDate"], "approver": who,
+            "comment": "", "problems": header, "expenses": expenses, "url": f"{WEB}/nui/expense/reports/{r['id']}"}
+
+
+def expense_problems(has_receipt: bool, flags: list[dict]) -> list[str]:
+    """Keep only what stops a submission. RECEIPT_REQUIRED does, although Concur calls it non-blocking."""
+    out = []
+    for f in flags:
+        if f["exceptionCode"] in ("RECEIPT_REQUIRED", "NORECPT"):
+            text = "Receipt Status is 'No Receipt'" if has_receipt else "No receipt"
+        elif f["isBlocking"]:
+            text = f["message"].strip().rstrip(".")
+        else:
+            continue
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def purpose_problem(exp: dict, pool: list[dict]) -> str | None:
+    """Concur pre-fills each new expense with the last purpose that you typed for any vendor."""
+    text, key = exp["purpose"], vendor_key(exp["vendor"])
+    others = {e["purpose"] for e in pool if e["purpose"] and vendor_key(e["vendor"]) != key}
+    own = {e["purpose"] for e in pool if e["id"] != exp["id"] and vendor_key(e["vendor"]) == key}
+    if glued(text, others):
+        return f"Purpose is two texts joined: {text!r}"
+    if not exp["receipt"] and own and text in others - own:
+        return f"Purpose belongs to another vendor: {text!r}"
+    return None
+
+
+def precedent(exp: dict, pool: list[dict]) -> dict | None:
+    """The latest similar expense whose purpose is worth copying."""
+    known = {e["purpose"] for e in pool}
+    good = [e for e in pool if e["id"] != exp.get("id") and vendor_key(e["vendor"]) == vendor_key(exp["vendor"]) and e["purpose"]
+            and len(e["purpose"]) < PURPOSE_MAX and not glued(e["purpose"], known - {e["purpose"]}) and not purpose_problem(e, pool)
+            and (not exp.get("type") or squash(e["type"]) == squash(exp["type"]))]
+    return max(good, key=lambda e: (e["card"] == exp["card"], e["date"]), default=None)
+
+
+def finish(c: dict) -> None:
+    """Add a one-line summary and icon to a claim."""
+    todo = sum(bool(e["problems"]) for e in c["expenses"])
+    c["todo"] = todo + len(c["problems"])
+    if c["state"] in ("draft", "sent back"):
+        what = (f"{todo} of {len(c['expenses'])} expenses to fix" if todo else "claim header to fix" if c["problems"]
+                else "ready to submit" if c["expenses"] else "no expenses yet")
+        c["icon"], c["summary"] = ("🔴", f"Sent back; {what}") if c["comment"] else ("🟡", f"{'Recalled' if c['state'] == 'sent back' else 'Not submitted'}; {what}")
+    elif c["state"] == "submitted":
+        c["icon"], c["summary"] = "🟢", f"Submitted {day(c['submitted'])}; waiting for {c['approver'] or 'approval'}"
+    elif c["state"] == "approved":
+        c["icon"], c["summary"] = "🟢", f"Approved; payment: {c['payment'].lower()}"
+    else:
+        c["icon"], c["summary"] = "🟢", f"Paid {day(c['paid'])}".strip()
+
+
+# --- Choosing claims and expenses -------------------------------------------------------------
+
+
+def is_open(c: dict) -> bool:
+    return c["state"] in ("draft", "sent back")
+
+
+def find_claims(all_claims: list[dict], phrase: str) -> list[dict]:
+    return [c for c in all_claims if matches(phrase, f"{c['name']} {c['number']} {c['id']} {c['start'] or ''} {month(c)}")]
+
+
+def month(c: dict) -> str:
+    return date.fromisoformat(c["start"]).strftime("%B %Y") if c["start"] else ""
+
+
+def handle(c: dict, all_claims: list[dict]) -> str:
+    """Shortest phrase that names this open claim in a command."""
+    word = c["name"].split()[0]
+    return word if [x["id"] for x in find_claims(all_claims, word) if is_open(x)] == [c["id"]] and word.isalpha() else c["number"]
+
+
+def pick_claim(all_claims: list[dict], phrase: str, ok: Any = is_open, want: str = "unsubmitted") -> dict:
+    hits = find_claims(all_claims, phrase)
+    good = [c for c in hits if ok(c)]
+    if len(good) == 1:
+        return good[0]
+    if good:
+        raise ConcurError(f"🔴 {phrase!r} matches {len(good)} {want} claims. Use a claim number:\n" + "\n".join(f"   {c['number']}  {c['name']}" for c in good))
+    seen = "\n".join(f"   {c['icon']} {c['number']}  {c['name']}  {c['summary']}" for c in hits[:5])
+    raise ConcurError(f"🔴 No {want} claim matches {phrase!r}." + (f" These match but are not {want}:\n{seen}" if seen else " Run: concur ls --all"))
+
+
+def pick_expense(all_claims: list[dict], ident: str) -> tuple[dict, dict]:
+    pairs = [(c, e) for c in all_claims if c["state"] not in ("approved", "paid") for e in c["expenses"]]
+    hits = [(c, e) for c, e in pairs if len(ident) >= 4 and e["id"].startswith(ident.upper())]
+    if len(hits) != 1:
+        rows = "\n".join(f"   {e['id'][:6]}  {day(e['date']):>6}  {e['vendor']}  {money(e['amount'], e['currency'])}  ({c['name']})" for c, e in hits or pairs)
+        raise ConcurError(f"🔴 {ident!r} matches {len(hits)} expenses. Use an ID:\n{rows}")
+    return hits[0]
+
+
+def check_purpose(text: str | None) -> None:
+    if text and len(text) > PURPOSE_MAX:
+        raise ConcurError(f"🔴 --purpose has {len(text)} characters. Concur's limit is {PURPOSE_MAX}. Shorten it to, for example:\n   {text[:PURPOSE_MAX].rsplit(' ', 1)[0]}")
+
+
+# --- Output -----------------------------------------------------------------------------------
+
+
+def pad(rows: list[list[str]], right: tuple[int, ...] = ()) -> list[str]:
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))] if rows else []
+    return ["  ".join(v.rjust(w) if i in right else v.ljust(w) for i, (v, w) in enumerate(zip(r, widths, strict=True))).rstrip() for r in rows]
+
+
+def print_expenses(c: dict) -> None:
+    rows = [["ID", "Date", "Vendor", "Amount", "Receipt", "Purpose"]] + [
+        [e["id"][:6], day(e["date"]), e["vendor"][:28], money(e["amount"], e["currency"]),
+         "declared" if e["declared"] else "yes" if e["receipt"] else "NONE", e["purpose"]] for e in sorted(c["expenses"], key=lambda e: e["date"])]
+    print(f"\n{c['icon']} {c['name']}  {c['number']}  {money(c['total'], c['currency'])}  {c['summary']}\n   {c['url']}")
+    for text in [f"Sent back by {c['comment']}"] * bool(c["comment"]) + c["problems"]:
+        print(f"   🔴 {text}")
+    lines = pad(rows, right=(1, 3))
+    print("      " + lines[0])
+    for line, e in zip(lines[1:], sorted(c["expenses"], key=lambda e: e["date"]), strict=True):
+        print(f"   {'🟡' if e['problems'] else '🟢'} {line}")
+        for p in e["problems"]:
+            print(f"      ↳ {p}")
+
+
+def next_steps(c: dict, all_claims: list[dict], receipts: list[dict], pool: list[dict]) -> list[tuple[str, str]]:
+    """Commands that move an open claim forward."""
+    name, steps, fixable = shlex.quote(handle(c, all_claims)), [], 0
+    found = match_receipts([e for e in c["expenses"] if not e["receipt"]], receipts, 5)
+    for e in c["expenses"]:
+        left = []
+        for p in e["problems"]:
+            if p == "No receipt" and e["id"] not in found:
+                left.append((f"concur set {e['id'][:6]} --receipt FILE", f"{e['vendor']} {money(e['amount'], e['currency'])}, or --no-receipt --comment WHY"))
+            elif p.startswith("Missing required field") and "Business Purpose" not in p:
+                label = p.split(":", 1)[1].strip()
+                left.append((f"concur set {e['id'][:6]} --field {shlex.quote(label + '=VALUE')}", e["vendor"]))
+            elif "urpose" in p and not precedent(e, pool):
+                left.append((f"concur set {e['id'][:6]} --purpose 'WHY'", e["vendor"]))
+        steps += left
+        fixable += len(e["problems"]) > len(left)
+    if fixable or c["problems"]:
+        steps.insert(0, (f"concur fill {name}", f"fixes {fixable + len(c['problems'])} automatically"))
+    if not steps and c["expenses"]:
+        late = c["end"] and c["end"] > date.today().isoformat()
+        steps.append((f"concur submit {name}", f"after {day(c['end'])}, unless you expect no more charges" if late else "ready"))
+    return steps
+
+
+def print_steps(steps: list[tuple[str, str]]) -> None:
+    if steps:
+        print("\nNext:")
+        print("\n".join(f"   {line}" for line in pad([[cmd, f"# {why}"] for cmd, why in steps])))
+
+
+def unclaimed(receipts: list[dict], pool: list[dict], days: int = 90) -> list[dict]:
+    """Recent receipts whose amount is on no claim within a week of the receipt's date."""
+    since = (date.today() - timedelta(days=days)).isoformat()
+    return [r for r in receipts if r["date"] >= since and not any((g := gap(r, e)) is not None and g <= 7 for e in pool)]
+
+
+def reload(cc: Concur, claim_id: str, receipts: list[dict]) -> dict:
+    """Read a claim back from Concur after a change, then show it and what remains."""
+    all_claims, _ = cc.load()
+    c = next(c for c in all_claims if c["id"] == claim_id)
+    print_expenses(c)
+    if is_open(c):
+        print_steps(next_steps(c, all_claims, receipts, cc.pool))
+    return c
+
+
+def create_expense(cc: Concur, c: dict, new: dict, receipt: Path | None, type_: str | None = None, city: str | None = None, purpose: str | None = None,
+                   vendor: str | None = None, comment: str | None = None, dry_run: bool = False) -> None:
+    """Add one out-of-pocket expense. Copy what is not given from the latest similar expense."""
+    old = precedent(new, cc.pool) or {}
+    type_id = cc.expense_type(c, type_) if type_ else old.get("type_id")
+    city_id = cc.city(city) if city else old.get("city_id")
+    purpose = purpose or old.get("purpose")
+    if missing := [f for f, v in (("--type", type_id), ("--city", city_id), ("--purpose", purpose)) if not v]:
+        raise ConcurError(f"🔴 No similar expense to copy from. Add {', '.join(missing)}.")
+    rate = 1 if new["currency"] == "INR" else cc.gql(RATE, b=new["currency"], d=new["date"])["exchangeRate"]["rate"]
+    fields = {"expenseTypeId": type_id, "transactionDate": new["date"], "vendorName": vendor or old.get("vendor") or new["vendor"], "businessPurpose": purpose,
+              "locationId": city_id, "transactionAmount": {"value": new["amount"], "currencyCode": new["currency"]},
+              "exchangeRate": {"value": rate, "operation": "MULTIPLY"}, "paymentTypeId": "CASH", "receiptTypeId": "R" if receipt else "N"}
+    if comment:
+        fields["comment"] = comment
+    log(f"{'Would add' if dry_run else 'Adding'} to {c['name']}: {day(new['date'])} {fields['vendorName']} {money(new['amount'], new['currency'])}, "
+        f"{type_ or old.get('type')}, {city or old.get('city')}, {purpose!r}, receipt: {receipt.name if receipt else 'none'}")
+    if dry_run:
+        return
+    e = {"id": cc.gql(CREATE_EXPENSE, r=c["id"], f=fields)["createExpense"]["id"], "receipt": False}
+    if receipt:
+        cc.attach(c, e, receipt)
+    log(f"🟢 Added {e['id'][:6]}")
+
+
+# --- Commands ---------------------------------------------------------------------------------
+
+DRY = typer.Option(False, "--dry-run", help="Show what would change. Change nothing")
+FOLDER = typer.Option(RECEIPTS, "--receipts", help="Folder with files named 'YYYY-MM-DD Vendor $1.23.pdf'")
+
+
+def describe(value: bool) -> None:
+    if value:
+        cmd = typer.main.get_command(app)
+        out = {name: {"help": c.help, "params": [{"name": p.name, "flags": p.opts, "type": str(getattr(p, "type", None) or ""), "required": p.required, "help": getattr(p, "help", None)} for p in c.params]}
+               for name, c in cmd.commands.items()}
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        raise typer.Exit
+
+
+@app.callback()
+def main(_: bool = typer.Option(False, "--describe", callback=describe, is_eager=True, help="Print every command and option as JSON")) -> None:
+    pass
+
+
+@app.command()
+def ls(
+    phrase: str = typer.Argument("", metavar="[CLAIM]", help="Show the expenses of matching claims. Default: only claims that need work"),
+    all_: bool = typer.Option(False, "--all", "-a", help="List every claim, not only the latest"),
+    limit: int = typer.Option(6, "--limit", "-n", help="How many claims to list. Unpaid claims are always listed"),
+    fmt: str = typer.Option("text", "--format", help="text|json|jsonl. JSON includes every expense"),
+    folder: Path = FOLDER,
+) -> None:
+    """List claims, their expenses, receipts and status, and the next command to run."""
+    if fmt not in ("text", "json", "jsonl"):
+        raise typer.BadParameter("use text, json or jsonl", param_hint="--format")
+    cc = Concur()
+    every, loose = cc.load()
+    receipts = local_receipts(folder) if folder.is_dir() else []
+    chosen = find_claims(every, phrase) if phrase else every if all_ else [c for i, c in enumerate(every) if i < limit or c["state"] != "paid"]
+    if phrase and not chosen:
+        raise ConcurError(f"🔴 No claim matches {phrase!r}. Run: concur ls --all")
+    for c in chosen:
+        c["next"] = [cmd for cmd, _ in next_steps(c, every, receipts, cc.pool)] if is_open(c) else []
+    if fmt != "text":
+        rows = [json.dumps(c, ensure_ascii=False, indent=2 if fmt == "json" else None) for c in chosen]
+        print("\n".join(rows) if fmt == "jsonl" else "[" + ",\n".join(rows) + "]")
+        return
+    table = pad([[c["number"], c["name"], money(c["total"], c["currency"]), f"{len(c['expenses'])} expenses", c["summary"]] for c in chosen], right=(2, 3))
+    print("\n".join(f"{c['icon']} {line}" for c, line in zip(chosen, table, strict=True)))
+    for c in chosen:
+        if phrase or is_open(c):
+            print_expenses(c)
+    if loose and not phrase:
+        print(f"\n🟡 {len(loose)} card charges are on no claim. Add them at {WEB}/nui/expense")
+        print("\n".join("   " + line for line in pad([[day(x["transactionDate"]), x["vendor"] or "", money(*x["transactionAmount"].values())] for x in loose])))
+    if not phrase and (spare := unclaimed(receipts, cc.pool)):
+        target = next((shlex.quote(handle(c, every)) for c in every if is_open(c)), "CLAIM")
+        print("\n🟡 Receipts from the last 90 days that are on no claim. To claim one, complete its command. If it is personal, ignore it.")
+        print("\n".join(f"   concur add {target} {shlex.quote(str(r['path']))}" + ("" if precedent(r | {"card": False}, cc.pool) else " --type TYPE --city 'CITY, CC' --purpose WHY") for r in spare))
+    print_steps([s for c in chosen if is_open(c) for s in next_steps(c, every, receipts, cc.pool)])
+
+
+@app.command()
+def fill(
+    phrase: str = typer.Argument("", metavar="[CLAIM]", help="Claim to fill in. Default: every unsubmitted claim"),
+    folder: Path = FOLDER,
+    window: int = typer.Option(5, "--days", help="Largest gap between the receipt's date and the expense's date"),
+    travel: str = typer.Option("International", "--travel", help="Type of travel, if the claim has none"),
+    dry_run: bool = DRY,
+) -> None:
+    """Attach matching receipts and fill in missing or wrong purposes and claim headers.
+
+    A receipt must match the vendor and the exact amount. Purposes are copied from your latest
+    similar expense. Values that you already filled in are not changed.
+    """
+    cc = Concur()
+    every, _ = cc.load()
+    targets = [pick_claim(every, phrase)] if phrase else [c for c in every if is_open(c)]
+    receipts = local_receipts(folder)
+    would = "would " if dry_run else ""
+    for c in targets:
+        log(f"{c['name']}: checking {len(c['expenses'])} expenses")
+        if any("Type of travel" in p for p in c["problems"]):
+            field = cc.option(cc.gql(REPORT_FORM, r=c["id"])["existingReportForm"]["fields"], "Type of travel", travel)
+            if not dry_run:
+                cc.gql(UPDATE_REPORT, r=c["id"], f=field | {"reportSource": "WEB", "copyDownRequested": False})
+            log(f"🟢 {would}set Type of travel: {travel}")
+        found = match_receipts([e for e in c["expenses"] if not e["receipt"]], receipts, window)
+        for e in c["expenses"]:
+            label, fields = f"{e['id'][:6]} {e['vendor']} {money(e['amount'], e['currency'])}", {}
+            if any("urpose" in p for p in e["problems"]) and (old := precedent(e, cc.pool)):
+                fields["businessPurpose"] = old["purpose"]
+            receipt = found.get(e["id"])
+            if receipt or "Receipt Status is 'No Receipt'" in e["problems"]:
+                fields["receiptTypeId"] = "R"
+            if not fields:
+                continue
+            if not dry_run:
+                if receipt:
+                    cc.attach(c, e, receipt["path"])
+                cc.update(c, e, fields)
+            did = [f"attach {receipt['path'].name!r}"] * bool(receipt) + [f"set purpose {fields.get('businessPurpose')!r}"] * ("businessPurpose" in fields)
+            log(f"🟢 {label}: {would}{' and '.join(did) or 'set Receipt Status: Receipt'}")
+        if not dry_run:
+            reload(cc, c["id"], receipts)
+    if not targets:
+        log("🟢 No unsubmitted claims.")
+
+
+@app.command(name="set")
+def set_(
+    ident: str = typer.Argument(..., metavar="EXPENSE", help="Expense ID from `concur ls`, e.g. 1A2B3C"),
+    purpose: str = typer.Option(None, "--purpose", help=f"Business purpose, up to {PURPOSE_MAX} characters"),
+    receipt: Path = typer.Option(None, "--receipt", exists=True, dir_okay=False, help="Receipt to attach. On a submitted claim, it is added after the current receipt"),
+    replace: bool = typer.Option(False, "--replace", help="Allow --receipt to replace the current receipt"),
+    no_receipt: bool = typer.Option(False, "--no-receipt", help="Sign Concur's missing-receipt declaration. Needs --comment"),
+    comment: str = typer.Option(None, "--comment", help="Comment for the approver"),
+    type_: str = typer.Option(None, "--type", help="Expense type, e.g. Taxi, Dinner"),
+    city: str = typer.Option(None, "--city", help="City of purchase, e.g. 'London, GB'"),
+    field: list[str] = typer.Option([], "--field", help="Any other list field, e.g. 'Transport Type=Subway/Tube'"),
+    dry_run: bool = DRY,
+) -> None:
+    """Change one expense: receipt, purpose, comment, type, city or any list field."""
+    check_purpose(purpose)
+    if no_receipt and (receipt or not comment):
+        raise ConcurError("🔴 --no-receipt needs --comment, and cannot be used with --receipt.")
+    if bad := [f for f in field if "=" not in f]:
+        raise ConcurError(f"🔴 --field needs 'Label=Value', not {bad[0]!r}.")
+    cc = Concur()
+    every, _ = cc.load()
+    c, e = pick_expense(every, ident)
+    fields: dict[str, Any] = {k: v for k, v in (("businessPurpose", purpose), ("comment", comment)) if v}
+    if type_:
+        fields["expenseTypeId"] = cc.expense_type(c, type_)
+    if city:
+        fields["locationId"] = cc.city(city)
+    if field:
+        form = cc.gql(EXPENSE_FORM, r=c["id"], e=e["id"])["existingExpenseForm"]["mainForm"]["fields"]
+        for item in field:
+            fields |= cc.option(form, *item.split("=", 1))
+    if not fields and not receipt:
+        raise ConcurError("🔴 Nothing to change. Example: concur set 1A2B3C --purpose 'Claude Pro for AI research'")
+    if c["state"] == "submitted" and (fields or no_receipt):
+        raise ConcurError(f"🔴 {c['name']} is submitted, so only --receipt can change. To edit the rest, run: concur recall {c['number']}")
+    if receipt and e["receipt"] and is_open(c) and not replace:
+        raise ConcurError("🔴 This expense already has a receipt. Add --replace to replace it.")
+    if no_receipt and e["receipt"]:
+        raise ConcurError("🔴 This expense already has a receipt, so it needs no declaration.")
+    if receipt and is_open(c):
+        fields["receiptTypeId"] = "R"
+    label = f"{e['vendor']} {money(e['amount'], e['currency'])} in {c['name']}"
+    if dry_run:
+        log(f"🟢 {label}: would set {fields or ''} {f'and attach {receipt.name!r}' if receipt else ''}{'and sign the missing-receipt declaration' if no_receipt else ''}")
+        return
+    if receipt:
+        cc.attach(c, e, receipt)
+    cc.update(c, e, fields)
+    if no_receipt:
+        cc.gql(DECLARE, r=c["id"], e=[e["id"]])
+        log("Declared: 'I certify that I lost my receipt and this is a valid business expense.'")
+    log(f"🟢 {label}: saved")
+    reload(cc, c["id"], local_receipts(RECEIPTS))
+
+
+@app.command()
+def add(
+    phrase: str = typer.Argument(..., metavar="CLAIM", help="Claim to add to"),
+    receipt: Path = typer.Argument(None, exists=True, dir_okay=False, help="Receipt. Its name supplies the date, vendor and amount"),
+    purpose: str = typer.Option(None, "--purpose", help="Business purpose. Default: from your latest similar expense"),
+    vendor: str = typer.Option(None, "--vendor"),
+    amount: str = typer.Option(None, "--amount", help="Currency and amount, e.g. 'INR 2399'"),
+    date_: str = typer.Option(None, "--date", help="YYYY-MM-DD"),
+    type_: str = typer.Option(None, "--type", help="Expense type. Default: from your latest similar expense"),
+    city: str = typer.Option(None, "--city", help="City of purchase, e.g. 'London, GB'. Default: from your latest similar expense"),
+    comment: str = typer.Option(None, "--comment", help="e.g. 'Asha paid. I reimbursed INR 2,399 on 16 Dec 2026'"),
+    force: bool = typer.Option(False, "--force", help="Add even if the same expense seems to be on a claim"),
+    dry_run: bool = DRY,
+) -> None:
+    """Add an expense that you paid in cash or reimbursed. Card charges arrive by themselves."""
+    check_purpose(purpose)
+    info = (parse_receipt(receipt) if receipt else None) or {}
+    if amount:
+        if not (m := re.fullmatch(r"([A-Za-z]{3}) ?([\d,]+(?:\.\d+)?)", amount.strip())):
+            raise ConcurError("🔴 --amount needs a currency and a number, e.g. 'INR 2399'.")
+        info |= {"currency": m[1].upper(), "amount": float(m[2].replace(",", ""))}
+    new = {"date": date_ or info.get("date"), "vendor": vendor or info.get("vendor"), "currency": info.get("currency"), "amount": info.get("amount"), "card": False}
+    if missing := [f"--{k}" for k in ("date", "vendor", "amount") if not new[k]]:
+        raise ConcurError(f"🔴 Add {', '.join(missing)}, or name the receipt like '2026-12-16 OpenAI INR1999.pdf'.")
+    try:
+        date.fromisoformat(new["date"])
+    except ValueError:
+        raise ConcurError(f"🔴 --date must be a real date like 2026-12-16, not {new['date']!r}.") from None
+    cc = Concur()
+    every, _ = cc.load()
+    c = pick_claim(every, phrase)
+    twin = next((e for e in cc.pool if (g := gap(new, e)) is not None and g <= 3 and same_vendor(new["vendor"], e["vendor"])), None)
+    if twin and not force:
+        raise ConcurError(f"🔴 Already on claim {twin['claim']}: {twin['id'][:6]} {day(twin['date'])} {twin['vendor']} {money(twin['amount'], twin['currency'])}. To add it again, use --force.")
+    create_expense(cc, c, new, receipt, type_, city, purpose, vendor, comment, dry_run)
+    if not dry_run:
+        reload(cc, c["id"], local_receipts(RECEIPTS))
+
+
+@app.command()
+def mail(
+    ids: list[str] = typer.Argument(None, metavar="[EMAIL]...", help="Gmail addresses or IDs (FMfcg... or API ID). Default: search"),
+    target: str = typer.Option(None, "--add", metavar="CLAIM", help="Add the requests that you repaid and did not claim to this claim"),
+    since: str = typer.Option("90d", "--since", help="Search emails newer than this: 90d, 6m, 1y"),
+    query: str = typer.Option(MAIL_QUERY, "--query", help="Gmail search"),
+    fmt: str = typer.Option("text", "--format", help="text|json|jsonl"),
+    dry_run: bool = DRY,
+) -> None:
+    """Check that colleagues' reimbursement requests in Gmail are on a claim, and add the missing ones.
+
+    Reads the PDF invoice in each email, and matches it to an expense by invoice number, or else by
+    vendor, amount and date. --add needs your reply saying 'Transferred', 'Paid' or 'Reimbursed'.
+    """
+    if fmt not in ("text", "json", "jsonl"):
+        raise typer.BadParameter("use text, json or jsonl", param_hint="--format")
+    if not re.fullmatch(r"\d+[dmy]", since):
+        raise typer.BadParameter("use a number and d, m or y, e.g. 90d", param_hint="--since")
+    threads = [gmail_id(i) for i in ids or []]
+    if not threads:
+        threads = [m["threadId"] for m in gmail("messages", "list", q=f"{query} newer_than:{since}", maxResults=100).get("messages", [])]
+    log(f"Checking {len(set(threads))} emails")
+    cc = Concur()
+    every, _ = cc.load()
+    goal = pick_claim(every, target) if target else None
+    with ThreadPoolExecutor(4) as pool:
+        found = pool.map(lambda t: mail_requests(gmail("threads", "get", id=t, format="full")), dict.fromkeys(threads))
+        requests = sorted((r for rs in found for r in rs), key=lambda r: r.get("date") or r["sent"])
+    used: set[str] = set()
+    added, steps = 0, []
+    folder = next((handle(c, every) for c in every if is_open(c)), "CLAIM")
+    for r in requests:
+        hit = find_claimed(cc, r, every, used) if r["readable"] else None
+        if hit:
+            used.add(hit[1]["id"])
+        r["claim"], r["expense"], r["matched_by"] = (hit[0]["name"], hit[1]["id"][:6], hit[2]) if hit else (None, None, None)
+        r["status"] = "claimed" if hit else "unreadable" if not r["readable"] else "not claimed" if r["repaid"] else "not repaid"
+        why = {"claimed": hit and f"claimed: {hit[0]['name']}, {hit[1]['id'][:6]} (same {hit[2]}). {hit[0]['summary']}", "not claimed": f"NOT CLAIMED. You repaid on {day(r['repaid'])}",
+               "not repaid": "not claimed. No reply from you says 'Transferred' or 'Paid'", "unreadable": f"cannot read {r['file']!r}. Save it, then use: concur add"}[r["status"]]
+        what = f"{day(r['date'])} {r['vendor']} {money(r['amount'], r['currency'])} {r['invoice']}" if r["readable"] else f"{day(r['sent'])} {r['file']}"
+        if fmt == "text":
+            print(f"{'🟢' if hit else '🟡'} {what}  {r['who']}  {why}", flush=True)
+        if r["status"] != "not claimed":
+            continue
+        if not goal:
+            steps.append((f"concur mail {r['thread']} --add {shlex.quote(folder)}", f"{r['vendor']} {r['who']}"))
+            continue
+        thanks = f"; {r['who'].split()[0]} confirmed receipt" if r["confirmed"] else ""
+        note = (f"{r['who'].split()[0]} paid for {r['item']} personally. I reimbursed {r['currency']} {r['amount']:,.2f} on {day(r['repaid'])} {r['repaid'][:4]}{thanks}. "
+                f"Invoice {r['invoice']} and emails attached.")
+        create_expense(cc, goal, r, save_evidence(r, RECEIPTS, dry_run), comment=note, dry_run=dry_run)
+        added += not dry_run
+    if fmt != "text":
+        rows = [{k: v for k, v in r.items() if k not in ("data", "emails", "card", "readable")} for r in requests]
+        print("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) if fmt == "jsonl" else json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    print_steps(steps)
+    if added:
+        reload(cc, goal["id"], local_receipts(RECEIPTS))
+
+
+@app.command()
+def new(
+    name: str = typer.Argument(..., help="Claim name, up to 32 characters"),
+    travel: str = typer.Option("International", "--travel", help="Type of travel: International or Domestic"),
+    comment: str = typer.Option(None, "--comment"),
+) -> None:
+    """Create an empty claim. Concur creates monthly claims for card charges by itself."""
+    if len(name) > 32:
+        raise ConcurError(f"🔴 The name has {len(name)} characters. Concur's limit is 32.")
+    cc = Concur()
+    policy = cc.policy()
+    fields = {"name": name, "policyId": policy} | cc.option(cc.gql(NEW_REPORT_FORM, p=policy)["newReportForm"]["fields"], "Type of travel", travel)
+    claim_id = cc.gql(CREATE_REPORT, f=fields | ({"comment": comment} if comment else {}))["createReport"]["reportId"]
+    log(f"🟢 Created {name!r}. Next: concur add {shlex.quote(name)} FILE")
+    reload(cc, claim_id, [])
+
+
+@app.command()
+def submit(
+    phrase: str = typer.Argument(..., metavar="CLAIM", help="Claim to submit, e.g. 'December'"),
+    force: bool = typer.Option(False, "--force", help="Submit even if a business purpose looks wrong"),
+    dry_run: bool = DRY,
+) -> None:
+    """Submit one claim for approval. This accepts Concur's User Electronic Agreement.
+
+    You certify that the expenses are for business, that receipts are attached, and that nobody
+    else repaid you. Nothing is sent if Concur finds a problem. To take a claim back: concur recall.
+    """
+    cc = Concur()
+    every, _ = cc.load()
+    hits = find_claims(every, phrase)
+    if not any(is_open(c) for c in hits) and (sent := [c for c in hits if c["state"] == "submitted"]):
+        log("\n".join(f"🟢 {c['name']}: already done. {c['summary']}" for c in sent))
+        return
+    c = pick_claim(every, phrase)
+    steps = next_steps(c, every, local_receipts(RECEIPTS), cc.pool)
+    blockers = [p for e in c["expenses"] for p in e["problems"] if not (force and p.startswith("Purpose "))] + c["problems"]
+    if blockers or not c["expenses"]:
+        print_expenses(c)
+        print_steps(steps)
+        raise ConcurError(f"🔴 {c['name']} was not submitted: {c['summary'].split('; ')[-1]}.")
+    ids = {"r": c["id"]}
+    try:
+        cc.gql(SUBMIT, **ids, v=True, a=False)
+    except ConcurError as exc:
+        raise ConcurError(f"🔴 {c['name']} was not submitted. Concur says: {exc}\n   {c['url']}") from exc
+    if c["end"] and c["end"] > date.today().isoformat():
+        log(f"🟡 {c['name']} runs until {day(c['end'])}. Charges that arrive later will need another claim.")
+    flow = [f"{s['approverName'] or s['stepName']}" for s in cc.gql(APPROVERS, **ids)["timelineWorkflow"]["stepInstances"] if s["isVisible"]]
+    log(f"{'Would submit' if dry_run else 'Submitting'} {c['name']}: {len(c['expenses'])} expenses, {money(c['total'], c['currency'])}. Approval: {' → '.join(dict.fromkeys(flow))}")
+    if dry_run:
+        return
+    try:
+        cc.gql(SUBMIT, **ids, v=False, a=False)
+    except ConcurError as exc:
+        if exc.key != "review_approval_flow_approver":
+            raise
+        cc.gql(SUBMIT, **ids, v=False, a=True)  # Concur asks once for a review of the approvers, logged above
+    done = next(x for x in cc.load()[0] if x["id"] == c["id"])
+    if is_open(done):
+        raise ConcurError(f"🔴 Concur accepted the request, but the claim is still {done['status']!r}. Check {c['url']}")
+    log(f"🟢 {done['name']}: {done['summary']}. To take it back: concur recall {done['number']}")
+
+
+@app.command()
+def recall(phrase: str = typer.Argument(..., metavar="CLAIM", help="Submitted claim to take back")) -> None:
+    """Take back a submitted claim that is not approved yet, so that you can edit it."""
+    cc = Concur()
+    every, _ = cc.load()
+    c = pick_claim(every, phrase, ok=lambda x: x["state"] == "submitted", want="submitted")
+    status = cc.gql(RECALL, r=c["id"])["recallReport"]["approvalStatus"]
+    log(f"🟢 {c['name']}: recalled. Concur shows it as {status!r}. When ready: concur submit {c['number']}")
+
+
+@app.command()
+def rm(
+    target: str = typer.Argument(..., metavar="CLAIM|EXPENSE", help="Claim number or full claim name, or an expense ID"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Do not ask"),
+    dry_run: bool = DRY,
+) -> None:
+    """Delete an unsubmitted claim or one of its expenses. Card charges return to the unassigned list."""
+    cc = Concur()
+    every, _ = cc.load()
+    exact = [c for c in every if target.casefold() in (c["number"].casefold(), c["name"].casefold())]
+    if exact:
+        c = pick_claim(exact, exact[0]["number"] if len(exact) == 1 else target)
+        what, query, extra = f"claim {c['name']!r} ({c['number']}) and its {len(c['expenses'])} expenses, {money(c['total'], c['currency'])}", DELETE_REPORT, {}
+    else:
+        if len(target) < 4 or not any(e["id"].startswith(target.upper()) for c in every for e in c["expenses"]):
+            raise ConcurError(f"🔴 No claim or expense is exactly {target!r}. Use a claim number (ABC123) or an expense ID (1A2B3C) from: concur ls")
+        c, e = pick_expense(every, target)
+        what, query, extra = f"{day(e['date'])} {e['vendor']} {money(e['amount'], e['currency'])} from {c['name']}", DELETE_EXPENSE, {"e": [e["id"]]}
+        if not is_open(c):
+            raise ConcurError(f"🔴 {c['name']} is submitted. First run: concur recall {c['number']}")
+    if dry_run:
+        log(f"🟢 Would delete {what}")
+        return
+    if not yes:
+        if not sys.stdin.isatty():
+            raise ConcurError(f"🔴 To delete {what}, add --yes.")
+        typer.confirm(f"Delete {what}?", abort=True)
+    cc.gql(query, r=c["id"], **extra)
+    log(f"🟢 Deleted {what}")
+
+
+def run() -> int:
+    """Run the CLI. Log each command that can change something."""
+    started, code, error = time.monotonic(), 0, None
+    try:
+        app(standalone_mode=True)
+    except ConcurError as exc:
+        code, error = 1, str(exc)
+        log(error if error.startswith("🔴") else f"🔴 {error}")
+    except httpx.HTTPError as exc:
+        code, error = 1, f"{type(exc).__name__}: {exc}"
+        log(f"🔴 Could not reach Concur ({error}). Check with `concur ls` before you repeat a change.")
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    if sys.argv[1:2] and sys.argv[1] in {"fill", "set", "add", "mail", "new", "submit", "recall", "rm"} and "--help" not in sys.argv:
+        CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        now = datetime.now().astimezone()
+        append_jsonl(CACHE / f"{now:%Y-%m}-runs.jsonl", {"ts": now.isoformat(timespec="seconds"), "args": sys.argv[1:], "exit": code,
+                                                         "error": error, "seconds": round(time.monotonic() - started, 1)})
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(run())
