@@ -1124,16 +1124,6 @@ function videocompress --description "Background AV1 compression with GPU therma
     tail --pid=$pid -n +1 -f -- "$log"
 end
 
-# https://yazi-rs.github.io/docs/quick-start
-function y --description "Run yazi to change working directory based on project context"
-    set tmp (mktemp -t "yazi-cwd.XXXXXX")
-    yazi $argv --cwd-file="$tmp"
-    if read -z cwd < "$tmp"; and [ -n "$cwd" ]; and [ "$cwd" != "$PWD" ]
-        builtin cd -- "$cwd"
-    end
-    rm -f -- "$tmp"
-end
-
 # Completions
 # -----------------------------------------------
 

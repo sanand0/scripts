@@ -228,6 +228,7 @@ mise use -g github:sinelaw/fresh      # fresh - Text editor
 mise use -g github:walles/moor        # moor - pager with syntax highlighting
 mise use -g github:pranshuparmar/witr # witr - Why is this running? Trace any process, port, container, or file to what started it. htop alternative
 mise use -g github:yshavit/mdq        # mdq - Query markdown, e.g. mdq '- text | # text' < file.md
+mise use -g github:yorukot/superfile  # spf - file browser - like yazi but more intuitive keyboard shortcuts
 mise use -g glab                      # GitLab CLI - Official GitLab command-line tool 🔴 Rarely used
 mise use -g glow                      # glow - Render markdown in the terminal 🔴 Rarely used
 mise use -g gum                       # gum - Stylish command-line prompts and scripts
@@ -251,7 +252,6 @@ mise use -g sops                      # sops - Encrypt/decrypt YAML/JSON/TOML en
 mise use -g ubi:jtroo/kanata          # kanata - Keyboard remapper (doesn't work with github: prefix due to multiple binaries)
 mise use -g websocat                  # websocat - WebSocket client (will be v4.0 when released)
 mise use -g xh                        # xh - Friendly HTTP client (curl/httpie alternative)
-mise use -g yazi                      # yazi - Terminal file manager
 mise use -g yq                        # yq - YAML processor (like jq for YAML)
 mise use -g zoxide                    # zoxide - Smart cd command (remembers frequent directories) | Use: z PARTIAL_PATH
 
@@ -533,8 +533,6 @@ ln -s $HOME /c
 ln -s ~/code/scripts/.gitconfig ~/.gitconfig
 ln -s ~/code/scripts/.tmux.conf ~/.tmux.conf
 ln -s ~/code/scripts/setup/.justfile ~/.justfile
-mkdir -p ~/.config/yazi/
-ln -s ~/code/scripts/yazi.toml ~/.config/yazi/yazi.toml
 mkdir -p ~/.config/git
 ln -s ~/code/scripts/git-ignore ~/.config/git/ignore
 ln -s ~/Dropbox/scripts/.ssh ~/.ssh
@@ -870,6 +868,7 @@ mise use -g oxipng      # Prefer webp / squoosh
 mise use -g github:Canop/broot      # broot - File browser with fuzzy search. Doesn't work: No binary in release
 mise use -g github:milisp/codexia   # codexia - Codex / Claude log viewer. Desktop app. Run via `codexia.AppImage`. Feels complex and heavy. Switched to agentsview
 mise use -g github:rtk-ai/rtk       # rtk - CLI tool proxy that reduces token consumption. It doesn't save enough and agents are getting better.
+mise use -g yazi                    # yazi - Terminal file manager. Keybindings are non-intuitive. Switching to spf
 mise use -g usql  # Prefer DuckDB
 ```
 

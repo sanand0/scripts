@@ -242,7 +242,6 @@ $tools = @(
   'ripgrep'
   'sops'
   'starship'
-  'yazi'
   'yq'
   'zoxide'
   'github:cantino/mcfly'
