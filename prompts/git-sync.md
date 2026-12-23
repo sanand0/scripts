@@ -1,5 +1,20 @@
 # git-sync
 
+## Flexible sync, 23 Dec 2026
+
+<!--
+cd ~/code/scripts/
+claude --model opus --effort medium
+-->
+
+Modify git-sync to be more accommodative of discrepancies and do its best to sync with Plutonium.
+For example, if there are uncommitted files on either side, but the sync won't disrupt those files, go ahead and sync the commits, branches, etc.
+If a merge can be safely done via a rebase, do so and make sure they're in sync.
+Warn if there are uncommitted files, like you currently do, but it shouldn't be treated as an error.
+If this is already happening, fine, just let me know.
+
+<!-- claude --resume b1157cc3-e5fc-4f89-bd7d-afb7addedba0 -->
+
 ## Cross-machine Git reconciliation, 14 Dec 2026
 
 <!-- Git divergence report: https://chatgpt.com/c/6b1fa7a3-3304-83ec-a660-dec75d49861a (Mon 14 Dec 2026, 4:24 PM SGT) -->

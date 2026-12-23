@@ -118,13 +118,93 @@ def test_ignored_file_is_not_overwritten(repos):
     assert git(b, "rev-parse", "HEAD") == two
 
 
-def test_dirty_and_stale_snapshot(repos):
+def make_dirty(p):
+    """Staged, unstaged and untracked work, none of it touching incoming files."""
+    (p / "base").write_text("unstaged")
+    (p / "staged").write_text("staged")
+    git(p, "add", "staged")
+    (p / "new dir").mkdir()
+    (p / "new dir" / "untracked").write_text("untracked")
+    return git(p, "status", "--porcelain", "-uall")
+
+
+def test_uncommitted_files_survive_fast_forward_push_and_rebase(repos):
+    a, b, remote, base = repos
+    dirty_a, dirty_b = make_dirty(a), make_dirty(b)
+    (a / "one").write_text("one")
+    git(a, "add", "one")
+    git(a, "commit", "-m", "one", "--", "one")
+    one = git(a, "rev-parse", "HEAD")
+    assert reconcile(a, base)["action"] == "pushed"
+    assert reconcile(b, one)["action"] == "fast-forward"
+    (b / "two").write_text("two")
+    git(b, "add", "two")
+    git(b, "commit", "-m", "two", "--", "two")
+    three = commit_only(a, "three")
+    assert reconcile(a, one)["action"] == "pushed"
+    result = reconcile(b, three)
+    assert result["action"] == "rebased+pushed"
+    assert reconcile(a, result["head"])["head"] == result["head"] == git(remote, "rev-parse", "main")
+    for p, dirty in ((a, dirty_a), (b, dirty_b)):
+        assert git(p, "status", "--porcelain", "-uall") == dirty
+        assert git(p, "branch", "--show-current") == "main"
+        assert (p / "base").read_text() == "unstaged"
+        assert (p / "staged").read_text() == "staged"
+        assert (p / "new dir" / "untracked").read_text() == "untracked"
+
+
+def commit_only(p, name):
+    (p / name).write_text(name)
+    git(p, "add", name)
+    git(p, "commit", "-m", name, "--", name)
+    return git(p, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("diverged", [False, True])
+@pytest.mark.parametrize("name,incoming", [("base", "base"), ("fresh", "fresh"), ("dir/file", "dir"), ("dir", "dir/file")])
+def test_uncommitted_file_touched_by_sync_is_blocked(repos, diverged, name, incoming):
+    a, b, remote, base = repos
+    (a / incoming).parent.mkdir(exist_ok=True)
+    tip = commit(a, incoming, "incoming")
+    git(a, "push")
+    old = commit(b, "local", "local") if diverged else base
+    (b / name).parent.mkdir(exist_ok=True)
+    (b / name).write_text("precious")
+    with pytest.raises(sync.Blocked, match="uncommitted-file-collision"):
+        reconcile(b, tip)
+    assert (b / name).read_text() == "precious"
+    assert git(b, "rev-parse", "HEAD") == old
+    assert git(b, "branch", "--show-current") == "main"
+    assert git(remote, "rev-parse", "main") == tip
+
+
+def test_hidden_change_blocks_only_when_touched(repos):
+    a, b, remote, base = repos
+    git(b, "update-index", "--skip-worktree", "base")
+    (b / "base").write_text("hidden")
+    one = commit(a, "one", "one")
+    git(a, "push")
+    assert reconcile(b, one)["head"] == one
+    two = commit(a, "base", "two")
+    git(a, "push")
+    with pytest.raises(sync.Blocked, match="skip-worktree"):
+        reconcile(b, two)
+    assert (b / "base").read_text() == "hidden"
+
+
+def test_unfinished_stash_conflict_is_blocked(repos):
+    a, b, remote, base = repos
+    (a / "base").write_text("stashed")
+    git(a, "stash")
+    commit(a, "base", "committed")
+    subprocess.run(["git", "stash", "pop"], cwd=a, capture_output=True)
+    with pytest.raises(sync.Blocked, match="in-progress"):
+        reconcile(a, base)
+
+
+def test_stale_snapshot(repos):
     a, b, remote, base = repos
     info = sync.repo_info(a)
-    (a / "base").write_text("dirty")
-    with pytest.raises(sync.Blocked, match="dirty"):
-        sync.preflight(a, info)
-    git(a, "restore", "base")
     commit(a, "later", "later")
     with pytest.raises(sync.Blocked, match="changed"):
         sync.preflight(a, info)
@@ -151,15 +231,30 @@ def test_feature_branch_not_managed(repos):
     assert sync.repo_info(a) is None
 
 
-def test_unpublished_merge_is_not_pushed(repos):
+def test_unpublished_merge_is_flattened(repos):
+    a, b, remote, base = repos
+    one = commit(a, "a", "a")
+    git(a, "push")
+    commit(b, "b", "b")
+    git(b, "pull", "--no-rebase", "--no-edit")
+    old, tree = git(b, "rev-parse", "HEAD"), git(b, "rev-parse", "HEAD^{tree}")
+    assert reconcile(b, one)["action"] == "rebased+pushed"
+    assert git(b, "rev-parse", "HEAD^{tree}") == tree
+    assert git(b, "rev-parse", "HEAD^") == one
+    assert git(b, "rev-parse", f"refs/git-sync/backup/{old}") == old
+    assert git(remote, "rev-list", "--merges", "main") == ""
+
+
+def test_merge_with_conflict_fixes_is_not_pushed(repos):
     a, b, remote, base = repos
     git(a, "switch", "-c", "feature")
-    commit(a, "feature", "feature")
+    commit(a, "base", "feature")
     git(a, "switch", "main")
-    commit(a, "main-file", "main")
-    git(a, "merge", "--no-ff", "feature", "-m", "merge")
+    commit(a, "base", "main")
+    subprocess.run(["git", "merge", "feature"], cwd=a, capture_output=True)
+    commit(a, "base", "resolved")
     old = git(a, "rev-parse", "HEAD")
-    with pytest.raises(sync.Blocked, match="unpublished-merge"):
+    with pytest.raises(sync.Blocked, match="rebase"):
         reconcile(a, base)
     assert git(remote, "rev-parse", "main") == base
     assert git(a, "rev-parse", "HEAD") == old
@@ -189,11 +284,11 @@ def test_github_advanced_after_scan(repos):
 
 
 def test_actionable_reporting(capsys):
-    assert sync.recommend("some repo", "dirty-checkout", "graphene") == (
-        "Graphene: uncommitted changes. git -C ~/code/'some repo' status"
+    assert sync.recommend("some repo", "uncommitted-file-collision:a b", "graphene") == (
+        "Graphene: commit or stash a b; incoming commits change it. git -C ~/code/'some repo' status"
     )
-    assert sync.recommend("scripts", "dirty-checkout", "plutonium") == (
-        "Plutonium: uncommitted changes. git -C C:/code/scripts status"
+    assert sync.recommend("scripts", "git-operation-in-progress", "plutonium") == (
+        "Plutonium: finish the Git operation. git -C C:/code/scripts status"
     )
     assert sync.recommend("scripts", "github-changed-during-sync; retry") == (
         "Changed during sync. git sync --apply scripts"
@@ -219,8 +314,8 @@ def test_scan_reports_commands_and_blockers_without_applying(tmp_path, monkeypat
 
     (tmp_path / "code").mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(sys, "argv", ["git-sync", "ready", "dirty", "same"])
-    names = ["ready", "dirty", "same"]
+    monkeypatch.setattr(sys, "argv", ["git-sync", "ready", "dirty", "stuck", "same"])
+    names = ["ready", "dirty", "stuck", "same"]
     tip = "a" * 40
     old = "b" * 40
 
@@ -232,7 +327,8 @@ def test_scan_reports_commands_and_blockers_without_applying(tmp_path, monkeypat
                 for name in names
             }
         assert op == "check", "read-only scan must not apply"
-        return {name: {"error": "dirty-checkout"} if name == "dirty" and side == "plutonium" else {"ok": True}
+        return {name: {"error": "git-operation-in-progress"} if name == "stuck" and side == "plutonium"
+                else {"ok": True, "dirty": int(name == "dirty" and side == "plutonium")}
                 for name, info, target in items}
 
     monkeypatch.setattr(sync, "worker", lambda root, op, items, on_result=None: fake_worker(op, items, "graphene"))
@@ -242,8 +338,10 @@ def test_scan_reports_commands_and_blockers_without_applying(tmp_path, monkeypat
     output = capsys.readouterr().out
     assert "git sync --apply ready" in output
     assert "git -C C:/code/dirty status" in output
-    assert "git sync --apply dirty" not in output
-    assert "1 in sync · 1 to sync · 1 need attention" in output
+    assert "git sync --apply dirty" in output
+    assert "git sync --apply stuck" not in output
+    assert "🟡 dirty" in output and "🔴 dirty" not in output and "🔴 stuck" in output
+    assert "1 in sync · 2 to sync · 1 need attention" in output
     assert tip not in output and old not in output and "repo=" not in output
 
 
@@ -344,3 +442,39 @@ def test_read_only_check_rejects_known_third_party_publication(repos, monkeypatc
     result = sync.worker(a.parent, "check", [(a.name, sync.repo_info(a), base)])
     assert "publication disabled" in result[a.name]["error"]
     assert git(remote, "rev-parse", "main") == base
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_apply_end_to_end_with_uncommitted_files(tmp_path, monkeypatch, capsys, overlap):
+    """Dirty files never fail a run; a blocked Graphene doesn't stop Plutonium."""
+    import sys
+
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "--bare", "--initial-branch=main", str(remote))
+    roots = [tmp_path / "code", tmp_path / "plutonium"]
+    for i, root in enumerate(roots):
+        root.mkdir()
+        git(root, "clone", str(remote), "repo")
+        p = root / "repo"
+        git(p, "config", "user.name", "Test")
+        git(p, "config", "user.email", "test@example.com")
+        if i == 0:
+            git(p, "checkout", "-B", "main")
+            commit(p, "base", "base")
+            git(p, "push", "-u", "origin", "main")
+    a, b = (root / "repo" for root in roots)
+    commit(b, "incoming", "b")
+    (a / ("incoming" if overlap else "notes")).write_text("precious")
+    monkeypatch.setattr(sync, "github_url", lambda url: "sanand0/repo")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(sys, "argv", ["git-sync", "--apply"])
+    monkeypatch.setattr(sync, "remote_worker", lambda command, op, items, cb=None: sync.worker(roots[1], op, items, cb))
+    monkeypatch.setattr(sync, "github_tips", lambda urls: {url: ("main", git(remote, "rev-parse", "main")) for url in urls})
+    assert sync.main() == int(overlap)
+    output = capsys.readouterr().out
+    assert "🟡 repo" in output and "Graphene: uncommitted changes, left as is" in output
+    assert git(remote, "rev-parse", "main") == git(b, "rev-parse", "HEAD")
+    assert (git(a, "rev-parse", "HEAD") == git(b, "rev-parse", "HEAD")) != overlap
+    assert (a / ("incoming" if overlap else "notes")).read_text() == "precious"
+    assert ("🔴 repo" in output) == overlap
+    assert ("0 synced · 1 need attention" if overlap else "1 synced · 0 need attention") in output

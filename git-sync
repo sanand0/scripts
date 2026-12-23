@@ -3,7 +3,9 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""Compare Graphene, Plutonium and GitHub; publish clean default branches linearly."""
+"""Compare Graphene, Plutonium and GitHub; publish default branches linearly.
+
+Uncommitted files stay put; only commits touching those files are blocked."""
 from __future__ import annotations
 
 import argparse
@@ -62,46 +64,59 @@ def repo_info(path):
     return None
 
 
+def dirty_files(path):
+    """Uncommitted paths, including both ends of renames."""
+    out = git(path, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=none")
+    entries = [x for x in out.split("\0") if x]
+    if any(x[:2] in ("DD", "AU", "UD", "UA", "DU", "AA", "UU") for x in entries):
+        raise Blocked("git-operation-in-progress")
+    return [x[3:] for x in entries]
+
+
 def preflight(path, info):
+    """Return uncommitted paths: they are not a blocker unless the sync touches them."""
     if repo_info(path) != info:
         raise Blocked("checkout-changed")
     for state in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
                   "rebase-apply", "sequencer", "BISECT_START", "index.lock", "HEAD.lock"):
         if (path / ".git" / state).exists():
             raise Blocked("git-operation-in-progress")
-    if git(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
-        raise Blocked("dirty-checkout")
-    if any(line.startswith("S ") or line[:1].islower() for line in git(path, "ls-files", "-v").splitlines()):
-        raise Blocked("skip-worktree-or-assume-unchanged")
     if {github_url(url) for url in git(path, "remote", "get-url", "--push", "--all", info["remote"]).splitlines()} != {info["url"]}:
         raise Blocked("different-push-remote")
+    return dirty_files(path)
 
 
 def ancestor(path, old, new):
     return git(path, "merge-base", "--is-ancestor", old, new, optional=True) is not None
 
 
-def check_ignored(path, old, new):
-    """Block ignored-file collisions and submodule pointer changes before checkout."""
+def check_collisions(path, old, new):
+    """Block checkouts that touch uncommitted, hidden or ignored files, or submodules."""
     if any(line.startswith(":160000 ") or line[8:14] == "160000"
            for line in git(path, "diff", "--raw", "--no-renames", old, new).splitlines()):
         raise Blocked("submodule-pointer-change")
-    changed = git(path, "diff", "--name-only", "-z", "--no-renames", old, new).split("\0")
+    diff = git(path, "diff", "--name-only", "-z", "--no-renames", old, new).split("\0")
+    # Include parents, so a changed file blocks a same-named folder and vice versa.
+    changed = {x.casefold() for x in diff if x}
+    parents = {x[:i] for x in changed for i, c in enumerate(x) if c == "/"}
     ignored = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").split("\0")
-    changed = [x.casefold().rstrip("/") for x in changed if x]
-    for item in ignored:
-        name = item.casefold().rstrip("/")
-        if name and any(name == x or name.startswith(x + "/") or x.startswith(name + "/") for x in changed):
-            raise Blocked(f"ignored-file-collision:{item}")
+    hidden = [x[2:] for x in git(path, "ls-files", "-v", "-z").split("\0") if x.startswith("S ") or x[:1].islower()]
+    for reason, items in (("uncommitted-file-collision", dirty_files(path)),
+                          ("skip-worktree-or-assume-unchanged", hidden), ("ignored-file-collision", ignored)):
+        for item in items:
+            name = item.casefold().rstrip("/")
+            if name and (name in changed or name in parents
+                         or any(name[:i] in changed for i, c in enumerate(name) if c == "/")):
+                raise Blocked(f"{reason}:{item}")
 
 
 def rebased(path, old, target):
-    """Trial rebase off the live checkout; require the independent three-way tree."""
+    """Trial rebase off the live checkout; require the independent three-way tree.
+
+    This also flattens unpublished merges, whose own conflict fixes would change the tree."""
     bases = git(path, "merge-base", "--all", old, target, optional=True)
     if not bases or len(bases.splitlines()) != 1:
         raise Blocked("no-unique-merge-base")
-    if git(path, "rev-list", "--merges", f"{target}..{old}"):
-        raise Blocked("unpublished-merge-commits")
     tree = git(path, "merge-tree", "--write-tree", old, target, optional=True)
     if not tree:
         raise Blocked("merge-conflict")
@@ -161,18 +176,16 @@ def reconcile(path, info, target):
     preflight(path, info)
     action = "same"
     if old != target:
-        if git(path, "rev-list", "--merges", f"{target}..{old}"):
-            raise Blocked("unpublished-merge-commits")
         if not ancestor(path, old, target) and not info["url"].startswith("sanand0/"):
             raise Blocked("not-owned-by-sanand0; publication disabled")
         if ancestor(path, old, target):
-            check_ignored(path, old, target)
+            check_collisions(path, old, target)
             git(path, "merge", "--quiet", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
             action = "fast-forward"
-        elif not ancestor(path, target, old):
+        elif not ancestor(path, target, old) or git(path, "rev-list", "--merges", f"{target}..{old}"):
             candidate = rebased(path, old, target)
             preflight(path, info)
-            check_ignored(path, old, candidate)
+            check_collisions(path, old, candidate)
             install_rebase(path, old, candidate, branch)
             git(path, "update-ref", "-d", f"refs/git-sync/candidate/{candidate}", candidate)
             action = "rebased"
@@ -373,14 +386,14 @@ def worker(root, op, items, on_result=None):
         try:
             if op == "check":
                 path = root / name
-                preflight(path, info)
+                dirty = len(preflight(path, info))
                 # If the live tip is already present locally, detect a known
                 # publication blocker without fetching or attempting a push.
                 if (not info["url"].startswith("sanand0/")
                         and git(path, "cat-file", "-e", target + "^{commit}", optional=True) is not None
                         and not ancestor(path, info["head"], target)):
                     raise Blocked("not-owned-by-sanand0; publication disabled")
-                return name, {"ok": True}
+                return name, {"ok": True, "dirty": dirty}
             return name, reconcile(root / name, info, target)
         except (Blocked, OSError, subprocess.TimeoutExpired) as exc:
             return name, {"error": str(exc)}
@@ -482,16 +495,17 @@ def recommend(name, reason, side="", repo=""):
     history = f"git -C {path} log --oneline --graph --all -20"
     if reason.startswith("ignored-file-collision:"):
         return prefix + f"Back up or move {reason.split(':', 1)[1]}, then retry."
+    if reason.startswith("uncommitted-file-collision:"):
+        return prefix + f"commit or stash {reason.split(':', 1)[1]}; incoming commits change it. {status}"
+    if reason.startswith("skip-worktree-or-assume-unchanged:"):
+        return prefix + f"incoming commits change hidden file {reason.split(':', 1)[1]}. git -C {path} ls-files -v"
     messages = {
-        "dirty-checkout": f"uncommitted changes. {status}",
         "git-operation-in-progress": f"finish the Git operation. {status}",
         "checkout-changed": f"checkout changed. {status}",
         "detached-checkout-changed": f"checkout changed. {status}",
-        "skip-worktree-or-assume-unchanged": f"check hidden tracked changes. git -C {path} ls-files -v",
         "different-push-remote": f"check where pushes go. git -C {path} remote -v",
         "github-history-rewritten": f"GitHub history was rewritten; review before syncing. {history}",
         "no-unique-merge-base": f"unrelated or complex history; review. {history}",
-        "unpublished-merge-commits": f"review unpublished merge commits. {history}",
         "merge-conflict": f"review conflicting commits. {history}",
         "rebase-conflict": f"review conflicting commits. {history}",
         "rebase-tree-differs-from-three-way-merge": f"review changes; automatic rebase would alter the result. {history}",
@@ -616,6 +630,7 @@ def main():
             scan.close()
         shared = {}
         blocked = set()
+        failed = set()  # (repo, side): the other machine still syncs
         all_names = sorted(local.keys() | remote.keys())
         width = 20
         if args.missing:
@@ -673,11 +688,15 @@ def main():
                     future = pool.submit(remote_worker, args.ssh_command, "check", tasks[1])
                     checks = [worker(root, "check", tasks[0]), future.result()]
                 for name, value in candidates.items():
-                    errors = [(side, checks[side][name]["error"]) for side in (0, 1) if "error" in checks[side][name]]
-                    if errors:
-                        for side, error in errors:
-                            warn(name, error, ("graphene", "plutonium")[side])
-                    else:
+                    for side, machine in enumerate(("Graphene", "Plutonium")):
+                        check = checks[side][name]
+                        if "error" in check:
+                            failed.add((name, side))
+                            warn(name, check["error"], machine.lower())
+                        elif check["dirty"]:
+                            path = ("~/code/", "C:/code/")[side] + shlex.quote(name)
+                            report("🟡", name, f"{machine}: uncommitted changes, left as is. git -C {path} status")
+                    if any((name, side) not in failed and value[side]["head"] != value[2] for side in (0, 1)):
                         gaps[name] = value
                         report("🟡", name, "Ready to sync" if args.apply else retry(name))
         outside = len(outside_names)
@@ -690,7 +709,7 @@ def main():
         actions = {"same": "In sync", "fast-forward": "Updated", "pushed": "Pushed",
                    "rebased": "Rebased", "rebased+pushed": "Rebased and pushed"}
         for side in (0, 1, 0):
-            tasks = [(n, g[side], g[2]) for n, g in gaps.items() if g[side]["head"] != g[2]]
+            tasks = [(n, g[side], g[2]) for n, g in gaps.items() if g[side]["head"] != g[2] and (n, side) not in failed]
             if not tasks:
                 continue
             machine = ("Graphene", "Plutonium")[side]
@@ -699,7 +718,7 @@ def main():
             def applied(name, result):
                 if "error" in result:
                     warn(name, result["error"], machine.lower())
-                    gaps.pop(name, None)
+                    failed.add((name, side))
                     return
                 a, b, _ = gaps[name]
                 (a if side == 0 else b)["head"] = result["head"]
@@ -710,7 +729,9 @@ def main():
                 worker(root, "apply", tasks, applied)
             else:
                 remote_worker(args.ssh_command, "apply", tasks, applied)
+        gaps = {n: g for n, g in gaps.items() if not failed & {(n, 0), (n, 1)}}
         if not gaps:
+            say(f"0 synced · {len(blocked - outside_names)} need attention · {outside} outside scope (git sync --missing)")
             return int(bool(blocked))
         say(f"Verifying {len(gaps)} repos...")
         with cf.ThreadPoolExecutor(max_workers=2) as pool:
