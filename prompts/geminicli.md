@@ -1,6 +1,6 @@
 # geminicli
 
-## Prevent name collision, 23 Dec 2026
+## Prevent name collision and speed up sync-plutonium, 23 Dec 2026
 
 <!--
 cd ~/code/scripts/
@@ -17,6 +17,26 @@ Resolve these sensibly and see if you can prevent their recurrance, e.g. with be
 
 If a similar change is required in chatcli / claudecli, make the change.
 Clean up unnecessary files, config, code, etc. Commit (including prompts/geminicli.md).
+
+---
+
+Did the task complete? Succeed / fail?
+
+---
+
+What are the most effective ways to dramatically speed up this sync in the future?
+
+---
+
+Stop the script safely and proceed with 1, 3, and 4. Test as required.
+
+---
+
+The system rebooted mid-way. Continue.
+
+---
+
+Clean up unnecessary files, config, code, etc. Commit (including prompts/geminicli.md) and push.
 
 <!-- claude --resume 0c6ea8eb-50eb-4b5e-a0ff-f9a037f72786 -->
 

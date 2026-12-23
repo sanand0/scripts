@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Hourly Graphene -> Plutonium sync; update changed files, never delete.
-# Full file reconciliation runs on the first sync and every 24 hours thereafter.
+# Hourly runs compare files with the last synced state. The first sync, --full and
+# one run every 24 hours compare them with a native listing of Plutonium instead.
 #
 # Sync scope (edit here). Paths are relative to Graphene's home.
 # The whole Documents tree goes to C:\Documents\, including landmark/,
@@ -123,7 +124,7 @@ finish() {
   if (( rc != 0 )); then
     log '🔴' "ERROR ${error:-exit=$rc}"
     marker=
-    status=failed
+    [[ "$status" == partial ]] || status=failed
   elif [[ "$status" == skipped ]]; then
     marker='🟠'
   fi
@@ -133,6 +134,10 @@ finish() {
 }
 trap 'finish $?' EXIT
 trap 'error="line=$LINENO exit=$? command=$BASH_COMMAND"' ERR
+# Without these, a stopped run exits 0 and gets logged as status=ok.
+trap 'fail 143 "stopped by SIGTERM; the next run resumes"' TERM
+trap 'fail 130 "interrupted; the next run resumes"' INT
+trap 'fail 129 "stopped by SIGHUP; the next run resumes"' HUP
 
 log '🟢' "START mode=$mode targets=C:/$DOCUMENTS_DIR/,C:/$GRAPHENE_ARCHIVE/,C:/code/,C:/r2/,C:/Music/ policy=update-no-delete"
 
@@ -168,8 +173,9 @@ if [[ ! -f "$HOME/$COPILOT_DB" ]]; then
 fi
 
 # Preserve Documents filenames containing ':' with Windows-safe '%3A' names.
-# Other invalid names, case collisions and unsafe symlinks still fail the sync.
-if ! python3 - "$work" "$cache" "$force_full" "$started" \
+# Skip other invalid names, case collisions and unsafe symlinks, sync the rest,
+# then exit non-zero so that they get fixed.
+if ! python3 - "$work" "$cache" "$force_full" "$started" "$GRAPHENE_ARCHIVE" \
     "${SKIP_DIRS[@]}" -- "${SYNC_DIRS[@]}" "${SYNC_FILES[@]}" -- "${WEB_SYNC_DIRS[@]}" -- \
     "${validate_sources[@]}" >"$work/check.log" 2>&1 <<'PY_VALIDATE'
 import fnmatch, json, os, re, stat, sys
@@ -179,7 +185,8 @@ from pathlib import Path
 
 work, cache = map(Path, sys.argv[1:3])
 force_full, started = map(int, sys.argv[3:5])
-args = iter(sys.argv[5:])
+graphene = Path(sys.argv[5])
+args = iter(sys.argv[6:])
 
 
 def section():
@@ -251,14 +258,12 @@ def report_names(parent, names, occupied):
 
 
 issues = []
-symlink_error = None
+graphene_excludes = []
 renames = []
 for original in map(Path, roots):
     group = groups.get(original)
     root = original.resolve()
     prefix = original.relative_to(home) if group and group != "documents" else Path()
-    if not windows_safe(original.name):
-        report_names(original.parent, [original.name], {p.name.casefold() for p in original.parent.iterdir()})
     if root.is_file():
         if group:
             remember(group, prefix, root.stat())
@@ -272,7 +277,7 @@ for original in map(Path, roots):
         names = dirs + names_in_dir
         relative_base = prefix / Path(base).relative_to(root)
         folded = Counter(n.casefold() for n in names)
-        unsafe_names, mapped_names = [], set()
+        unsafe_names, unsafe_links, mapped_names = [], [], set()
         for name in names:
             path = Path(base, name)
             try:
@@ -299,10 +304,12 @@ for original in map(Path, roots):
                 try:
                     target = path.resolve(strict=True)
                 except (OSError, RuntimeError) as exc:
-                    symlink_error = symlink_error or f"Unsafe symlink target: {str(path)!r}: {exc}"
+                    issues.append(f"Unsafe symlink target: {str(path)!r}: {exc}")
+                    unsafe_links.append(name)
                     continue
                 if not target.is_relative_to(root) or not target.is_file():
-                    symlink_error = symlink_error or f"Unsafe symlink target: {str(path)!r} -> {str(target)!r}"
+                    issues.append(f"Unsafe symlink target: {str(path)!r} -> {str(target)!r}")
+                    unsafe_links.append(name)
                     continue
                 info = target.stat()
             if group:
@@ -313,20 +320,26 @@ for original in map(Path, roots):
         if unsafe_names:
             occupied = set(folded) | mapped_names | {d.casefold() for d in all_dirs}
             report_names(Path(base), unsafe_names, occupied)
+        skipped = {*unsafe_names, *unsafe_links}
+        dirs[:] = [d for d in dirs if d not in skipped]
+        if not group:
+            graphene_excludes += [graphene / original.relative_to(home) / Path(base, name).relative_to(root)
+                                  for name in sorted(skipped)]
 
-if symlink_error:
-    issues.append(symlink_error)
 if issues:
-    print("\n".join(issues), file=sys.stderr)
-    sys.exit(2)
+    print("\n".join(issues))
 
-exclude = work / "documents-excludes"
+
+def rsync_pattern(path):
+    """Anchor at the transfer root; rsync reads backslash escapes only in wildcard patterns."""
+    text = str(path)
+    return "/" + (re.sub(r"([\\*?\[])", r"\\\1", text) if re.search(r"[*?\[]", text) else text)
+
+
+(work / "graphene-excludes").write_bytes(b"".join(os.fsencode(rsync_pattern(p)) + b"\0" for p in graphene_excludes))
 rename_log = work / "documents-renames.tsv"
-with exclude.open("w") as exclusions, rename_log.open("w") as log:
+with rename_log.open("w") as log:
     for rel, safe_rel, source in renames:
-        # rsync exclude-from patterns are rooted at the Documents transfer root.
-        pattern = "/" + str(rel).replace("[", r"\[").replace("]", r"\]")
-        exclusions.write(pattern + "\n")
         target = work / "windows-renamed" / documents_source.relative_to(home) / safe_rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(source)
@@ -334,32 +347,37 @@ with exclude.open("w") as exclusions, rename_log.open("w") as log:
 
 # Store the source state observed before transfer. A later change will differ
 # on the next run even if it happened while rsync was still working.
+# Each group has its own baseline, saved as soon as that group is copied.
 policy = [1, skip_dirs, roots, paths, web_paths]
-previous = {}
-manifest = cache / "files.json"
-if manifest.exists():
-    try:
-        previous = json.loads(manifest.read_text())
-    except (UnicodeError, ValueError):
-        pass
-full_at = previous.get("full_at", 0)
-full = force_full or previous.get("policy") != policy or not 0 <= started - full_at < 86400
-(work / "file-mode").write_text("full\n" if full else "incremental\n")
-if not full:
-    for group, entries in files.items():
-        baseline = previous["files"][group]
+due = []
+for group, entries in files.items():
+    previous = {}
+    manifest = cache / f"files-{group}.json"
+    if manifest.exists():
+        try:
+            previous = json.loads(manifest.read_text())
+        except (UnicodeError, ValueError):
+            pass
+    full_at = previous.get("full_at", 0)
+    if force_full or previous.get("policy") != policy or not 0 <= started - full_at < 86400:
+        due.append(group)
+        full_at = started
+    else:
+        baseline = previous["files"]
         changed = sorted(name for name, info in entries.items() if baseline.get(name) != info)
         (work / f"{group}.list").write_bytes(b"".join(os.fsencode(name) + b"\0" for name in changed))
-(work / "files.json").write_text(json.dumps({
-    "policy": policy, "full_at": started if full else full_at, "files": files,
-}, separators=(",", ":")))
+    (work / f"files-{group}.json").write_text(json.dumps(
+        {"policy": policy, "full_at": full_at, "files": entries}, separators=(",", ":")))
+(work / "due").write_text("".join(f"{group}\n" for group in due))
 PY_VALIDATE
 then
-  while IFS= read -r detail; do
-    log '🔴' "ERROR NTFS-compatibility $detail"
-  done <"$work/check.log"
-  fail 2 "NTFS-compatibility check failed"
+  fail 2 "NTFS-compatibility check crashed: $(tail -n 3 "$work/check.log" | head -c 500)"
 fi
+skipped=0
+while IFS= read -r detail; do
+  log '🔴' "ERROR NTFS-compatibility $detail"
+  skipped=$((skipped + 1))
+done <"$work/check.log"
 while IFS=$'\t' read -r src dst; do
   log '🟠' "NTFS-safe-name from=~/$DOCUMENTS_DIR/$src to=C:/$DOCUMENTS_DIR/$dst"
 done <"$work/documents-renames.tsv"
@@ -424,28 +442,123 @@ run_sync() {
 # set modes there, so rsync would retry the chmod on every file on every run.
 open_modes=(--perms --chmod=a+rwX)
 
-read -r file_mode <"$work/file-mode"
+# rsync's per-file checks through Cygwin take hours for 450k files. Listing them
+# natively takes about a minute, and leaves rsync only the differences.
+file_mode=incremental
+if [[ -s "$work/due" ]]; then
+  file_mode=full
+  log '🟢' "LIST Plutonium files (about a minute)"
+  if ! python3 - "$work" "$DOCUMENTS_DIR" $ssh_cmd Anand@plutonium -- "${SKIP_DIRS[@]}" -- \
+      "${SYNC_DIRS[@]}" "${SYNC_FILES[@]}" "${WEB_SYNC_DIRS[@]}" >"$work/plan.log" 2>&1 <<'PY_PLAN'
+import base64, gzip, json, os, stat, subprocess, sys
+from pathlib import Path
+
+work, documents = Path(sys.argv[1]), sys.argv[2]
+rest = sys.argv[3:]
+split = rest.index("--")
+ssh, rest = rest[:split], rest[split + 1:]
+split = rest.index("--")
+skip_dirs, roots = rest[:split], [documents, *rest[split + 1:]]
+due = (work / "due").read_text().split()
+
+
+def ps_list(values):
+    return ",".join("'" + value.replace("'", "''").replace("/", "\\") + "'" for value in values)
+
+
+# Emit "D<tab>dir", then "size<tab>filetime<tab>name" for its files. Leave out
+# unreadable folders and junctions: rsync then checks those itself.
+script = r"""
+$ErrorActionPreference='Stop'
+$z=New-Object IO.Compression.GZipStream([Console]::OpenStandardOutput(),[IO.Compression.CompressionMode]::Compress)
+$w=New-Object IO.StreamWriter($z,(New-Object Text.UTF8Encoding $false),65536)
+$w.NewLine="`n"
+$skip=@(SKIP)
+$s=New-Object Collections.Stack
+foreach($r in @(ROOTS)){
+ $p='\\?\C:\'+$r
+ if([IO.Directory]::Exists($p)){$s.Push($r)}
+ elseif([IO.File]::Exists($p)){$i=[IO.FileInfo]$p;$w.WriteLine("D`t"+[IO.Path]::GetDirectoryName($r));$w.WriteLine("$($i.Length)`t$($i.LastWriteTimeUtc.ToFileTimeUtc())`t$($i.Name)")}
+}
+while($s.Count){
+ $d=$s.Pop()
+ try{$l=([IO.DirectoryInfo]('\\?\C:\'+$d)).GetFileSystemInfos()}catch{continue}
+ $w.WriteLine("D`t$d")
+ foreach($i in $l){
+  $a=[int]$i.Attributes
+  if($a -band 16){
+   if($a -band 1024){continue}
+   $n=$i.Name;$ok=$true
+   foreach($k in $skip){if($n -clike $k){$ok=$false;break}}
+   if($ok){$s.Push("$d\$n")}
+  }else{$w.WriteLine("$($i.Length)`t$($i.LastWriteTimeUtc.ToFileTimeUtc())`t$($i.Name)")}
+ }
+}
+$w.WriteLine('END')
+$w.Close()
+""".replace("SKIP", ps_list(skip_dirs)).replace("ROOTS", ps_list(roots))
+command = "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(script.encode("utf-16-le")).decode()
+if len(command) > 8000:
+    sys.exit("Plutonium listing command is too long for cmd.exe; shorten SYNC_DIRS/SYNC_FILES")
+listing = work / "plutonium.gz"
+with listing.open("wb") as output:
+    result = subprocess.run([*ssh, command], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.PIPE, timeout=1800)
+if result.returncode:
+    sys.exit(f"Listing Plutonium failed, exit={result.returncode}: {result.stderr.decode(errors='replace')[:400]}")
+
+# Windows ignores case. lower() maps one-to-one, unlike casefold() (ß -> ss).
+remote, folder, line = {}, "", ""
+with gzip.open(listing, "rt", encoding="utf-8", newline="\n") as lines:
+    for line in lines:
+        line = line.rstrip("\n")
+        first, _, tail = line.partition("\t")
+        if first == "D":
+            folder = tail.replace("\\", "/").lower()
+            remote[folder] = None
+        elif tail:
+            modified, _, name = tail.partition("\t")
+            # Windows counts 100ns from 1601. Like rsync, compare whole seconds.
+            remote[f"{folder}/{name.lower()}"] = (int(first), int(modified) // 10**7 - 11644473600)
+if line != "END":
+    sys.exit("Listing Plutonium ended early")
+
+counts = []
+for group in due:
+    entries = json.loads((work / f"files-{group}.json").read_text())["files"]
+    prefix = f"{documents}/" if group.startswith("documents") else ""
+    changed = []
+    for name, info in entries.items():
+        key = (prefix + name).removesuffix("/.").lower()
+        want = None if stat.S_ISDIR(info[0]) else (info[3], info[4] // 10**9)
+        if key not in remote or remote[key] != want:
+            changed.append(name)
+    (work / f"{group}.list").write_bytes(b"".join(os.fsencode(name) + b"\0" for name in sorted(changed)))
+    counts.append(f"{group}={len(changed)}/{len(entries)}")
+print(f"LIST plutonium={len(remote)} to-copy: {' '.join(counts)}")
+PY_PLAN
+  then
+    fail 3 "$(tail -n 3 "$work/plan.log" | head -c 700)"
+  fi
+  log '🟢' "$(<"$work/plan.log")"
+fi
 log '🟢' "SYNC files=$file_mode"
+
 run_incremental() {
   local group=$1
   shift
-  [[ -s "$work/$group.list" ]] || return 0
-  run_sync "$group" --no-recursive --dirs --from0 --files-from="$work/$group.list" "$@"
+  if [[ -s "$work/$group.list" ]]; then
+    run_sync "$group" --no-recursive --dirs --from0 --files-from="$work/$group.list" "$@"
+  fi
+  if [[ "$mode" == apply ]]; then
+    mv -- "$work/files-$group.json" "$cache/files-$group.json.new"
+    mv -f -- "$cache/files-$group.json.new" "$cache/files-$group.json"
+  fi
 }
 
 documents_destination="Anand@plutonium:/sync-documents/"
 renamed_documents="$work/windows-renamed/$DOCUMENTS_DIR/"
-if [[ "$file_mode" == full ]]; then
-  run_sync documents --exclude-from="$work/documents-excludes" \
-    "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
-  if [[ -s "$work/documents-renames.tsv" ]]; then
-    run_sync documents-renamed \
-      "$renamed_documents" "$documents_destination"
-  fi
-else
-  run_incremental documents "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
-  run_incremental documents-renamed "$renamed_documents" "$documents_destination"
-fi
+run_incremental documents "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
+run_incremental documents-renamed "$renamed_documents" "$documents_destination"
 
 # Stage links under the archive name so rsync --relative creates that directory.
 mkdir -p "$work/$GRAPHENE_ARCHIVE"
@@ -470,32 +583,11 @@ then
   fail 2 "Copilot SQLite snapshot failed: $(head -c 500 "$work/sqlite.log")"
 fi
 
-run_sync graphene "${open_modes[@]}" --relative "$work/./$GRAPHENE_ARCHIVE/" "$remote_drive/"
+run_sync graphene "${open_modes[@]}" --from0 --exclude-from="$work/graphene-excludes" --relative "$work/./$GRAPHENE_ARCHIVE/" "$remote_drive/"
 
 # Preserve home-relative destination paths for both dirs and individual files.
-sync_paths=()
-for relative in "${SYNC_DIRS[@]}"; do
-  sync_paths+=("$HOME/./$relative/")
-done
-for relative in "${SYNC_FILES[@]}"; do
-  sync_paths+=("$HOME/./$relative")
-done
-
-web_paths=()
-for relative in "${WEB_SYNC_DIRS[@]}"; do
-  web_paths+=("$HOME/./$relative/")
-done
-if [[ "$file_mode" == full ]]; then
-  run_sync paths "${open_modes[@]}" --relative "${sync_paths[@]}" "$remote_drive/"
-  run_sync web-paths "${open_modes[@]}" --relative "${web_paths[@]}" "$remote_drive/"
-else
-  run_incremental paths "${open_modes[@]}" "$HOME/" "$remote_drive/"
-  run_incremental web-paths "${open_modes[@]}" "$HOME/" "$remote_drive/"
-fi
-if [[ "$mode" == apply ]]; then
-  mv -- "$work/files.json" "$cache/files.json.new"
-  mv -f -- "$cache/files.json.new" "$cache/files.json"
-fi
+run_incremental paths "${open_modes[@]}" "$HOME/" "$remote_drive/"
+run_incremental web-paths "${open_modes[@]}" "$HOME/" "$remote_drive/"
 
 # Reconcile shared default branches in both directions, before the legacy
 # push-based discovery below creates/adopts new checkouts.
@@ -878,4 +970,9 @@ PY_TWITTER
   else
     log '🟠' "WARN group=twitter-auth reason=cookie-export-failed detail=$(tail -n 3 "$work/twitter.log" | tr '\n' ' ' | head -c 250)"
   fi
+fi
+
+if (( skipped )); then
+  status=partial
+  fail 2 "Skipped $skipped unsafe paths listed above; synced everything else"
 fi

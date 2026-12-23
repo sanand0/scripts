@@ -51,8 +51,10 @@ standalone services, and can run a health check.
   `twitter-cli` into Plutonium's `~/.twitter-auth` (mode 600); this step only
   warns on failure and is skipped by `--dry-run`.
   New and changed files are copied from Graphene; **Plutonium-only files are
-  never deleted**. Windows-invalid names and case collisions are checked;
-  colon-containing Documents filenames are copied with Windows-safe names.
+  never deleted**. Colon-containing Documents filenames are copied with
+  Windows-safe names. Other Windows-invalid names, case collisions and unsafe
+  symlinks are skipped and reported with a suggested name; the rest still syncs,
+  then the run ends `status=partial` (exit 2) until they are renamed.
   `SKIP_DIRS` excludes regenerable environments and caches (such as `.venv*`,
   `node_modules`, `__pycache__`, and `.wrangler`) from both validation and rsync.
   Symlinks to files within the selected trees are copied as files.
@@ -94,6 +96,8 @@ Setup also retires repo-managed links for the former `update-files-daily` units.
 
 `./sync-plutonium.sh --dry-run` previews the Documents, r2, agent-history, and selected code syncs from Graphene to Plutonium via rsync/SSH on Tailscale.
 Plutonium files are updated, but never deleted.
+
+Hourly runs copy what changed since the last sync. Once a day (or with `--full`) they instead compare against a native Windows listing of Plutonium, which takes about a minute; rsync's own checks through Cygwin took hours. Progress is saved per group in `~/.cache/sanand-scripts/sync-plutonium/files-*.json`, so an interrupted run resumes.
 
 The systemd timer runs hourly after Graphene resumes or the user logs in.
 Concurrent runs are prevented by `flock`.
@@ -284,7 +288,7 @@ they follow these log conventions (see `daily-activities` and `sync-plutonium.sh
   can emit `warning[<job>]: <message>` to surface a warning.
 - `<ISO time> <tag>: idle <job>: <reason>` records an expected no-op in the
   journal.
-- Per run (optional): `END status=ok|failed|skipped` and `SKIP reason=<reason>`.
+- Per run (optional): `END status=ok|partial|failed|skipped` and `SKIP reason=<reason>`.
 - Print a specific error line (`ERROR ...`, `error: ...`, an exception) - it is
   what `servicestatus` shows. Network/DNS/metered failures are shown as 🟡.
 

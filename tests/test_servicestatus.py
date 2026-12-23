@@ -130,6 +130,18 @@ def test_plutonium_windows_paths_are_all_shown_at_narrow_terminal_width():
     assert all(line.endswith(detail) for line, detail in zip(lines, details))
 
 
+def test_plutonium_partial_sync_reports_only_the_skipped_names():
+    detail = "ERROR NTFS-compatibility Unsafe Windows name or case collision: 'a?' -> 'a_'"
+    runs = ss.parse_invocation("sync-plutonium", "sync-plutonium.sh", records(
+        detail,
+        "SYNC group=documents status=ok",
+        "ERROR Skipped 1 unsafe paths listed above; synced everything else",
+        "END status=partial mode=apply",
+        result="failed",
+    ))
+    assert by_job(runs) == {"sync-plutonium.sh": ("fail", detail)}
+
+
 def test_wrapper_jobs_are_discovered_without_configuration():
     runs = ss.parse_invocation("daily-activities", "daily-activities", records(
         "2026-11-18T01:30:00+08:00 daily-activities: start brand-new-job: uv run new.py",
