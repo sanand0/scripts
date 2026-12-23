@@ -135,8 +135,8 @@ def write_fake_google_genai(package_root: Path) -> Path:
 
             class _UploadedFile:
                 def __init__(self, file):
-                    self.file = str(file)
-                    self.name = f"files/{Path(file).name}"
+                    self.file = str(file.name)
+                    self.name = f"files/{Path(file.name).name}"
 
 
             class _FilesAPI:
@@ -1860,17 +1860,56 @@ def test_retry_final_chunk_before_joining_and_cache_recovery(tmp_path, monkeypat
     assert len(requests) == 3
 
 
-def test_empty_gemini_output_reports_finish_reason_and_action(monkeypatch) -> None:
+def test_upload_accepts_non_ascii_filename(tmp_path, monkeypatch) -> None:
+    """Run the real SDK's upload: it must not put the file name in an ASCII-only HTTP header."""
+    from google import genai
+
     module = load_module()
+    audio = tmp_path / "Workshop – Session 2 தமிழ்.opus"
+    audio.write_bytes(b"audio")
+    client = genai.Client(api_key="test-key")
+    sent = []
+
+    def request(method, path, body, http_options):
+        sent.append(http_options.headers)
+        for value in http_options.headers.values():
+            value.encode("ascii")
+        raise RuntimeError("headers accepted")
+
+    monkeypatch.setattr(client._api_client, "request", request)
+    with pytest.raises(RuntimeError, match="headers accepted"):
+        module.transcribe_single_audio(audio, "Transcribe", None, "model", client, {})
+    assert sent[0]["X-Goog-Upload-Header-Content-Type"] == "audio/ogg"
+
+
+def test_empty_gemini_output_reports_finish_reason_and_action(tmp_path, monkeypatch) -> None:
+    module = load_module()
+    audio = tmp_path / "audio.opus"
+    audio.write_bytes(b"audio")
     response = SimpleNamespace(text=None, candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")], prompt_feedback=None)
     client = SimpleNamespace(files=SimpleNamespace(upload=lambda **kw: "file"),
         chats=SimpleNamespace(create=lambda **kw: SimpleNamespace(send_message=lambda contents: response)))
     monkeypatch.setattr(module, "load_genai", lambda: SimpleNamespace(
         types=SimpleNamespace(GenerateContentConfig=lambda **kw: None), errors=SimpleNamespace(APIError=RuntimeError)))
     monkeypatch.setattr(module, "calculate_usage_cost", lambda *a, **kw: module.UsageCost(0, 0, 0, 0))
-    result = module.transcribe_single_audio(Path("audio.opus"), "Transcribe", None, "model", client, {})
+    result = module.transcribe_single_audio(audio, "Transcribe", None, "model", client, {})
     assert "MAX_TOKENS" in result.error and "reduce --chunk" in result.error
     assert result.usage.cost_usd == 0
+
+
+def test_invented_video_questions_before_first_turn_are_removed() -> None:
+    speech = "**Anand**: [00:27] Hey."
+    invented = "When did Anand accept the invite?\nThe start of this event is marked in your video at around: 01:03 - 01:06\n"
+    assert load_module().repair_transcript_formatting(f"{invented}\n{speech}") == speech
+
+
+@pytest.mark.parametrize("reasons, feedback, blocked", [
+    (["FinishReason.SAFETY"], "None", True),
+    ([], "block_reason=<BlockedReason.OTHER: 'OTHER'>", True),
+    (["FinishReason.STOP"], "None", False),
+])
+def test_blocked_response_suggests_shorter_sections(reasons, feedback, blocked) -> None:
+    assert ("--chunk 8 --force" in load_module().response_error("", reasons, feedback)) == blocked
 
 
 @pytest.mark.parametrize("failure, action", [

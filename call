@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import mimetypes
 import os
 import re
 import shlex
@@ -380,6 +381,7 @@ TRANSCRIPT_PREAMBLE = (
     r"thought$",  # Thinking-mode marker emitted as plain text, not as an API thought part.
     r"The user wants ",
     r"An accurate and verbatim transcript ",
+    r"The start of this event is marked in your video at",  # Invented video Q&A about the call.
     r"presentableId me focus on transcribing every single turn faithfully\b",
     r"Let's (?:carefully (?:listen|transcribe)|(?:listen|transcribe) (?:carefully|meticulously))",  # Not "Let's transcribe that".
 )
@@ -1151,6 +1153,9 @@ def response_error(transcript: str, reasons: list[str] | tuple[str, ...], prompt
         "MAX_TOKENS": "To rebuild the audio windows, reduce --chunk and use --force.",
         "MALFORMED_RESPONSE": "Gemini could not produce a valid response. If it persists, retry later or choose --model.",
     }.get(code, "Check the provider feedback. Retry later if the cause is temporary.")
+    if code == "SAFETY" or (not transcript and "BlockedReason" in str(prompt_feedback)):
+        # Blocks on ordinary meetings are intermittent; shorter sections pass more often and lose less.
+        action = "Gemini blocked this section, often intermittently. Retry; if it stays blocked, use shorter sections: --chunk 8 --force."
     if not transcript:
         return (f"Gemini returned empty output (finish_reason={finish}; prompt_feedback={prompt_feedback}). "
             f"{action}")
@@ -1179,7 +1184,9 @@ def transcribe_single_audio(
     phase = "upload"
     try:
         append_run(None, "upload_start", audio=str(audio_path), size=audio_path.stat().st_size if RUN_DIR else None)
-        uploaded_file = client.files.upload(file=audio_path)
+        # Given a path, the SDK puts its name in an ASCII-only HTTP header, so names like "A – B.opus" fail.
+        with audio_path.open("rb") as handle:
+            uploaded_file = client.files.upload(file=handle, config={"mime_type": mimetypes.guess_type(audio_path.name)[0]})
         append_run(None, "upload_complete", file_name=getattr(uploaded_file, "name", None), elapsed_seconds=time.monotonic() - started)
         contents: list[object] = [uploaded_file]
         if user_prompt:

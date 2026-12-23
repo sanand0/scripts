@@ -1,5 +1,28 @@
 # Transcribe Calls
 
+## Fix encoding error, 23 Dec 2026
+
+<!--
+cd ~/code/scripts/
+claude --model opus --effort medium
+-->
+
+See the run logs in ~/.cache/sanand-scripts/transcribe_calls/runs/20261223T072332.144607Z-0adf2a17 and fix as required, preventing recurrance of similar issues.
+
+---
+
+Transcribe the one at ~/.cache/sanand-scripts/transcribe_calls/runs/20261223T072940.560742Z-ff6a3a72 as well, if not already done. See if any other fixes are required for this.
+
+---
+
+Retry and fix the earlier ones too
+
+---
+
+Yes, rebuild ING Copilot Agents summary. Clean up unnecessary files, config, code, etc. Commit (including prompts/call.md) relevant files.
+
+<!-- claude --resume 5f49633f-3a97-4629-8e92-19c5fdcdd400 -->
+
 ## Fix mis-spellings, 22 Dec 2026
 
 <!-- https://claude.ai/duet?pane=tasks&task=ub1646aeb778eb5fa532c57c9cf7ab925 -->

@@ -14,6 +14,7 @@ Examples:
 WebM files are losslessly remuxed to Ogg Opus using ffmpeg before upload.
 """
 
+import mimetypes
 import os
 import subprocess
 import tempfile
@@ -127,7 +128,9 @@ def transcribe_file(client, audio: Path, model: str, prompt: str) -> Transcript:
             )
             if result.returncode:
                 raise RuntimeError(f"Cannot remux WebM audio: {result.stderr.strip()}")
-        uploaded = client.files.upload(file=source)
+        # Given a path, the SDK puts its name in an ASCII-only HTTP header, so names like "A – B.opus" fail.
+        with source.open("rb") as handle:
+            uploaded = client.files.upload(file=handle, config={"mime_type": mimetypes.guess_type(source.name)[0]})
     uploaded = wait_for_file_active(client, uploaded)
     costs: list[float | None] = []
     levels = ("low", "medium", "high")

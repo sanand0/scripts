@@ -29,9 +29,12 @@ def fake_client(monkeypatch, calls, response="Transcript from model"):
             self.files = SimpleNamespace(upload=self.upload)
             self.chats = SimpleNamespace(create=self.create)
 
-        def upload(self, *, file):
-            calls.append(("upload", file))
-            return SimpleNamespace(name="files/test", source=file, state="ACTIVE")
+        def upload(self, *, file, config):
+            # A path would put its name in an ASCII-only HTTP header; an open file does not.
+            source = Path(file.name)
+            assert not file.closed and config["mime_type"]
+            calls.append(("upload", source))
+            return SimpleNamespace(name="files/test", source=source, state="ACTIVE")
 
         def create(self, *, model, config):
             assert config.thinking_config.thinking_level in {"low", "medium", "high"}
