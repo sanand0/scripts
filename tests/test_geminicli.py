@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -358,10 +357,35 @@ def test_incomplete_newer_capture_preserves_prior_and_revisions(cli, tmp_path):
     assert rev.read_bytes() == old_bytes
 
 
+def test_titles_differing_only_by_case_get_windows_safe_names(cli, tmp_path):
+    raw, output = tmp_path / "raw", tmp_path / "out"
+    when = 1795000000000
+    capture(raw, [make_turn(CID, R1, None, "P1", "Reply 1")], when=when)
+    capture(raw, [make_turn(CID2, R2, None, "P2", "Reply 2", ts_sec=1795000001)], cid=CID2, when=when + 1000)
+    (raw / "catalog.json").write_text(json.dumps({
+        CID: {"updateTime": when, "title": "AI COE"},
+        CID2: {"updateTime": when + 1000, "title": "AI CoE"},
+    }))
+    res = run_backup(cli, raw, output)
+    assert res.exit_code == 0, res.output
+    assert {path.name for path in output.glob("*.md")} == {"AI COE.md", "AI CoE (2).md"}
+
+    # Repair exports that already collide, without changing content; reruns are stable.
+    (output / "AI CoE (2).md").rename(output / "AI CoE.md")
+    before = sorted(path.read_bytes() for path in output.glob("*.md"))
+    names = []
+    for _ in range(2):
+        assert run_backup(cli, raw, output).exit_code == 0
+        names.append({path.name for path in output.glob("*.md")})
+        assert {name.casefold() for name in names[-1]} == {"ai coe.md", "ai coe (2).md"}
+        assert sorted(path.read_bytes() for path in output.glob("*.md")) == before
+    assert names[0] == names[1]
+
+
 def test_long_title_truncation_and_hash_error(cli, tmp_path):
     raw, output = tmp_path / "raw", tmp_path / "out"
     long_title = "Word " * 70
-    cur = capture(raw, [make_turn(CID, R1, None, "Prompt", "Reply")], when=1795000000000)
+    capture(raw, [make_turn(CID, R1, None, "Prompt", "Reply")], when=1795000000000)
     (raw / "catalog.json").write_text(json.dumps({CID: {"updateTime": 1795000000000, "title": long_title}}))
     assert run_backup(cli, raw, output).exit_code == 0
     target, = output.glob("*.md")

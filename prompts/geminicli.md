@@ -1,5 +1,25 @@
 # geminicli
 
+## Prevent name collision, 23 Dec 2026
+
+<!--
+cd ~/code/scripts/
+claude --model opus --effort medium
+-->
+
+See the sync-plutonium logs. There's an error:
+
+[24/24 not ok] ERROR NTFS-compatibility Unsafe Windows name or case collision: '/home/sanand/Documents/gemini/...
+
+Resolve these sensibly and see if you can prevent their recurrance, e.g. with better naming in `geminicli backup`.
+
+---
+
+If a similar change is required in chatcli / claudecli, make the change.
+Clean up unnecessary files, config, code, etc. Commit (including prompts/geminicli.md).
+
+<!-- claude --resume 0c6ea8eb-50eb-4b5e-a0ff-f9a037f72786 -->
+
 ## Initial version, 21 Dec 2026
 
 <!--

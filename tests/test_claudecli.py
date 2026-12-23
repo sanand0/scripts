@@ -109,6 +109,13 @@ def test_dry_run_publish_and_idempotence(cli, tmp_path, monkeypatch):
     assert not target.exists()
 
 
+def test_markdown_path_avoids_names_differing_only_by_case(cli, tmp_path):
+    taken = tmp_path / "AI COE.md"
+    taken.touch()
+    assert cli["markdown_path"](tmp_path, "AI CoE", "id", "org", []).name == "AI CoE (2).md"
+    assert cli["markdown_path"](tmp_path, "AI CoE", "id", "org", [(taken, {}, "")]).name == "AI CoE.md"
+
+
 def test_backup_repairs_markdown_mtime_from_conversation_updated_date(cli, tmp_path):
     raw, output = tmp_path / "raw", tmp_path / "out"
     updated = 1795000000000

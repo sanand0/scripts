@@ -35,7 +35,7 @@ from urllib.request import urlopen
 
 import typer
 
-from conversation_backup_cache import cache_version, cached_file, file_stamp, load_cache
+from conversation_backup_cache import available_markdown, cache_version, cached_file, file_stamp, load_cache
 
 app = typer.Typer(add_completion=False, help=__doc__)
 backup_app = typer.Typer(add_completion=False)
@@ -1189,12 +1189,7 @@ def markdown_stem(title: str, cid: str) -> str:
 
 def markdown_path(folder: Path, title: str, cid: str, matches: list) -> Path:
     base = markdown_stem(title, cid) if title else cid
-    path = folder / f"{base}.md"
-    suffix = 2
-    while os.path.lexists(path) and all(match[0] != path for match in matches):
-        path = folder / f"{base} ({suffix}).md"
-        suffix += 1
-    return path
+    return available_markdown(folder, base, [match[0] for match in matches])
 
 
 def read_markdown(path: Path) -> tuple[str, dict, str] | None:

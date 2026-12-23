@@ -15,6 +15,18 @@ def file_stamp(path: Path | os.DirEntry) -> list[int] | None:
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
+def available_markdown(folder: Path, base: str, own: list[Path]) -> Path:
+    """Pick base.md, or base (2).md, ... ignoring case: Windows treats AI COE.md and AI CoE.md as one file."""
+    own_names = {path.name for path in own}
+    names = os.listdir(folder) if folder.is_dir() else []
+    taken = {name.casefold() for name in names if name not in own_names}
+    name, suffix = f"{base}.md", 2
+    while name.casefold() in taken:
+        name = f"{base} ({suffix}).md"
+        suffix += 1
+    return folder / name
+
+
 def cached_file(path: Path | os.DirEntry, previous: dict, current: dict, read):
     stamp = file_stamp(path)
     entry = previous.get(path.name)
