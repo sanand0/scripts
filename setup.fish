@@ -173,6 +173,10 @@ abbr --add less moor
 # Better curl
 abbr --add http 'uvx httpie'
 
+# spf is yazi with better keybindings
+abbr --add y spf
+abbr --add yazi spf
+
 # Better ncdu
 abbr --add ncdu gdu
 
@@ -1165,6 +1169,14 @@ if status is-interactive; and not string match -q 'CYGWIN*' (uname -s)
             end
         end
     end
+end
+
+# Show Plutonium's Taildrive share in GNOME Files. Unmount: `gio mount -u <url>`
+if status is-interactive; and test "$hostname" = graphene
+    set -l url dav://100.100.100.100:8080/root.node@gmail.com/plutonium/anand
+    set -l bookmarks ~/.config/gtk-3.0/bookmarks
+    grep -qF $url $bookmarks; or echo "$url Plutonium" >>$bookmarks
+    gio mount $url </dev/null &>/dev/null & disown
 end
 
 # I store secrets in a .env file. But it's unsafe to source them in every shell. So use direnv

@@ -2,6 +2,22 @@
 
 Prompts for setup.{fish,bash}, setup/*
 
+
+## Taildrive on graphene, 24 Dec 2026
+
+<!--
+cd ~/code/infra/plutonium
+claude --model opus --effort medium
+-->
+
+Plutonium runs taildrive. I'd like that to appear on Graphene in Gnome. How do I do that? Can you test it out and give me a CLI I can run that'll enable it - so I can add it to ~/code/scripts/setup.fish?
+
+---
+
+Update setup.fish with this change.
+
+<!-- claude --resume 623e9155-8c75-4a7f-a5af-aeb3153a7005 -->
+
 ## Sync screen recorder, 22 Dec 2026
 
 <!--
