@@ -164,7 +164,7 @@ winget install--id Tailscale.Tailscale
 tailscale set --unattended=true
 tailscale serve --bg --https=443 --set-path=/~/ "$env:USERPROFILE"
 tailscale serve --bg --https=10000 --set-path=/tailrun http://127.0.0.1:8767
-tailscale drive share anand "C:\Users\Anand"
+tailscale drive share anand "C:\Users\Anand"  # needs the TailDrive boot task below to work before login
 
 # This can be slow. Download from https://github.com/PowerShell/Win32-OpenSSH/releases into C:\Program Files\OpenSSH. Run install-sshd.ps1 as Admin PowerShell.
 Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
@@ -359,6 +359,67 @@ No restart is required when updating tasks - they are run as sub-processes. Only
 Stop any manually launched runner, then run `Start-ScheduledTask -TaskName Tailrun`.
 Check `Get-ScheduledTaskInfo -TaskName Tailrun`, `tailscale serve status`, and <https://plutonium.tail87dc61.ts.net:10000/tailrun/> from another tailnet device.
 S4U runs without a password or admin privileges. Point direct Tailrun clients at `https://plutonium.tail87dc61.ts.net:10000/tailrun/run`. Keep port 443 for the launcher and the direct `/~/` file mount.
+
+## TailDrive
+
+Plutonium's home folder is available over WebDAV from any device allowed by the tailnet policy (e.g. Twig on my phone), starting at boot, without a login.
+
+`tailscale drive share` alone isn't enough. On Windows, the Tailscale service relies on its tray app to read files, and the tray app starts only at login. After a reboot, the share is listed but opening it returns HTTP 500 (found 24 Dec 2026). The `TailDrive` task runs the same file server at boot. In **Admin PowerShell**:
+
+```powershell
+tailscale drive share anand "C:\Users\Anand"
+New-Item -ItemType Directory -Force C:\Apps\taildrive | Out-Null
+@'
+# Serve TailDrive before anyone logs in to Windows.
+# Why: on Windows, tailscaled relies on the tray app (tailscale-ipn.exe) to read files as the user.
+# The tray app only starts at login, so after a reboot every share returns HTTP 500 until then.
+# This runs the same file server as a boot task and tells tailscaled where it is.
+$bin = 'C:\Program Files\Tailscale'
+$log = "$env:LOCALAPPDATA\taildrive.log"
+# Keep in step with `tailscale drive list`
+$shares = 'anand "C:\Users\Anand"'
+
+function Log($text) { Add-Content -LiteralPath $log "$(Get-Date -Format s) $text" }
+
+while ($true) {
+  $info = New-Object Diagnostics.ProcessStartInfo "$bin\tailscaled.exe", "serve-taildrive $shares"
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  $info.RedirectStandardOutput = $true
+  $server = [Diagnostics.Process]::Start($info)
+  $address = $server.StandardOutput.ReadLine()  # Includes an access token. Never log it.
+  Log "file server started, pid $($server.Id)"
+
+  $registered = ''
+  while ($address -and -not $server.HasExited) {
+    # Register again if tailscaled restarts (forgets us) or the tray app starts/stops (replaces us, then leaves a dead address)
+    $state = (Get-Process tailscaled, tailscale-ipn -ErrorAction SilentlyContinue |
+      Where-Object Id -ne $server.Id | Sort-Object Id | ForEach-Object Id) -join ','
+    if ($state -ne $registered) {
+      & "$bin\tailscale.exe" debug localapi PUT /localapi/v0/drive/fileserver-address $address 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0) { $registered = $state; Log 'registered with tailscaled' }
+      else { Log "registration failed, exit $LASTEXITCODE; retrying" }
+    }
+    Start-Sleep -Seconds 15
+  }
+  if (-not $server.HasExited) { $server.Kill() }
+  Log 'file server stopped; restarting'
+  Start-Sleep -Seconds 15
+}
+'@ | Set-Content C:\Apps\taildrive\taildrive.ps1 -Encoding ascii
+
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Apps\taildrive\taildrive.ps1"' -WorkingDirectory 'C:\Apps\taildrive'
+$trigger = New-ScheduledTaskTrigger -AtStartup
+$trigger.Delay = 'PT45S'
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$principal = New-ScheduledTaskPrincipal -UserId 'PLUTONIUM\Anand' -LogonType S4U -RunLevel Limited   # S4U: runs without a login or password
+Register-ScheduledTask -TaskName TailDrive -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force
+Start-ScheduledTask -TaskName TailDrive
+```
+
+- Check: `Get-Content $env:LOCALAPPDATA\taildrive.log -Tail 5` should end with `registered with tailscaled`.
+- Add or rename a share: run `tailscale drive share`, update `$shares` in `taildrive.ps1`, then reboot.
+- Remove: `Unregister-ScheduledTask -TaskName TailDrive`, then reboot. Stopping the task leaves its file server running.
 
 ## Local models
 
