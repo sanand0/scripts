@@ -280,6 +280,18 @@ def test_run_bash_command_records_nonzero_timeout_and_cwd(tmp_path) -> None:
     assert timeout_result["error"]
 
 
+def test_run_bash_command_runs_long_commands_unchanged(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(mcpserver.tempfile, "tempdir", str(tmp_path))
+    # Longer than the 8 KB and 32 KB limits on Windows, with backslashes that Git Bash's argument parsing drops
+    text = "\n".join(rf"line {i} é \\ \\\\ '\"'" for i in range(5000))
+
+    output, result = mcpserver.run_bash_command(f"cat <<'EOF'\n{text}\nEOF\necho END", timeout_ms=10_000)
+
+    assert result["ok"] is True
+    assert output == f"{text}\nEND\n"
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_run_bash_command_does_not_leak_mcpserver_uv_environment(monkeypatch) -> None:
     server_bin = str(Path(sys.executable).parent)
     monkeypatch.setenv("MCPSERVER_KEY", KEY)

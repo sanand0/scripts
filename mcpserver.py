@@ -1129,14 +1129,20 @@ def run_bash_command(
         "stderr_bytes": 0,
     }
     stdout = stderr = ""
-    process = None
+    process = script = None
+    arguments = ["-c", commands]
     try:
         if not commands.strip():
             raise ValueError("commands must not be empty")
         if timeout_ms <= 0:
             raise ValueError("timeout_ms must be greater than zero")
+        if IS_WINDOWS:
+            # Git Bash silently cuts arguments at 8 KB and halves double backslashes. A file arrives intact
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", suffix=".sh", delete=False) as script:
+                script.write(commands)
+            arguments = [Path(script.name).as_posix()]
         process = subprocess.Popen(
-            [BASH, "-c", commands],
+            [BASH, *arguments],
             stdin=subprocess.DEVNULL if IS_WINDOWS else None,  # A scheduled task has no usable stdin
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1187,6 +1193,9 @@ def run_bash_command(
     finally:
         if hasattr(process, "job"):
             ctypes.windll.kernel32.CloseHandle(process.job)
+        if script:
+            with suppress(OSError):
+                os.unlink(script.name)
     if result["timed_out"]:
         result["status"] = "timeout"
     elif result["error"] is not None:
@@ -2333,7 +2342,7 @@ def _save_file(file: ChatGPTUpload, destination: str, overwrite: bool = False) -
     },
 )
 async def save_file(file: ChatGPTUpload, destination: str, overwrite: bool = False, purpose: str | None = None) -> dict[str, Any]:
-    """Stream a ChatGPT-uploaded file to an allowed writable local path. Add a one-line purpose when useful."""
+    """Save a file the user attached in ChatGPT. Only ChatGPT can fill in `file`: never make it up, or put a local path or data in it. Add a one-line purpose when useful."""
     result = await asyncio.to_thread(_save_file, file, destination, overwrite)
     log_event("save_file", result=result, purpose=purpose)
     return result
