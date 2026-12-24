@@ -2,8 +2,7 @@
 
 Prompts for setup.{fish,bash}, setup/*
 
-
-## Taildrive on graphene, 24 Dec 2026
+## Taildrive and phone files on graphene, 24 Dec 2026
 
 <!--
 cd ~/code/infra/plutonium
@@ -15,6 +14,20 @@ Plutonium runs taildrive. I'd like that to appear on Graphene in Gnome. How do I
 ---
 
 Update setup.fish with this change.
+
+---
+
+Similarly, I have Tailscale set up on my phone and phonesync connects with it via WiFi. Termux is also running and `ssh termux-phone` works.
+What's the cleanest, most robust way to add a bookmark that shows the files on my phone?
+
+---
+
+In case I prefer avoiding Termux (hypothetically), what's the next best alternative given my setup? I mean, if termux is not running for some reason?
+What's more efficient for GNOME?
+
+---
+
+Update setup.fish with the bookmark.
 
 <!-- claude --resume 623e9155-8c75-4a7f-a5af-aeb3153a7005 -->
 
