@@ -825,13 +825,13 @@ def test_script_looks_up_audio_by_stem_in_default_input_dir(tmp_path: Path) -> N
 
     script_text = source_script.read_text(encoding="utf-8")
     script_text = script_text.replace(
-        'Path("/home/sanand/Documents/calls")', f'Path({str(input_dir)!r})', 1
+        'Path.home() / "Documents/calls"', f'Path({str(input_dir)!r})', 1
     )
     script_text = script_text.replace(
-        'Path("/home/sanand/Dropbox/notes/transcripts")', f'Path({str(output_dir)!r})', 1
+        'Path.home() / "Dropbox/notes/transcripts"', f'Path({str(output_dir)!r})', 1
     )
     script_text = script_text.replace(
-        'Path("/home/sanand/code/blog/pages/prompts/transcribe-call-recording.md")',
+        'Path.home() / "code/blog/pages/prompts/transcribe-call-recording.md"',
         f'Path({str(missing_prompt_file)!r})',
         1,
     )
@@ -884,7 +884,7 @@ def test_script_list_changes_reports_actions_without_probing_or_writing(tmp_path
 
     script_text = source_script.read_text(encoding="utf-8")
     script_text = script_text.replace(
-        'Path("/home/sanand/Documents/calls")', f'Path({str(input_dir)!r})', 1
+        'Path.home() / "Documents/calls"', f'Path({str(input_dir)!r})', 1
     )
     script_path.write_text(script_text, encoding="utf-8")
 

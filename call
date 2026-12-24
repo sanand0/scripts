@@ -49,9 +49,9 @@ except ModuleNotFoundError:
 
     obs = None
 
-DEFAULT_INPUT_DIR = Path("/home/sanand/Documents/calls")
-DEFAULT_OUTPUT_DIR = Path("/home/sanand/Dropbox/notes/transcripts")
-DEFAULT_PROMPT_FILE = Path("/home/sanand/code/blog/pages/prompts/transcribe-call-recording.md")
+DEFAULT_INPUT_DIR = Path.home() / "Documents/calls"
+DEFAULT_OUTPUT_DIR = Path.home() / "Dropbox/notes/transcripts"
+DEFAULT_PROMPT_FILE = Path.home() / "code/blog/pages/prompts/transcribe-call-recording.md"
 # Name spellings stay in private notes, not this public repo. Edit that file, not this script.
 DEFAULT_SPELLINGS_FILE = Path.home() / "Dropbox/notes/spellings.md"
 DEFAULT_SYSTEM_PROMPT = "Transcribe"
