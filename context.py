@@ -86,6 +86,9 @@ class SourceConfig:
         self.whatsapp = self.data / "whatsapp"
         self.chatgpt = home / "Documents/chatgpt"
         self.claude = home / "Documents/claude"
+        self.gemini = home / "Documents/gemini"
+        self.innovation_team = home / "code/innovation-team"
+        self.aibuilders = home / "code/aibuilders"
         self.mail_index = home / "Documents/Mail/mail-index.sqlite"
         self.log_path = home / ".cache/sanand-scripts/context/query-log.jsonl"
         self.assets = (
@@ -144,6 +147,8 @@ def normalize_timestamp(value: Any) -> str:
         return ""
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         return text
+    if re.fullmatch(r"\d{1,2} [A-Z][a-z]{2} \d{4}", text):
+        return dt.datetime.strptime(text, "%d %b %Y").date().isoformat()
     try:
         parsed = dt.datetime.fromisoformat(text)
     except ValueError:
@@ -866,6 +871,68 @@ def index_phone(connection: sqlite3.Connection, config: SourceConfig,
     return {source: "; ".join(messages) for source, messages in warnings.items()}
 
 
+def index_team_sites(connection: sqlite3.Connection, config: SourceConfig, source_paths: dict[str, list[Path]]) -> None:
+    """Index the Innovation Team's demos and meeting items, and the AI Builders notes, from their repos."""
+    shown: dict[str, str] = {}  # demo -> latest meeting that showed it
+    for path in sorted((config.innovation_team / "meetings").glob("*.yaml")):
+        text = path.read_text(encoding="utf-8")
+        meeting = yaml.safe_load(text)
+        date, display = timestamp_from_name(path.name), display_path(path, config.home)
+        items = meeting.get("items") or []
+        lines = [number for number, line in enumerate(text.splitlines(), 1) if line.startswith("  - ")]
+        add_item(connection, source="innovation_team", native_id=path.stem, timestamp=date, title=meeting["headline"],
+                 body=meeting.get("summary", ""), summary="Innovation Team meeting", locator=f"{display}#L1")
+        for number, item in enumerate(items):
+            if demo := item.get("demo"):
+                shown[demo] = max(date, shown.get(demo, ""))
+            add_item(
+                connection, source="innovation_team", native_id=f"{path.stem}@{item.get('at', number)}", timestamp=date,
+                title=item["title"], body="\n".join(filter(None, [item.get("text"), item.get("next")])),
+                summary=f"Innovation Team meeting item at {item.get('at', '?')}. Demo: {demo or 'none'}",
+                author=" / ".join(listify(item.get("who"))),
+                # Nested lists also start with a dash, so point to a line only when the two counts agree.
+                locator=f"{display}#L{lines[number] if len(lines) == len(items) else 1}", extra=compact_json(item),
+            )
+        source_paths["innovation_team"].append(path)
+    for source, folder, people, dated, summary in (
+        ("innovation_team", config.innovation_team / "demos", "people", "clip", "tagline"),
+        ("aibuilders", config.aibuilders / "notes", "contributors", "updated", ""),
+    ):
+        for path in sorted(folder.glob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            metadata, body = parse_frontmatter(text)
+            lead = re.search(r"## In 30 seconds\s+(.+)", body)
+            add_item(
+                connection, source=source, native_id=f"{folder.name}/{path.stem}",
+                timestamp=shown.get(path.stem) or str(metadata.get(dated) or "")[:10],
+                title=metadata["title"], body=text, author=" / ".join(listify(metadata.get(people))),
+                summary=" ".join(filter(None, [metadata.get(summary) or (lead[1] if lead else ""), str(metadata.get("url") or "")])),
+                locator=f"{display_path(path, config.home)}#L1",
+            )
+            source_paths[source].append(path)
+
+
+def index_weekly(connection: sqlite3.Connection, config: SourceConfig, paths: list[Path]) -> None:
+    """Index the weekly packs' own rows: commits, coding-agent prompts, talk notes, TILs and daily deeds."""
+    # The packs' ledger.jsonl and swipe rows repeat sources that are indexed directly.
+    # Codex's approval checks and scripted agents send one prompt many times: keep the first of each opening.
+    seen: set[str] = set()
+    for path in sorted((config.data / "weekly").glob("????-??-??/artifacts.jsonl")):
+        for line, row in json_lines(path):
+            kind = row["src"]
+            title = f"{kind}: {' '.join(row['text'].split())[:120]}"
+            if kind == "swipe" or title in seen:
+                continue
+            seen.add(title)
+            add_item(
+                connection, source="weekly", native_id=f"{row['ref']}#{line}", timestamp=normalize_timestamp(row["time"]),
+                title=title, body=row["text"],
+                summary=" ".join(filter(None, [kind, row.get("ctx", ""), row["ref"]])),
+                role="user" if kind.endswith("-session") else "", locator=f"{display_path(path, config.home)}#L{line}",
+            )
+        paths.append(path)
+
+
 def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at: str) -> None:
     source_paths: dict[str, list[Path]] = defaultdict(list)
     transcript_ids: dict[str, int] = {}
@@ -1057,11 +1124,12 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
                 )
             source_paths["whatsapp"].append(path)
 
-    for source, directory in (("chatgpt", config.chatgpt), ("claude", config.claude)):
+    for source, directory in (("chatgpt", config.chatgpt), ("claude", config.claude), ("gemini", config.gemini)):
         if not directory.is_dir():
             continue
         paths = sorted(directory.glob("*.md"))
-        witnesses = chat_witnesses(source, directory, config.data / "anand-chrome-tools", paths)
+        # Gemini's raw captures have another format, so they can't confirm headings inside a message.
+        witnesses = None if source == "gemini" else chat_witnesses(source, directory, config.data / "anand-chrome-tools", paths)
         for path in paths:
             location = display_path(path, config.home)
             for turn in chat_turns(path, witnesses):
@@ -1120,10 +1188,12 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
                      author=row["author"], locator=f"{display_path(path, config.home)}#L{line}",
                      extra=compact_json({"status": status, "url": row["url"], "feed": row["feed"],
                                          "observed_at": row["observed_at"], "action_at": row["action_at"]}))
+    index_team_sites(connection, config, source_paths)
+    index_weekly(connection, config, source_paths["weekly"])
     swipe_warning = index_swipe(connection, config, source_paths["swipe"])
     phone_warnings = index_phone(connection, config, source_paths, alias_entities)
     collapse_archive_copies(connection, config)
-    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "drive", "asset_registry", "swipe", "feedly") + tuple(sorted(set(PHONE_SOURCES.values()) | {"phone_music"}))
+    all_sources = ("transcript", "about", "mail", "calendar", "gchat", "whatsapp", "chatgpt", "claude", "gemini", "drive", "asset_registry", "innovation_team", "aibuilders", "weekly", "swipe", "feedly") + tuple(sorted(set(PHONE_SOURCES.values()) | {"phone_music"}))
     for source in all_sources:
         paths = source_paths[source]
         row = connection.execute(
@@ -1132,7 +1202,7 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
         warning = swipe_warning if source == "swipe" else phone_warnings.get(source, "")
         if not paths and not warning:
             warning = "source missing or no production input found"
-        elif not row[0] and source in {"chatgpt", "claude"}:
+        elif not row[0] and source in {"chatgpt", "claude", "gemini"}:
             warning = f"no chat turns found in {len(paths)} Markdown files"
         connection.execute(
             "INSERT INTO source_status VALUES(?,?,?,?,?,?)",
@@ -1585,7 +1655,7 @@ def style_results(database: Path, query: str, *, limit: int = 20, config: Source
 
 
 def assets_results(database: Path, query: str, *, limit: int = 20, config: SourceConfig | None = None, log_path: Path | None = None) -> list[dict[str, Any]]:
-    return search_database(database, query, sources=["asset_registry"], limit=limit, config=config, log_path=log_path, mode="assets")
+    return search_database(database, query, sources=["asset_registry", "innovation_team", "aibuilders"], limit=limit, config=config, log_path=log_path, mode="assets")
 
 
 def status_database(database: Path, config: SourceConfig | None = None, *, identities: bool = False) -> dict[str, Any]:

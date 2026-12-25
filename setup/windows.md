@@ -49,11 +49,15 @@ $folders = [ordered]@{
 foreach ($root in @($env:USERPROFILE, 'C:\cygwin\home\Anand')) {   # Windows home: PowerShell, Python, Desktop Commander. Cygwin home: bash
   foreach ($name in $folders.Keys) {
     $link = Join-Path $root $name
-    if ((Test-Path $folders[$name]) -and -not (Test-Path $link)) { New-Item -ItemType Junction -Path $link -Target $folders[$name] }
+    if (-not (Test-Path $folders[$name])) { continue }
+    if (-not (Test-Path $link)) { New-Item -ItemType Junction -Path $link -Target $folders[$name] }
+    elseif ((Get-Item -Force $link).Attributes -notmatch 'ReparsePoint') { Write-Warning "$link is a real folder, not a link" }   # a script wrote to it before it was linked. LinkType misses links made by Cygwin's ln -s
   }
 }
 C:\cygwin\bin\bash.exe -lc '[ -e /c ] || ln -s /cygdrive/c /c'   # lets Cygwin scripts write /c/... for C:\...
 ```
+
+If it warns about a real folder, check that `C:\<name>` already has everything in it, rename it (e.g. `Rename-Item $HOME\r2 r2.old`), and rerun. Both homes need the link, because Cygwin bash can inherit `HOME=C:\Users\Anand` from the program that starts it. On 25 Dec 2026, `C:\Users\Anand\r2` was a real folder from 3 Dec, so `~/r2` missed `C:\r2`.
 
 ## Personal data
 

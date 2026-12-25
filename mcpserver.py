@@ -203,9 +203,19 @@ MOUNTED_PATHS = [
     ("~/Documents/data/linkedin-invites.json", "LinkedIn invites"),
     ("~/Documents/chatgpt/", "ChatGPT chat dumps"),
     ("~/Documents/claude/", "Claude chat dumps"),
+    ("~/Documents/gemini/", "Gemini chat dumps"),
+    (
+        "~/Documents/data/weekly/*/",
+        "one folder per week, named by its Sunday: calls, mail, chats (ledger.jsonl); commits, agent prompts, TILs (artifacts.jsonl)",
+    ),
     ("~/code/talks/README.md", "talk transcripts, slides"),
     ("~/code/datastories/config.json", "data stories"),
-    ("~/code/llmdemos/config.json", "innovation team demos"),
+    (
+        "~/code/innovation-team/",
+        "Innovation Team demos and meetings since Oct 2026; start with ~/r2/private/innovation-team/llms.txt",
+    ),
+    ("~/code/aibuilders/notes/", "ideas from the AI Builders calls"),
+    ("~/code/llmdemos/config.json", "older innovation team demos, up to Nov 2026"),
     ("~/code/llmevals/README.md", "LLM evals"),
     (
         "~/code/blog/description.md",

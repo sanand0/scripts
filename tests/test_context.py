@@ -920,3 +920,75 @@ def test_phone_sources_are_searchable_and_keep_observation_semantics(tmp_path):
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("select count(*) from items where source='phone_calls'").fetchone()[0] == 0
         assert "hash" in conn.execute("select warning from source_status where source='phone_calls'").fetchone()[0].lower()
+
+
+def test_gemini_team_sites_and_weekly_packs(tmp_path):
+    home = tmp_path / "home"
+    write(home / "Documents/gemini/note.md", """# Gemini note
+
+- Link: https://gemini.google.com/app/abc123
+- Created: 2026-12-24T05:23:29.461000Z
+
+## User
+
+Quartz question
+
+## Assistant
+
+Quartz answer
+""")
+    write(home / "code/innovation-team/meetings/2026-12-16-team-1.yaml", """headline: Quartz day
+summary: Two demos.
+items:
+  - at: "0:37"
+    demo: quartz-builder
+    who: [Alice, Bob]
+    title: Build it in quartz
+    text: Alice built a model.
+  - at: "6:44"
+    who: [Bob]
+    title: Why is one person faster?
+    text: Compare recordings.
+""")
+    write(home / "code/innovation-team/demos/quartz-builder.md", """---
+title: Quartz Builder
+tagline: Describe it, and AI builds it.
+people: [Alice]
+url: https://example.com/quartz
+clip: 2026-11-01-team-1@1:00
+---
+## Limits
+
+- It does not know weight.
+""")
+    write(home / "code/aibuilders/notes/voice.md", """---
+title: Run voice surveys
+updated: '2026-11-27'
+contributors: [bob-example]
+---
+
+## In 30 seconds
+
+Bob phoned a clinic.
+""")
+    jsonl(home / "Documents/data/weekly/2026-12-13/artifacts.jsonl", [
+        {"ref": "codex:1", "src": "codex-session", "time": "2026-12-14T02:00:00Z", "ctx": "/repo", "text": "Fix the quartz script"},
+        {"ref": "~/code/til/til.md:1-1", "src": "til", "time": "3 Dec 2026", "text": "Learnt about quartz"},
+        {"ref": "codex:2", "src": "codex-session", "time": "2026-12-14T03:00:00Z", "ctx": "/repo", "text": "Fix the  quartz script"},
+        {"ref": "swipe:1", "src": "swipe", "time": "2026-12-14T02:00:00Z", "text": "Already indexed"},
+    ])
+    config, db = context.SourceConfig.for_home(home), home / "context.sqlite"
+    counts = context.rebuild_database(db, config)["counts"]
+    assert {key: counts[key] for key in ("gemini", "innovation_team", "aibuilders", "weekly")} == {
+        "gemini": 2, "innovation_team": 4, "aibuilders": 1, "weekly": 2,
+    }
+    found = {row["native_id"]: row for row in rows(db, "SELECT native_id,timestamp,author,summary,locator,role FROM items")}
+    assert found["abc123:1"]["role"] == "user" and found["abc123:1"]["timestamp"].startswith("2026-12-24T05:23")
+    assert found["2026-12-16-team-1@6:44"]["locator"] == "~/code/innovation-team/meetings/2026-12-16-team-1.yaml#L9"
+    demo = found["demos/quartz-builder"]
+    assert (demo["timestamp"], demo["author"]) == ("2026-12-16", "Alice")  # the latest meeting beats the clip
+    assert demo["summary"].endswith("https://example.com/quartz")
+    assert (found["notes/voice"]["timestamp"], found["notes/voice"]["summary"]) == ("2026-11-27", "Bob phoned a clinic.")
+    assert found["~/code/til/til.md:1-1#2"]["timestamp"] == "2026-12-03"
+    hits = context.assets_results(db, "quartz builder", config=config, log_path=home / "log.jsonl")
+    assert {hit["native_id"] for hit in hits[:2]} == {"demos/quartz-builder", "2026-12-16-team-1@0:37"}  # the demo and its showing
