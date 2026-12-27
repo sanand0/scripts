@@ -1650,14 +1650,14 @@ function numeric(value, fallback, min, max, flag) { const result = value === und
 function canonicalOperation(positionals) {
   const args = [...positionals]; const syncing = args[0] === 'sync'; if (syncing) args.shift();
   let operation = args.shift() ?? '';
-  if (operation === 'search') { operation = args.shift(); if (!['people', 'posts', 'companies'].includes(operation)) throw new Failure('INVALID_INPUT', 'Use search people|posts|companies QUERY'); }
+  if (operation === 'search') { operation = args.shift(); if (!['people', 'posts', 'companies'].includes(operation)) throw new Failure('INVALID_INPUT', 'Use search people|posts|companies QUERY; run linkedin search --help'); }
   else if (['cache', 'import'].includes(operation)) operation += ' ' + (args.shift() ?? '');
   if (operation === 'cache search') operation = 'find';
   return { operation, args, syncing };
 }
 export function parse(argv) {
   let parsed;
-  try { parsed = parseArgs({ args: argv, allowPositionals: true, options: Object.fromEntries(Object.entries(optionTypes).map(([key, type]) => [key, { type }])) }); }
+  try { parsed = parseArgs({ args: argv, allowPositionals: true, options: Object.fromEntries(Object.entries(optionTypes).map(([key, type]) => [key, { type, ...(key === 'help' ? { short: 'h' } : {}) }])) }); }
   catch (error) { throw new Failure('INVALID_INPUT', error.message + '; run --help'); }
   let { values, positionals } = parsed;
   if (values.params) {
@@ -1670,10 +1670,11 @@ export function parse(argv) {
       else if (values[key] === undefined) values[key] = value;
     }
   }
+  if (!positionals.length && !values.describe) values.help = true;
+  if (values.help) return { values, helpTopic: helpTopic(positionals) }; // before validation: partial commands may ask for help
   const parsedOperation = canonicalOperation(positionals);
   const descriptor = operations[parsedOperation.operation] ?? extras[parsedOperation.operation];
-  if (!positionals.length && !values.describe) values.help = true;
-  if (!values.help && !values.describe && (!descriptor || (parsedOperation.operation === 'activity' ? !parsedOperation.args.length : parsedOperation.args.length !== descriptor.args.length))) throw new Failure('INVALID_INPUT', 'Invalid command or arguments; run --help or --describe');
+  if (!values.describe && (!descriptor || (parsedOperation.operation === 'activity' ? !parsedOperation.args.length : parsedOperation.args.length !== descriptor.args.length))) throw new Failure('INVALID_INPUT', descriptor ? `Invalid arguments; run linkedin ${parsedOperation.operation} --help` : `Invalid command; run linkedin ${helpGroups[positionals[0]] ? positionals[0] + ' ' : ''}--help`);
   if (parsedOperation.operation === 'activity' && (values.kind ?? 'posts') !== 'posts' && parsedOperation.args.length > 1) throw new Failure('INVALID_INPUT','Multiple actors support --kind posts; comments/reactions require one profile');
   const archiveExport=parsedOperation.operation==='export'&&values.schema==='backup',isBackup=parsedOperation.operation==='backup';
   const limit = numeric(values.limit, archiveExport?0:isBackup?100:parsedOperation.syncing?100:20, isBackup||archiveExport?0:1,10000,'--limit');
@@ -1943,7 +1944,7 @@ export function render(result, format = 'markdown', fields, context = {}) {
 async function runCommand(argv, { clientFactory = options => new Client(options), log = message => console.error(message) } = {}) {
   const options = parse(argv), { operation, args, values, limit, pageSize, maxPages, sections, maxAge } = options;
   if (values.describe) return { result: schema, options };
-  if (values.help || !operation) return { result: schema, options };
+  if (values.help) return { result: schema, options };
   if (['profile','backup'].includes(operation)){const target=profileTarget(args[0]);args[0]=target.identifier??'name:'+target.query;}
   if (operation === 'activity') args.forEach(activityTarget);
   if (['post', 'analytics', 'comments', 'reposts'].includes(operation) && !options.batchAnalytics) args[0] = activityUrn(args[0]);
@@ -2082,7 +2083,152 @@ export function presentMarkdown(output,{stream=process.stdout,env=process.env}={
   if(viewer.status&&viewer.status!==0)throw new Failure('PAGER_FAILED',`Markdown viewer exited with status ${viewer.status}`);
 }
 
-export function helpText(){return `LinkedIn CLI — live reads, automatic caching and offline search
+// ---- help ----
+/** Notes shared by the full help and each command's help. */
+const helpNotes = {
+  profile: `  Use me, a profile URL/URN/identifier, or a quoted name: linkedin profile "First Last"
+  Names select the first accessible result in your personalized people search; the selection is shown.
+  Bare single words remain identifiers; use name:Anand to search a single-word name.
+  Applies to profile and backup. Offline/resume reuses saved account-scoped resolutions.`,
+  activity: `  linkedin activity sanand0 ramar --limit 20
+  linkedin activity openai
+  linkedin activity https://www.linkedin.com/company/openai/home
+  linkedin activity showcase:claude
+  Showcase URLs also work; bare claude remains the member profile under the profile-first rule.
+  Bare usernames try profiles, then exact company slugs, then people name search. Profiles win ambiguity.
+  URLs/URNs are explicit. Native member/company lists use latest order; returned posts are sorted by publication.
+  Companies and multiple actors support posts only. Comments/reactions require a single profile.`,
+  people: `${Object.entries(schema.search_filters).map(([key,description])=>'  --'+key+': '+description).join('\n')}
+  linkedin search people engineer --location "Chennai,Singapore" --organization Tata --degree 2
+  All matching suggestions returned by LinkedIn are included, including aliases; this is a bounded suggestion list.
+  Numeric IDs/URNs still work. --refresh updates name resolutions; offline/resume requires a saved lookup.`,
+  analytics: `  linkedin analytics POST --refresh
+  linkedin sync analytics me --since 7d --limit 20 --max-pages 5 [--resume]
+  Metrics: likes (=all reactions), comments, reposts, impressions, saves, sends and accessible discovery metrics.
+  Since is inclusive; until exclusive. mo=30 days, y=365 days. Date selection may use activity-ID times.`,
+};
+const optionHelp = {
+  limit: ['N', 'Maximum records (default 20; 100 with sync)'],
+  'page-size': ['N', 'Records per request, 1..50 (default 10)'],
+  'max-pages': ['N', 'Page limit (default 2). Raise it with --limit: pages x page size caps the results'],
+  resume: ['', 'Continue from the saved position of the same earlier query'],
+  refresh: ['', 'Read live even if a recent cached copy exists'],
+  offline: ['', 'Use only the local cache; never open the browser'],
+  'max-age': ['SECONDS', 'Reuse cached results up to this old (default 300)'],
+  'dry-run': ['', 'Preview without browser access or changes'],
+  timeout: ['SECONDS', 'Browser timeout (default 30)'],
+  cdp: ['URL', 'Browser debugging address (default $LINKEDIN_CDP or http://localhost:9222)'],
+  format: ['FORMAT', 'markdown|md (default), json, ndjson|jsonl, text'],
+  fields: ['a,b.c', 'Keep only these record fields'],
+  output: ['PATH', 'Write to a file'],
+  account: ['ID', 'Require/select this LinkedIn account (username or URN)'],
+  db: ['PATH', 'Cache database (see linkedin paths)'],
+};
+const sinceSaved = ['DATE', 'Only records observed since an ISO date or 7d, 2w, 3mo, 1y'];
+const recordKind = ['KIND', kinds.join('|')];
+/** Command-specific help. args: positional descriptions; options: beyond those implied by the operation registry. */
+const commandHelp = {
+  whoami: { examples: ['linkedin whoami', 'linkedin whoami --format json | jaq -r .data.username'] },
+  profile: { args: { PROFILE: 'me, username, profile URL/URN, or a quoted "First Last"' },
+    options: { sections: ['LIST', 'Add any of experience,education,skills (comma-separated)'], 'max-age': ['SECONDS', 'Reuse cached results up to this old (default 86400)'] }, notes: 'profile',
+    examples: ['linkedin profile me', 'linkedin profile "First Last" --sections experience,education', 'linkedin profile sanand0 --refresh --format json | jaq .data'] },
+  people: { syntax: 'linkedin search people QUERY', args: { QUERY: 'Keywords; quote multiple words' },
+    options: { location: ['LIST', 'Partial location names ("Chennai,Singapore") or geo IDs'], organization: ['LIST', 'Partial current employer names ("IBM,Tata") or company IDs'], 'past-organization': ['LIST', 'Same, for previous employers'], degree: ['LIST', '1,2,3 (3 = third degree and beyond)'] }, notes: '  Comma-separated values are ORed; different filters are ANDed.\n' + helpNotes.people,
+    examples: ['linkedin search people engineer --location Chennai --organization Tata --degree 2', 'linkedin search people "data scientist" --past-organization IBM --limit 50 --max-pages 5', 'linkedin search people founder --location Singapore --format ndjson --fields name,headline,url'] },
+  posts: { syntax: 'linkedin search posts QUERY', args: { QUERY: 'Keywords; quote multiple words' },
+    examples: ['linkedin search posts "AI agents"', 'linkedin search posts "AI agents" --limit 50 --max-pages 5', 'linkedin search posts duckdb --format json | jaq -r ".data[].url"'] },
+  companies: { syntax: 'linkedin search companies QUERY', args: { QUERY: 'Keywords; quote multiple words' },
+    examples: ['linkedin search companies "data visualization"', 'linkedin search companies Tata --format ndjson --fields name,url'] },
+  activity: { args: { ACTOR: 'me, username, company, URL/URN, showcase:SLUG or a quoted "First Last"; repeat for several' },
+    options: { kind: ['KIND', 'posts (default), comments or reactions'] }, notes: 'activity',
+    examples: ['linkedin activity "First Last" --refresh', 'linkedin activity me --kind comments', 'linkedin activity sanand0 ramar --limit 20', 'linkedin activity https://www.linkedin.com/company/openai/home', 'linkedin activity showcase:claude', 'linkedin sync activity sanand0 --limit 100 --max-pages 10'] },
+  post: { args: { POST: 'Post URL, activity URN or numeric ID' },
+    examples: ['linkedin post https://www.linkedin.com/feed/update/urn:li:activity:ID', 'linkedin post urn:li:activity:ID --format json | jaq -r .data.text'] },
+  connections: { examples: ['linkedin connections', 'linkedin connections --refresh --limit 100 --max-pages 10', 'linkedin connections --format ndjson --fields name,headline,connectedAt,url'] },
+  invitations: { notes: '  Received invitations only. Read only: accept or ignore them on LinkedIn.',
+    examples: ['linkedin invitations', 'linkedin invitations --refresh --limit 100 --max-pages 10', 'linkedin invitations --format json | jaq -r ".data[] | [.name, .headline, .url] | @tsv"', 'linkedin find founder --kind invitation    # search saved invitations'] },
+  feed: { notes: '  Live reads always start from the top of the feed, so --resume is not supported.',
+    examples: ['linkedin feed', 'linkedin feed --refresh --limit 50 --max-pages 5', 'linkedin feed --offline --format json | jaq -r ".data[].url"'] },
+  scheduled: { options: { limit: optionHelp.limit }, notes: '  Shows exact scheduled times (local timezone) and full post text. Read only.\n  Refreshing replaces the cached list.',
+    examples: ['linkedin scheduled --refresh', 'linkedin scheduled --output scheduled.md', 'linkedin scheduled --format ndjson --fields scheduledAt,text'] },
+  analytics: { args: { 'POST-OR-ME': 'Own post URL, activity URN or numeric ID; me for a batch of your recent posts' },
+    options: Object.fromEntries([['since', ['DATE', 'With me: posts from this ISO date or 7d, 2w, 3mo, 1y']], ['until', ['DATE', 'With me: posts before this date']], ...['limit', 'page-size', 'max-pages', 'resume'].map(key => [key, [optionHelp[key][0], 'With me: ' + optionHelp[key][1].replace(/^./, letter => letter.toLowerCase())]])]), notes: 'analytics',
+    examples: ['linkedin analytics me --since 7d', 'linkedin sync analytics me --since 30d --limit 50 --max-pages 10', 'linkedin analytics urn:li:activity:ID --refresh', 'linkedin analytics urn:li:activity:ID --format json | jaq .data.analytics'] },
+  paths: { options: { archive: ['PATH', 'Show paths for this backup archive (--file is an alias)'] }, notes: '  Includes the script, backup/lock, SQLite/WAL/SHM, environment variables and tests.',
+    examples: ['linkedin paths', 'linkedin paths --format json | jaq -r .data.cacheDatabase'] },
+  find: { args: { QUERY: 'Words that must all appear; quote multiple words' },
+    options: { kind: recordKind, prefix: ['', 'Match word beginnings (agent finds agents, agentic)'], since: sinceSaved, limit: optionHelp.limit },
+    examples: ['linkedin find agents --kind post', 'linkedin find "data journal" --prefix --since 30d', 'linkedin find founder --kind invitation --format json | jaq -r ".data[].url"'] },
+  export: { options: { kind: recordKind, since: sinceSaved, limit: ['N', 'Maximum records (default 20; unlimited with --schema backup)'], schema: ['backup', 'Emit raw backup JSONL (post/comment rows only; not with --fields)'] },
+    notes: '  With --schema backup, --output merges into an existing archive instead of overwriting it.',
+    examples: ['linkedin export --kind profile --limit 1000 --format ndjson --output profiles.jsonl', 'linkedin export --schema backup --output archive.jsonl'] },
+  comments: { args: { POST: 'Post URL, activity URN or numeric ID' }, options: { limit: optionHelp.limit }, notes: '  Reads the cache only. Run linkedin backup me first to save comments.',
+    examples: ['linkedin comments urn:li:activity:ID --limit 100', 'linkedin comments urn:li:activity:ID --format json | jaq -r ".data[].text"'] },
+  reposts: { args: { POST: 'Post URL, activity URN or numeric ID' }, options: { limit: optionHelp.limit }, notes: '  Reads the cache only. Run linkedin backup me --analytics first to save reposts.',
+    examples: ['linkedin reposts urn:li:activity:ID --limit 100'] },
+  backup: { args: { PROFILE: 'me, username, profile URL/URN, or a quoted "First Last"' },
+    options: { limit: ['N', 'Maximum posts (default 100; 0 = no limit)'], analytics: ['', 'Back up detailed analytics of your own saved posts instead'], since: ['DATE', 'With --analytics: posts from this ISO date or 7d, 2w, 3mo, 1y'], until: ['DATE', 'With --analytics: posts before this date'],
+      archive: ['PATH', 'JSONL to update (default ~/Documents/data/linkedin-posts.jsonl; --file is an alias)'], 'no-comments': ['', 'Skip comment expansion'],
+      'max-scrolls': ['N', 'Scroll limit (default 240; --max-pages is an alias)'], 'max-comment-rounds': ['N', 'Comment expansion rounds per post (default 30)'], 'settle-ms': ['N', 'Milliseconds to wait after each scroll/click (default 800)'],
+      timeout: ['SECONDS', 'Browser timeout (default 180)'], output: ['PATH', 'Write the run report to a file (not the archive)'] },
+    notes: '  Updates the JSONL archive and cache atomically. Rerun to retry incomplete work.\n  --analytics covers posts already saved, so run a plain backup first.\n  Names select the first result in your personalized people search; the selection is shown.',
+    examples: ['linkedin backup me --limit 100', 'linkedin backup me --analytics --since 7d --limit 0', 'linkedin backup me --no-comments --dry-run', 'linkedin export --schema backup --output archive.jsonl    # raw JSONL from the cache'] },
+  'cache status': { examples: ['linkedin cache status', 'linkedin cache status --format json | jaq .data.counts'] },
+  'cache get': { args: { ID: 'Record ID (e.g. urn:li:activity:ID) or canonical URL' }, examples: ['linkedin cache get https://www.linkedin.com/in/sanand0/', 'linkedin cache get urn:li:activity:ID --format json | jaq .data'] },
+  'cache list': { options: { kind: recordKind, since: sinceSaved, limit: optionHelp.limit }, examples: ['linkedin cache list --kind post --since 7d', 'linkedin cache list --kind company --limit 100 --format ndjson --fields name,url'] },
+  'import archive': { args: { PATH: 'Posts .jsonl, or a .json array of invitations' }, examples: ['linkedin import archive ~/Documents/data/linkedin-posts.jsonl'] },
+  'import history': { args: { PATH: 'Browsing-history SQLite file (opened read-only)' },
+    options: { since: ['DATE', 'Only visits since an ISO date or 7d, 2w, 3mo, 1y'], limit: ['N', 'Maximum visits to read (default 10000)'] }, examples: ['linkedin import history history.sqlite --since 30d'] },
+};
+const helpGroups = {
+  search: { description: 'Search LinkedIn by keywords', commands: ['people', 'posts', 'companies'] },
+  cache: { description: 'Inspect the local cache without a browser', commands: ['cache status', 'cache get', 'cache list'] },
+  import: { description: 'Load existing data into the local cache', commands: ['import archive', 'import history'] },
+  sync: { description: 'Always read live and save to the cache; the default --limit is 100', commands: Object.keys(operations),
+    examples: ['linkedin sync activity sanand0 --limit 100 --max-pages 10', 'linkedin sync analytics me --since 7d', 'linkedin sync connections --max-pages 10 --resume'] },
+};
+const commandSyntax = name => commandHelp[name].syntax ?? ['linkedin', name, ...schema.commands[name].args.map(arg => arg.toUpperCase())].join(' ');
+/** Map positionals to a help topic: '' (full help), a group such as search, or a command. Extra arguments are ignored. */
+function helpTopic(positionals) {
+  const [first = '', second] = positionals;
+  if (first === 'sync' && operations[second === 'search' ? positionals[2] : second]) return helpTopic(positionals.slice(1));
+  if (first === 'search' && helpGroups.search.commands.includes(second)) return second;
+  if (first === 'cache' && second === 'search') return 'find';
+  if (commandHelp[first + ' ' + second]) return first + ' ' + second;
+  if (!first || helpGroups[first] || commandHelp[first]) return first;
+  throw new Failure('INVALID_INPUT', `Unknown command: ${first}; run linkedin --help`);
+}
+function topicHelp(topic) {
+  const rows = entries => { const width = Math.max(...entries.map(([key]) => key.length)); return entries.map(([key, text]) => `  ${key.padEnd(width)}  ${text}`).join('\n'); };
+  const group = helpGroups[topic];
+  if (group) return `linkedin ${topic} — ${group.description}
+
+Commands:
+${rows(group.commands.map(name => [topic === 'sync' ? commandSyntax(name).replace('linkedin', 'linkedin sync') : commandSyntax(name), schema.commands[name].description]))}
+
+Examples:
+${(group.examples ?? group.commands.map(name => commandHelp[name].examples[0])).map(example => '  ' + example).join('\n')}
+
+Run linkedin ${topic} COMMAND --help for options and more examples.
+`;
+  const { args = {}, options = {}, notes, examples } = commandHelp[topic], operation = operations[topic], syntax = commandSyntax(topic);
+  const live = operation || topic === 'backup';
+  const specific = [...Object.keys(options), ...(operation?.paged ? ['limit', 'page-size', 'max-pages', ...(operation.resumable === false ? [] : ['resume'])] : []),
+    ...(!operation ? [] : topic === 'whoami' ? ['offline'] : ['refresh', 'offline', 'max-age']), ...(live || topic.startsWith('import ') ? ['dry-run'] : [])];
+  const common = ['format', 'fields', 'output', ...(topic === 'paths' ? [] : ['account']), 'db', ...(live ? ['cdp', 'timeout'] : [])].filter(key => !specific.includes(key));
+  const optionRows = keys => rows([...new Set(keys)].map(key => { const [value, text] = options[key] ?? optionHelp[key]; return [`--${key} ${value}`.trim(), text]; }));
+  // Shared notes also carry examples and flags for the full help; here those have their own blocks.
+  const ownNotes = (helpNotes[notes] ?? notes ?? '').split('\n').filter(line => !/^  (linkedin |--[a-z-]+:)/.test(line)).join('\n');
+  return [`${syntax.replace(/ [A-Z].*/, '')} — ${schema.commands[topic].description}`,
+    `Usage:\n  ${syntax} [OPTIONS]`,
+    Object.keys(args).length && 'Arguments:\n' + rows(Object.entries(args)),
+    'Examples:\n' + examples.map(example => '  ' + example).join('\n'),
+    specific.length && 'Options:\n' + optionRows(specific),
+    'Common options:\n' + optionRows(common),
+    ownNotes && 'Notes:\n' + ownNotes,
+  ].filter(Boolean).join('\n\n') + '\n';
+}
+export function helpText(topic=''){return topic?topicHelp(topic):`LinkedIn CLI — live reads, automatic caching and offline search
 
 ${schema.usage.join('\n')}
 
@@ -2094,32 +2240,16 @@ Options: --db PATH --offline --refresh --limit N --page-size N --max-pages N
          --params JSON --since DATE_OR_PERIOD --until DATE_OR_PERIOD
 
 Profile targets:
-  Use me, a profile URL/URN/identifier, or a quoted name: linkedin activity "First Last"
-  Names select the first accessible result in your personalized people search; the selection is shown.
-  Bare single words remain identifiers; use name:Anand to search a single-word name.
-  Applies to profile and backup. Offline/resume reuses saved account-scoped resolutions.
+${helpNotes.profile}
 
 Activity targets:
-  linkedin activity sanand0 ramar --limit 20
-  linkedin activity openai
-  linkedin activity https://www.linkedin.com/company/openai/home
-  linkedin activity showcase:claude
-  Showcase URLs also work; bare claude remains the member profile under the profile-first rule.
-  Bare usernames try profiles, then exact company slugs, then people name search. Profiles win ambiguity.
-  URLs/URNs are explicit. Native member/company lists use latest order; returned posts are sorted by publication.
-  Companies and multiple actors support posts only. Comments/reactions require a single profile.
+${helpNotes.activity}
 
 People search filters (OR within a filter; AND across filters):
-${Object.entries(schema.search_filters).map(([key,description])=>'  --'+key+': '+description).join('\n')}
-  linkedin search people engineer --location "Chennai,Singapore" --organization Tata --degree 2
-  All matching suggestions returned by LinkedIn are included, including aliases; this is a bounded suggestion list.
-  Numeric IDs/URNs still work. --refresh updates name resolutions; offline/resume requires a saved lookup.
+${helpNotes.people}
 
 Own post analytics:
-  linkedin analytics POST --refresh
-  linkedin sync analytics me --since 7d --limit 20 --max-pages 5 [--resume]
-  Metrics: likes (=all reactions), comments, reposts, impressions, saves, sends and accessible discovery metrics.
-  Since is inclusive; until exclusive. mo=30 days, y=365 days. Date selection may use activity-ID times.
+${helpNotes.analytics}
 
 Scheduled posts and local paths:
   linkedin scheduled [--refresh|--offline]   # exact scheduled times (local timezone) and full post text
@@ -2146,6 +2276,7 @@ Examples:
   linkedin profile "First Last" --format md
   linkedin find agents --offline --format json | jaq .data
   linkedin scheduled --output scheduled.md
+Use linkedin COMMAND --help for command-specific syntax, options and examples (e.g. linkedin invitations --help).
 Use --describe for the full machine-readable interface.
 `;}
 
@@ -2153,7 +2284,7 @@ async function main() {
   try {
     const { result, options } = await run(process.argv.slice(2));
     if (options.values.help && !options.values.describe) {
-      process.stdout.write(helpText());
+      process.stdout.write(helpText(options.helpTopic));
       return;
     }
     const output = options.values.describe ? JSON.stringify(result, null, 2) + '\n' : options.archiveExport&&!options.values['dry-run']?result.data.map(row=>JSON.stringify(row)).join('\n')+(result.data.length?'\n':''):render(result, options.format, options.values.fields, options);

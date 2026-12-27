@@ -224,6 +224,25 @@ test('empty help, numeric JSON params, field validation and symlink entry point 
   assert.equal(child.status,0);assert.equal(JSON.parse(child.stdout).name,'linkedin');
 });
 
+test('every command and group has its own help whose examples and options parse', async () => {
+  const {schema,helpText}=await import('../linkedin'),help=(...argv)=>helpText(parse([...argv,'--help']).helpTopic);
+  for(const name of Object.keys(schema.commands)){
+    const text=help(...name.split(' '));assert.match(text,new RegExp(`^linkedin (search )?${name} — `));assert.doesNotMatch(text,/undefined|\[object/);
+    for(const [,flag] of text.matchAll(/^  --([a-z-]+)/gm))assert.ok(flag in schema.options,`${name} --${flag}`);
+    const examples=text.match(/Examples:\n((?:  .*\n)+)/)[1].trim().split('\n');
+    for(const example of examples){
+      const argv=example.replace(/ +(?:\||#) .*/,'').trim().match(/"[^"]*"|\S+/g).slice(1).map(word=>word.replaceAll('"',''));
+      assert.doesNotThrow(()=>parse(argv),example);
+    }
+  }
+  for(const group of ['search','cache','import','sync'])assert.ok(help(group).startsWith(`linkedin ${group} — `));
+  assert.equal(help('search','people'),help('people'));assert.equal(help('sync','activity'),help('activity'));
+  assert.match(help('invitations'),/linkedin invitations \[OPTIONS\]/);assert.doesNotMatch(help('invitations'),/backup|profile|--location/);
+  assert.doesNotMatch(help('feed'),/^  --resume/m);assert.equal(helpText(parse(['invitations','-h']).helpTopic),help('invitations'));
+  assert.equal(help('activity','a','b','--kind','comments'),help('activity'));
+  assert.throws(()=>help('bogus'),/Unknown command: bogus/);assert.throws(()=>parse(['post']),/linkedin post --help/);
+});
+
 test('an archived post and its analytics can be read offline without an exact query checkpoint', async () => {
   const f=fixture();
   try {

@@ -1,5 +1,22 @@
 # linkedin
 
+## Improve subcommand help, 27 Dec 2026
+
+<!--
+cd ~/code/scripts/prompts
+claude --model opus --effort medium
+-->
+
+Modify `linkedin` to provide subcommand help. For example, `linkedin invitations --help` should provide help specific to the invitations sub-command, with the sub-command specific syntax, most useful examples, etc.
+
+---
+
+Clean up unnecessary files, config, code, etc. Commit (including prompts/linkedin.md) and push.
+
+<!-- claude --resume fee5ccf6-e014-4ddd-87eb-bd1919aa4d96 -->
+
+## Improve invitations formatting, 17 Dec 2026
+
 <!--
 cd ~/code/scripts
 claude --model opus --effort medium
