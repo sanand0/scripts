@@ -29,7 +29,7 @@ SONGS = [
 SOURCE = {"groundingMetadata": {"groundingChunks": [{"web": {"title": "wiki", "uri": "https://example.test/a"}}],
                                 "webSearchQueries": ["q1", "q2"]}}
 SCRIPT_USAGE = {"promptTokenCount": 1000, "candidatesTokenCount": 200}  # $0.0008 on 3.5-flash-lite
-VOICE_USAGE = {"promptTokenCount": 100, "candidatesTokenCount": 25}  # $0.0006 on 3.1-flash-tts
+VOICE_USAGE = {"promptTokenCount": 100, "candidatesTokenCount": 25}  # $0.00055 on 3.8-flash-tts
 
 
 @pytest.fixture
@@ -247,11 +247,11 @@ def test_cost_counts_only_calls_made_this_run(music: Path, tmp_path: Path, monke
     assert music_intro.DEFAULT_MODEL == "gemini-4-hydrogen" and music_intro.DEFAULT_MODEL in music_intro.PRICES
     calls: list = []
     monkeypatch.setattr(music_intro, "gemini", fake_gemini(calls))
-    args = {"music_dir": music, "model": "gemini-3.5-flash-lite", "tts_model": "gemini-3.1-flash-tts-preview",
+    args = {"music_dir": music, "model": "gemini-3.5-flash-lite", "tts_model": "gemini-3.8-flash-tts",
                 "voice": "Sulafat", "cache_dir": tmp_path / "cache", "dry_run": False, "text_only": False, "bitrate": "16k"}
     first = music_intro.make_intro("oru paadhi", **args)["cost"]
-    assert first["script_usd"] == pytest.approx(0.0008) and first["voice_usd"] == pytest.approx(0.0006)
-    assert first["usd"] == pytest.approx(0.0014) and first["searches"] == 2 and first["unpriced"] == []
+    assert first["script_usd"] == pytest.approx(0.0008) and first["voice_usd"] == pytest.approx(0.00055)
+    assert first["usd"] == pytest.approx(0.00135) and first["searches"] == 2 and first["unpriced"] == []
     second = music_intro.make_intro("oru paadhi", **args)["cost"]  # New script, same text, so cached voice
     assert second["usd"] == pytest.approx(0.0008) and second["voice_usd"] == 0
     assert "0.08c (script 0.08c, voice 0.00c)" in music_intro.describe_cost(second)

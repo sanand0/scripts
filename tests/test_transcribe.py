@@ -85,7 +85,7 @@ def test_multiple_paths_default_prompt_model_and_same_directory(tmp_path, monkey
         ("upload", files[1]), ("chat", module.DEFAULT_MODEL, "Transcribe"), ("message", files[1]),
     ]
     assert module.DEFAULT_MODEL == "gemini-3.8-flash"
-    assert "model=gemini-3.8-flash\tthinking=low\tcost_est_usd=$0.001125" in result.output
+    assert "model=gemini-3.8-flash\tthinking=low\tcost_est_usd=$0.002250" in result.output
 
 
 def test_skip_existing_without_api_call(tmp_path, monkeypatch):
@@ -144,7 +144,7 @@ def test_empty_low_retry_medium_transcribes_and_bills_both(tmp_path, monkeypatch
     assert result.exit_code == 0, result.output
     assert audio.with_suffix(".md").read_text() == "Speech recovered at medium thinking\n"
     assert result.output.count("RETRY") == 1
-    assert "thinking=low+medium\tcost_est_usd=$0.001875" in result.output
+    assert "thinking=low+medium\tcost_est_usd=$0.003750" in result.output
     assert len([x for x in calls if x[0] == "upload"]) == 1
     assert len([x for x in calls if x[0] == "chat"]) == 2
 
@@ -159,7 +159,7 @@ def test_low_and_medium_empty_retry_high_success(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert audio.with_suffix(".md").read_text() == "Recovered with high thinking\n"
     assert result.output.count("RETRY") == 2
-    assert "thinking=low+medium+high\tcost_est_usd=$0.002625" in result.output
+    assert "thinking=low+medium+high\tcost_est_usd=$0.005250" in result.output
     assert len([x for x in calls if x[0] == "chat"]) == 3
 
 
@@ -174,22 +174,15 @@ def test_three_empty_responses_keep_existing_transcript_and_report_cost(tmp_path
     assert result.exit_code == 1
     assert output.read_text() == "keep previous\n"
     assert "block_reason=OTHER" in result.output
-    assert "cost_est_usd=$0.002250" in result.output
+    assert "cost_est_usd=$0.004500" in result.output
 
 
 def test_estimate_cost_accounts_for_cached_and_thinking_tokens():
     module = load_script()
     usage = SimpleNamespace(prompt_token_count=1200, cached_content_token_count=200, total_token_count=1700)
-    expected = (1000 * 0.75 + 200 * 0.075 + 500 * 3.75) / 1_000_000
+    expected = (1000 * 1.50 + 200 * 0.15 + 500 * 7.50) / 1_000_000
     assert module.estimate_cost(usage, "gemini-3.8-flash") == expected
     assert module.estimate_cost(usage, "unknown-model") is None
-    legacy = SimpleNamespace(
-        prompt_token_count=1200, total_token_count=1700, cached_content_token_count=200,
-        prompt_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=1100), SimpleNamespace(modality="TEXT", token_count=100)],
-        cache_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=200)],
-    )
-    legacy_expected = (900 * 1.0 + 100 * 0.5 + 200 * 0.1 + 500 * 3.0) / 1_000_000
-    assert module.estimate_cost(legacy, "gemini-3-flash-preview") == legacy_expected
 
 
 def test_failed_transcript_does_not_stop_following_files(tmp_path, monkeypatch):

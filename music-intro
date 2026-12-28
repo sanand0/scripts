@@ -53,20 +53,22 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 
 PROMPT_VERSION = 11
 # Search is the model's choice. gemini-4-hydrogen gives the deepest editorial search (88% non-YouTube sources
-# on our 6-song benchmark) and the cleanest, most idiomatic spoken Tamil. Pass --model gemini-3.8-flash for a
-# faster/cheaper runner-up (~0.9c/script) or --model gemini-3.5-flash-lite for ultra-cheap runs (~0.06c).
+# on our 6-song benchmark) and the cleanest, most idiomatic spoken Tamil. --model gemini-3.8-flash is a
+# faster runner-up at the same token price from 1 Jan 2027; gemini-3.5-flash-lite is ultra-cheap (~0.06c/script).
 DEFAULT_MODEL = "gemini-4-hydrogen"
 SEARCH_ATTEMPTS = 3
 TTS_SAFETY_ATTEMPTS = 2
 THINKING = {"thinkingConfig": {"thinkingLevel": "medium"}}
-# USD per 1M tokens (input, output) on the paid tier, from aistudio.google.com/docs/pricing on 22 Dec 2026.
+# USD per 1M tokens (input, output) on the paid tier, from aistudio.google.com/docs/pricing on 27 Dec 2026.
+# gemini-3.8-* are the prices from 1 Jan 2027; they cost half this until then.
 # Output includes thinking tokens; TTS output is audio (~25 tokens a second).
 PRICES = {
     "gemini-4-hydrogen": (1.50, 7.50),
-    "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-helium": (1.50, 7.50),
+    "gemini-3.8-flash": (1.50, 7.50),
     "gemini-3.5-flash": (1.50, 9.00),
     "gemini-3.5-flash-lite": (0.30, 2.50),
-    "gemini-3.1-flash-tts-preview": (1.00, 20.00),
+    "gemini-3.8-flash-tts": (1.00, 18.00),
 }
 FREE_SEARCHES = 5000  # A month, shared by Gemini 3+ models, then SEARCH_PRICE per search query
 SEARCH_PRICE = 14 / 1000
@@ -81,7 +83,7 @@ WORDS_PER_SECOND = 2.2  # Measured on the brisk TTS style: 70 words = 33.6 s, 57
 # fixed lengths are rough: expect long targets to come out short.
 WORD_STRETCH = 1.5
 INTRO_DIR = "Intro"
-DEFAULT_TTS_MODEL = "gemini-3.1-flash-tts-preview"
+DEFAULT_TTS_MODEL = "gemini-3.8-flash-tts"
 DEFAULT_MUSIC_DIR = Path("~/Music").expanduser()
 DEFAULT_CACHE_DIR = Path("~/.cache/sanand-scripts/music-intro").expanduser()
 API = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -90,8 +92,10 @@ INTRO_RE = re.compile(r"\.Intro (\d+)\.mp3$", re.IGNORECASE)
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 # Grounding sources come as Google redirect links that may expire; resolve them to the pages themselves.
 REDIRECT_HOST = "vertexaisearch.cloud.google.com"
-# gemini-3.1/2.5 TTS treat this lead-in as direction and don't speak it. 3.8 reads it aloud.
-TTS_STYLE = "Say warmly and briskly, at a lively pace, like a Tamil FM radio host introducing the next song: "
+# Sent as speechMetadata: Gemini 3.8 TTS reads aloud any direction in the text itself. Without "fast" it's
+# ~10% slower; without "don't sing" it may sing quoted lyrics.
+TTS_STYLE = ("Warm and lively, at a fast, brisk pace, like a Tamil FM radio host introducing the next song. "
+             "Speak every word; don't sing")
 
 SYSTEM_PROMPT = """You are a sharp, warm Tamil film-and-music storyteller introducing a song to a friend right before pressing play{duration} — like a 30-second insider podcast, not a cheesy FM radio host.
 
@@ -261,9 +265,10 @@ def build_script_payload(tags: dict[str, str], voice: str, seconds: int | str = 
 
 def build_tts_payload(text: str, voice: str) -> dict[str, Any]:
     return {
-        "contents": [{"role": "user", "parts": [{"text": TTS_STYLE + text}]}],
+        "contents": [{"role": "user", "parts": [{"text": text, "speechMetadata": {"style": TTS_STYLE}}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
+            "responseFormat": {"audio": {"mimeType": "AUDIO_L16", "sampleRate": 24000}},
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
         },
     }

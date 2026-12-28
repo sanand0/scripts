@@ -198,7 +198,7 @@ Here are the setup details for my laptops.
 - [opencodelog.jq](opencodelog.jq) converts OpenCode session logs to Markdown (from `opencode export sessionID`) but I rarely use it since I don't use OpenCode much.
 - [codextools.py](codextools.py) lists tools used by Codex
 - [codexerrors.py](codexerrors.py) lists tool errors by Codex
-- [music-intro](music-intro) makes an RJ-style Tamil intro for a song in `~/Music`, saved as `~/Music/Intro/Film.Song.Intro N.mp3` with script in lyrics. Cost: ~1c/song. `--text-only` prints the script (very cheap).
+- [music-intro](music-intro) makes an RJ-style Tamil intro for a song in `~/Music`, saved as `~/Music/Intro/Film.Song.Intro N.mp3` with script in lyrics. Cost: ~9c/song, mostly the script research. `--text-only` prints the script without voicing or saving it.
 - [podcast.py](podcast.py) renders speaker-labeled Markdown into a compact MP3 or Opus podcast with Gemini TTS, cached per segment for cheap resumes. Examples: `podcast.py notes.md --dry-run`, `podcast.py notes.md --output episode.mp3`, `podcast.py notes.md --parallel 8`.
 
 ## jq scripts

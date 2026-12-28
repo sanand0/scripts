@@ -43,7 +43,7 @@ import yaml
 from dotenv import load_dotenv
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-DEFAULT_MODEL = "gemini-2.5-flash-preview-tts"
+DEFAULT_MODEL = "gemini-3.8-flash-lite-tts"
 DEFAULT_CACHE_DIR = Path("~/.cache/sanand-scripts/podcast").expanduser()
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 VOICE_NAMES = [
@@ -187,25 +187,13 @@ def assign_voices(segments: list[Segment], configured: dict[str, Any]) -> dict[s
     return voice_map
 
 
-def build_tts_prompt(segment: Segment) -> str:
-    """Build a compact Gemini prompt for one segment."""
-    return "\n".join(
-        [
-            "Synthesize speech for the following podcast segment.",
-            "Do not read these instructions aloud.",
-            "Only speak the transcript under TRANSCRIPT.",
-            "TRANSCRIPT",
-            segment.text.strip(),
-        ]
-    )
-
-
 def build_gemini_payload(segment: Segment, voice: str) -> dict[str, Any]:
-    """Build one Gemini TTS request payload."""
+    """Build one Gemini TTS request payload. Gemini 3.8 TTS speaks all the text, so send no instructions."""
     return {
-        "contents": [{"role": "user", "parts": [{"text": build_tts_prompt(segment)}]}],
+        "contents": [{"role": "user", "parts": [{"text": segment.text.strip()}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
+            "responseFormat": {"audio": {"mimeType": "AUDIO_L16", "sampleRate": 24000}},
             "speechConfig": {
                 "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}},
             },
@@ -258,7 +246,7 @@ def cache_key(segment: Segment, voice: str, model: str) -> str:
         "model": model,
         "voice": voice,
         "text": segment.text,
-        "prompt_version": 1,
+        "prompt_version": 2,
         "cache_audio": "flac",
         "pcm": {"format": "s16le", "rate": 24000, "channels": 1},
     }

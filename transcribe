@@ -28,8 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sanand_observability as obs
 
 DEFAULT_MODEL = "gemini-3.8-flash"
-# Gemini API standard paid-tier USD per million tokens, as of October 2026.
-RATES = {"gemini-3.8-flash": (0.75, 3.75, 0.075)}  # input, output incl. thinking, cached input
+# Gemini API standard paid-tier USD per million tokens, from 1 January 2027 (half this until then).
+RATES = {"gemini-3.8-flash": (1.50, 7.50, 0.15)}  # input, output incl. thinking, cached input
 app = typer.Typer(add_completion=False, help=__doc__)
 
 
@@ -59,20 +59,6 @@ def estimate_cost(usage, model: str) -> float | None:
     if model in RATES:
         input_rate, output_rate, cached_rate = RATES[model]
         return ((prompt - cached) * input_rate + cached * cached_rate + (total - prompt) * output_rate) / 1_000_000
-    if model == "gemini-3-flash-preview":
-        # Legacy Flash charges audio and text input at different rates.
-        def audio_tokens(details):
-            return sum((item.token_count or 0) for item in (details or [])
-                       if str(getattr(item.modality, "name", item.modality)).upper().endswith("AUDIO"))
-
-        details = getattr(usage, "prompt_tokens_details", None)
-        if not details:
-            return None  # Do not guess the audio share of mixed input.
-        audio = audio_tokens(details)
-        cached_audio = audio_tokens(getattr(usage, "cache_tokens_details", None))
-        return ((audio - cached_audio) * 1.00 + (prompt - audio - cached + cached_audio) * 0.50
-                + cached_audio * 0.10 + (cached - cached_audio) * 0.05
-                + (total - prompt) * 3.00) / 1_000_000
     return None
 
 

@@ -18,7 +18,7 @@ ffmpeg -hide_banner -v error \
   -y "$AUDIO"
 
 CMD="$*"
-LLM_ARGS=(-a "$AUDIO" -m gemini-3.7-flash)
+LLM_ARGS=(-a "$AUDIO" -m gemini-3.8-flash)
 # Read system prompt from ./ask.md
 if [[ -f ./ask.md ]]; then
   LLM_ARGS+=(-s "$(< ./ask.md)")
