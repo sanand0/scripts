@@ -56,6 +56,8 @@ DEFAULT_PROMPT_FILE = Path.home() / "code/blog/pages/prompts/transcribe-call-rec
 DEFAULT_SPELLINGS_FILE = Path.home() / "Dropbox/notes/spellings.md"
 DEFAULT_SYSTEM_PROMPT = "Transcribe"
 DEFAULT_MODEL = "gemini-3.8-flash"
+# Transcribes audio that the default model's filter blocks, but uses ~20% more audio tokens.
+BLOCKED_MODEL = "gemini-4-hydrogen"
 DEFAULT_CHUNK_MINUTES = 30.0
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "sanand-scripts" / "transcribe_calls"
 CHUNK_OVERLAP_SECONDS = 1.0
@@ -132,6 +134,8 @@ class InvalidTranscriptWarning:
 
 class IncompleteTranscriptError(RuntimeError):
     """An incomplete note was saved and can be patched in place."""
+
+    blocked = False  # Gemini's filter rejected a section; the same model will likely reject it again.
 
 
 @dataclass(frozen=True)
@@ -727,14 +731,14 @@ def parse_google_pricing(payload: object, source: str) -> dict[str, dict[str, ob
         history = model_entry.get("price_history")
         if not isinstance(model_id, str) or not isinstance(history, list) or not history:
             continue
-        latest = history[0]
+        today = datetime.now(UTC).date().isoformat()
+        latest = next((price for price in history if isinstance(price, dict)
+            and (price.get("from_date") or "") <= today < (price.get("to_date") or "9999")), history[0])
         if isinstance(latest, dict):
-            # llm-prices omits audio modality rates. Audited 2026-10-01:
-            # https://ai.google.dev/gemini-api/docs/pricing#gemini-3-flash-preview
-            if normalize_model_id(model_id) == normalize_model_id(DEFAULT_MODEL):
-                latest = {"input_audio": 1.0, "input_cached_audio": 0.10, **latest}
-                if latest.get("input_cached") is None:
-                    latest["input_cached"] = 0.05
+            # llm-prices omits audio rates. These models charge audio at the text rate. Audited 2026-12-27:
+            # https://ai.google.dev/gemini-api/docs/pricing
+            if normalize_model_id(model_id) in map(normalize_model_id, (DEFAULT_MODEL, BLOCKED_MODEL)):
+                latest = {"input_audio": latest.get("input"), "input_cached_audio": latest.get("input_cached"), **latest}
             pricing[normalize_model_id(model_id)] = latest
     if not pricing:
         raise RuntimeError(f"Google pricing data from {source} did not contain usable models.")
@@ -1154,8 +1158,8 @@ def response_error(transcript: str, reasons: list[str] | tuple[str, ...], prompt
         "MALFORMED_RESPONSE": "Gemini could not produce a valid response. If it persists, retry later or choose --model.",
     }.get(code, "Check the provider feedback. Retry later if the cause is temporary.")
     if code == "SAFETY" or (not transcript and "BlockedReason" in str(prompt_feedback)):
-        # Blocks on ordinary meetings are intermittent; shorter sections pass more often and lose less.
-        action = "Gemini blocked this section, often intermittently. Retry; if it stays blocked, use shorter sections: --chunk 8 --force."
+        # Some blocks clear on retry; others never do, whatever the prompt or safety settings. Switching model worked on all 4 tested.
+        action = f"Gemini blocked this section. Use another model: --patch --model {BLOCKED_MODEL}."
     if not transcript:
         return (f"Gemini returned empty output (finish_reason={finish}; prompt_feedback={prompt_feedback}). "
             f"{action}")
@@ -1570,7 +1574,9 @@ def process_audio(
         usage=asdict(usage), saved_cost_usd=saved_cost, failed_chunks=failed, pending_chunks=pending_chunks)
     if failed:
         pending = f", pending sections {pending_chunks}" if pending_chunks else ""
-        raise IncompleteTranscriptError(f"Saved incomplete transcript {output_path}; failed/review sections {failed_or_review}{pending}.")
+        error = IncompleteTranscriptError(f"Saved incomplete transcript {output_path}; failed/review sections {failed_or_review}{pending}.")
+        error.blocked = any("Gemini blocked this section" in warning.reason for warning in warnings)
+        raise error
     if patch:
         typer.echo(f"patched section(s) {','.join(str(section) for section in targets)}: {output_path.name}")
     else:
@@ -1713,7 +1719,7 @@ def main(
             else:
                 action = "Save this traceback and the command and report the bug."
                 traceback.print_exc()
-            retry = [str(audio_path), "--out", str(out_dir.absolute()), "--model", model, "--chunk", str(chunk_minutes),
+            retry = [str(audio_path), "--out", str(out_dir.absolute()), "--model", BLOCKED_MODEL if getattr(exc, "blocked", False) else model, "--chunk", str(chunk_minutes),
                 "--system-prompt", str(system_prompt_file.absolute())]
             if patch or isinstance(exc, IncompleteTranscriptError):
                 retry.append("--patch")

@@ -1908,8 +1908,20 @@ def test_invented_video_questions_before_first_turn_are_removed() -> None:
     ([], "block_reason=<BlockedReason.OTHER: 'OTHER'>", True),
     (["FinishReason.STOP"], "None", False),
 ])
-def test_blocked_response_suggests_shorter_sections(reasons, feedback, blocked) -> None:
-    assert ("--chunk 8 --force" in load_module().response_error("", reasons, feedback)) == blocked
+def test_blocked_response_suggests_another_model(reasons, feedback, blocked) -> None:
+    module = load_module()
+    assert (f"--patch --model {module.BLOCKED_MODEL}" in module.response_error("", reasons, feedback)) == blocked
+
+
+def test_google_pricing_uses_rates_in_effect_today_for_text_and_audio() -> None:
+    module = load_module()
+    history = [
+        {"input": 1, "output": 2, "input_cached": 0.1, "from_date": None, "to_date": "2020-01-01"},
+        {"input": 3, "output": 4, "input_cached": 0.3, "from_date": "2020-01-01", "to_date": None},
+    ]
+    price = module.parse_google_pricing({"models": [{"id": module.DEFAULT_MODEL, "price_history": history}]}, "test")
+    entry = price[module.normalize_model_id(module.DEFAULT_MODEL)]
+    assert (entry["input"], entry["input_audio"], entry["input_cached_audio"], entry["output"]) == (3, 3, 0.3, 4)
 
 
 @pytest.mark.parametrize("failure, action", [

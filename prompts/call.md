@@ -1,5 +1,37 @@
 # Transcribe Calls
 
+## Fix repeated error, 27 Dec 2026
+
+<!--
+cd ~/code/scripts/prompts
+claude --model opus --effort medium
+-->
+
+`call '2026-12-19 TDS Workshop.opus'` has repeatedly failed - after retrying, with --force, at different chunk sizes, etc. Check the logs.
+See why this is happening, fix, and see if there's something in the code that would help avoid it in the future.
+FYI: I'd rather fix bugs than add code for edge cases, and it's OK if you suggest leaving this one alone.
+
+Also, look at costs and see if it makes sense to replace Gemini 3.8 Flash with Hydrogen/Helium - especially given the upcoming cost changes.
+
+---
+
+Should we use Hydrogen or Helium? Isn't helium preferred?
+Update transcribe and music-intro, and any other relevant scripts.
+Clean up unnecessary files, config, code, etc. Don't commit yet.
+What other scripts - even in other repos in ~/code/, like ~/code/{blog,sanand0,generative-ai-group,...} - especially active repos - use gemini-3.8-flash or older models that should be upgraded?
+Fix what you’re sure about and list the rest for me to review.
+
+---
+
+I'm OK with you updating scripts/podcast.py, music-intro and tabnotes to upgrade models based on your best judgement.
+Since the models are going to shut down on 30 Jan, we might as well upgrade now.
+I'm OK to ignore the following repos which are effectively archives: tools/{postergen,llmboundingbox}, infra/llmfoundy-models, private-research/gdrive-slides, itchat, bootstrap-llm-provider, asyncllm.
+I'll pgrade aipipe myself if required.
+
+Clean up unnecessary files, config, code, etc. Commit (including prompts/call.md) and push.
+
+<!-- claude --resume a77e1388-a8ce-4488-8301-a6bd4bd66dfb -->
+
 ## Fix encoding error, 23 Dec 2026
 
 <!--
