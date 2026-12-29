@@ -298,6 +298,7 @@ def test_local_transcript_reaches_luna_and_overrides_saved_context(tmp_path, mon
     fragment = tmp_path/'fragments.md'
     fragment.write_text('## Meeting transcript context\n\n```markdown\nIdentify speakers\n```\n')
     monkeypatch.setattr(m, 'FRAGMENTS', fragment)
+    monkeypatch.setenv('TRANSCRIBE_CALLS_SPELLINGS', str(tmp_path/'missing.md'))
     monkeypatch.setattr(m, 'CACHE', tmp_path/'cache')
     attachments = [{'fileId': 'video', 'mimeType': 'video/mp4'}]
     if with_document:
@@ -312,7 +313,7 @@ def test_local_transcript_reaches_luna_and_overrides_saved_context(tmp_path, mon
         requests.append(args)
         if args[0] == 'llm':
             assert args[args.index('-m')+1] == 'gpt-6-luna'
-            assert args[args.index('-s')+1] == 'Identify speakers'
+            assert args[args.index('-s')+1] == f'Identify speakers\n\n{m.CONTEXT_RULES}'
             assert kwargs['input'] == 'Alice: Local speaker turns.'
             return SimpleNamespace(stdout='New local speaker context')
         assert '--prompt' not in args
@@ -386,6 +387,9 @@ def test_context_uses_requested_fragment_model_and_thinking(tmp_path, monkeypatc
     fragment = tmp_path/'fragments.md'
     fragment.write_text('## Other\n\nWrong\n\n## Meeting transcript context\n\n```markdown\nRight instruction\n```\n\n## End\n')
     monkeypatch.setattr(m, 'FRAGMENTS', fragment)
+    spellings = tmp_path/'spellings.md'
+    spellings.write_text('- Wrong -> Right\n')
+    monkeypatch.setenv('TRANSCRIBE_CALLS_SPELLINGS', str(spellings))
     monkeypatch.setattr(m, 'CACHE', tmp_path/'cache')
     requests = []
     def fake_run(args, **kwargs):
@@ -396,10 +400,13 @@ def test_context_uses_requested_fragment_model_and_thinking(tmp_path, monkeypatc
     args, kwargs = requests[0]
     assert args[args.index('-m')+1] == 'gpt-6-luna'
     assert args[args.index('-o')+1:args.index('-o')+3] == ['reasoning_effort', 'high']
-    assert args[args.index('-s')+1] == 'Right instruction'
+    assert args[args.index('-s')+1] == f'Right instruction\n\n{m.CONTEXT_RULES}\n\n- Wrong -> Right'
     assert kwargs['input'] == 'Speaker turns'
     m.context_prompt('Speaker turns', 'me@example.com')
     assert len(requests) == 1
+    spellings.write_text('- Wrong -> Better\n')
+    m.context_prompt('Speaker turns', 'me@example.com')
+    assert len(requests) == 2  # An edited list must not reuse context with old spellings.
 
 
 def test_search_expands_series_and_handles_midnight(tmp_path, monkeypatch):
@@ -876,10 +883,10 @@ def test_recording_ids_find_renamed_note_and_take_precedence_over_document_links
 
 def test_pending_hides_renamed_complete_recording_with_matching_time(tmp_path):
     m = load()
-    row = event('Agentic AI Services PeMa Quadrant Briefing - Straive', '2026-12-08T19:30:00+08:00',
+    row = event('Generic AI Services Demo Quadrant Briefing - Acme', '2026-12-08T19:30:00+08:00',
                 attachments=[{'fileId': 'recording', 'mimeType': 'video/mp4'}])
     row['end'] = {'dateTime': '2026-12-08T20:30:00+08:00'}
-    note = tmp_path/'2026-12-08 AIM Agentic AI Services PeMa Quadrant.md'
+    note = tmp_path/'2026-12-08 New Generic AI Services Demo Quadrant.md'
     stamp = int(datetime.fromisoformat('2026-12-08T20:33:00+08:00').timestamp() * 1e9)
     content = f'---\ntranscription_status: complete\naudio_source: {{mtime_ns: {stamp}}}\n---\n\n## Transcript\n\nSpoken text.\n'
     note.write_text(content)

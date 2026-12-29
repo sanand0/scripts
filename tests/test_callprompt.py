@@ -125,17 +125,17 @@ def test_teams_exports_in_meetcaptions_dir_match_and_ignore_empty_gmeet_stubs(m,
     exports = tmp_path / 'Documents/data/anand-chrome-tools/meetcaptions'
     exports.mkdir(parents=True)
     stub = exports / 'gmeet-abc-defg-hij-2026-12-21-05-00-00.md'
-    stub.write_text('# Ventura stub\n- **Started**: 2026-12-21T05:00:00.000Z\n<!-- meet-recording: x revision 1 -->\n---\n')
+    stub.write_text('# Widget stub\n- **Started**: 2026-12-21T05:00:00.000Z\n<!-- meet-recording: x revision 1 -->\n---\n')
     teams = exports / 'teams-captions-2026-12-21-05-01-55.md'
-    teams.write_text('# Ventura Pranas Appeal\n- **Started**: 2026-12-21T05:01:55.000Z\n'
+    teams.write_text('# Widget Other Review\n- **Started**: 2026-12-21T05:01:55.000Z\n'
                      '- **Last observed**: 2026-12-21T05:08:00.000Z\n- **Ended**: 2026-12-21T05:08:05.000Z\n'
                      '\n## Speaker [0:00]\nHello\n')
     stamp = datetime.fromisoformat('2026-12-21T05:08:05+00:00').timestamp()
     os.utime(teams, (stamp, stamp))
-    audio = tmp_path / '2026-12-21 Kamatchi Ventura Appeal.opus'
+    audio = tmp_path / '2026-12-21 Sample Widget Review.opus'
     audio.touch()
     os.utime(audio, (stamp, stamp))
-    result = CliRunner().invoke(m.app, ['Ventura', '--dry-run'])
+    result = CliRunner().invoke(m.app, ['Widget', '--dry-run'])
     assert result.exit_code == 0, result.output
     assert result.stdout.split('\t')[0] == 'pending'
     assert result.stdout.split('\t')[2] == str(teams)

@@ -1,5 +1,22 @@
 # callprompt
 
+## Fix mis-spellings, 27 Dec 2026
+
+<!--
+cd ~/code/scripts/prompts
+claude --model opus --effort medium
+-->
+
+Update `callprompt` to use ~/Dropbox/notes/spellings.md similar to how `call` uses it - making sure it generates the right spellings.
+Reuse code where possible - unless it's not worth it.
+
+---
+
+Avoid mentioning private information (company / person name) in the code (e.g. tests).
+Clean up unnecessary files, config, code, etc. Commit (including prompts/callprompt.md) and push.
+
+<!-- claude --resume 620ad594-cf99-4090-9de7-a8959b33b952 -->
+
 ## Match Teams captions in meetcaptions folder, 21 Dec 2026
 
 Search `~/Documents/data/anand-chrome-tools/meetcaptions/` for `teams*.md` alongside `gmeet*.md`, and treat files as incomplete stubs only when they contain `<!-- meet-recording:` without `Last observed`.

@@ -62,6 +62,8 @@ spec.loader.exec_module(call)
 app = typer.Typer(add_completion=False, help=__doc__)
 CACHE = Path.home() / '.cache/sanand-scripts/meetcall'
 FRAGMENTS = Path.home() / 'code/blog/pages/prompts/fragments.md'
+# Without these, Luna sometimes keeps a listed mis-spelling, or names the Claude notetaker as the leader instead of "You".
+CONTEXT_RULES = 'The speaker "You" is Anand. Always apply any spelling corrections listed below, including to speaker names.'
 
 
 def log(message: str) -> None:
@@ -471,7 +473,7 @@ def context_prompt(original: str, account: str) -> str:
     fragment = re.search(r'(?ms)^## Meeting transcript context\s*\n(.*?)(?=^## |\Z)', FRAGMENTS.read_text())
     if not fragment:
         raise ValueError(f'Meeting transcript context section missing in {FRAGMENTS}')
-    instruction = call.extract_system_prompt(fragment[1])
+    instruction = call.append_spellings(f'{call.extract_system_prompt(fragment[1])}\n\n{CONTEXT_RULES}')
     digest = hashlib.sha256((instruction + original + 'gpt-6-luna/high').encode()).hexdigest()
     cached = CACHE/account/f'{digest}.txt'
     if cached.exists():

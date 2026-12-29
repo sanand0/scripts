@@ -510,7 +510,7 @@ def test_trim_transcript_to_chunk_duration_removes_model_continuation() -> None:
     module = load_module()
     transcript = (
         "**Anand**: [24:13] This is the real end of the chunk.\n\n"
-        "**Shuku**: [25:12] Should I also do that peer feedback exercise?\n\n"
+        "**Ivan**: [25:12] Should I also do that peer feedback exercise?\n\n"
         "**Anand**: [25:15] Yes, absolutely."
     )
 
@@ -558,36 +558,36 @@ def test_resolve_audio_path_picks_most_recent_on_ambiguous_match(tmp_path: Path)
     module = load_module()
     input_dir = tmp_path / "calls"
     input_dir.mkdir()
-    (input_dir / "2026-01-01 Ankor Call.opus").write_bytes(b"audio")
-    (input_dir / "2026-06-01 Ankor Followup.opus").write_bytes(b"audio")
+    (input_dir / "2026-01-01 Acme Call.opus").write_bytes(b"audio")
+    (input_dir / "2026-06-01 Acme Followup.opus").write_bytes(b"audio")
 
-    resolved = module.resolve_audio_path("Ankor", input_dir)
+    resolved = module.resolve_audio_path("Acme", input_dir)
 
-    assert resolved == input_dir / "2026-06-01 Ankor Followup.opus"
+    assert resolved == input_dir / "2026-06-01 Acme Followup.opus"
 
 
 def test_resolve_audio_path_matches_substring_anywhere_case_insensitively(tmp_path: Path) -> None:
     module = load_module()
     input_dir = tmp_path / "calls"
     input_dir.mkdir()
-    (input_dir / "2026-08-18 Zainab Fifth Elephant.opus").write_bytes(b"audio")
+    (input_dir / "2026-08-18 Judy Sample Conference.opus").write_bytes(b"audio")
     (input_dir / "2026-08-19 Unrelated Call.opus").write_bytes(b"audio")
 
-    resolved = module.resolve_audio_path("fifth elephant", input_dir)
+    resolved = module.resolve_audio_path("sample conference", input_dir)
 
-    assert resolved == input_dir / "2026-08-18 Zainab Fifth Elephant.opus"
+    assert resolved == input_dir / "2026-08-18 Judy Sample Conference.opus"
 
 
 def test_resolve_audio_path_prefers_exact_stem_over_substring_matches(tmp_path: Path) -> None:
     module = load_module()
     input_dir = tmp_path / "calls"
     input_dir.mkdir()
-    (input_dir / "Ankor.opus").write_bytes(b"audio")
-    (input_dir / "2026-06-01 Ankor Followup.opus").write_bytes(b"audio")
+    (input_dir / "Acme.opus").write_bytes(b"audio")
+    (input_dir / "2026-06-01 Acme Followup.opus").write_bytes(b"audio")
 
-    resolved = module.resolve_audio_path("Ankor", input_dir)
+    resolved = module.resolve_audio_path("Acme", input_dir)
 
-    assert resolved == input_dir / "Ankor.opus"
+    assert resolved == input_dir / "Acme.opus"
 
 
 def test_resolve_audio_path_rejects_missing_file(tmp_path: Path) -> None:
@@ -2723,10 +2723,10 @@ def test_normalize_real_model_preamble_and_glued_speaker_turns():
     module = load_module()
     raw = ('Notice the audio cut off at 20:00, which corresponds to the first part of the recording.\n'
            'Transcribing verbatim, keeping tone accurate, marking bold on key points / takeaways as requested.\n'
-           'Speaker identifications: Anand, Hritik, Sujal, Jaideep, Atharva.**Anand**: [00:00] Hey, Hritik.\n\n'
-           '**Hritik**: [00:02] Hi, Anand.**Jaideep:** [00:09] Hi, Anand.')
+           'Speaker identifications: Anand, Bob, Dave, Carol, Erin.**Anand**: [00:00] Hey, Bob.\n\n'
+           '**Bob**: [00:02] Hi, Anand.**Carol:** [00:09] Hi, Anand.')
     text, warning = module.normalize_chunk(raw, (0, 1200))
-    assert text == '**Anand**: [00:00] Hey, Hritik.\n\n**Hritik**: [00:02] Hi, Anand.\n\n**Jaideep:** [00:09] Hi, Anand.'
+    assert text == '**Anand**: [00:00] Hey, Bob.\n\n**Bob**: [00:02] Hi, Anand.\n\n**Carol:** [00:09] Hi, Anand.'
     assert warning is None
     assert module.count_matching_transcript_lines(text) == 3
     assert module.normalize_chunk(text, (0, 1200))[0] == text
@@ -2735,7 +2735,7 @@ def test_normalize_real_model_preamble_and_glued_speaker_turns():
 def test_format_repair_preserves_unrecognized_intro_and_spoken_formatting():
     module = load_module()
     raw = ('[The meeting starts during a demonstration.]**Anand**: [00:01] Click **Save**: it keeps your work.\n\n'
-           '**Hritik**: [00:04] The note says **Next steps**: ship Friday.')
+           '**Bob**: [00:04] The note says **Next steps**: ship Friday.')
     text, warning = module.normalize_chunk(raw, (0, 20))
     assert '[The meeting starts during a demonstration.]\n\n**Anand**:' in text
     assert '**Save**: it keeps your work.' in text
@@ -2745,7 +2745,7 @@ def test_format_repair_preserves_unrecognized_intro_and_spoken_formatting():
 
 def test_speech_containing_refusal_phrase_is_not_a_refusal() -> None:
     module = load_module()
-    speech = "**Nand**: [00:00] So, I cannot process, irrespective of who I am, 1,000 videos."
+    speech = "**Heidi**: [00:00] So, I cannot process, irrespective of who I am, 1,000 videos."
     assert module.response_error(speech, ["FinishReason.STOP"], "None") is None
     error = module.response_error("I cannot transcribe this audio.", ["FinishReason.STOP"], "None")
     assert "refused" in error and "I cannot transcribe this audio." in error
@@ -2755,7 +2755,7 @@ def test_speech_containing_refusal_phrase_is_not_a_refusal() -> None:
 def test_cached_false_positive_error_is_rechecked_without_new_request(tmp_path) -> None:
     module = load_module()
     cache = tmp_path / "chunk.json"
-    speech = "**Nand**: [00:00] So, I cannot process, irrespective of who I am."
+    speech = "**Heidi**: [00:00] So, I cannot process, irrespective of who I am."
     legacy_error = ("Gemini returned incomplete output; finish_reason=FinishReason.STOP; prompt_feedback=None. "
         "Check audio/prompt for blocking; if MAX_TOKENS, reduce --chunk; otherwise retry or choose --model.")
     state = {"version": 2, "status": "received", "transcript": speech, "raw_transcript": speech,
@@ -2768,26 +2768,26 @@ def test_cached_false_positive_error_is_rechecked_without_new_request(tmp_path) 
 
 def test_leaked_thought_marker_before_first_turn_is_removed() -> None:
     module = load_module()
-    raw = "thought\n**Premlal**: [05:20] Hey Anand.\n\n**Sujal**: [05:24] I thought so."
+    raw = "thought\n**Frank**: [05:20] Hey Anand.\n\n**Dave**: [05:24] I thought so."
     assert module.repair_transcript_formatting(raw) == raw.removeprefix("thought\n")
-    kept = "thoughtful remark\n**Premlal**: [05:20] Hey Anand."
+    kept = "thoughtful remark\n**Frank**: [05:20] Hey Anand."
     assert module.repair_transcript_formatting(kept) == kept
 
 
 def test_unknown_text_before_first_turn_is_kept_and_reported(capsys) -> None:
     module = load_module()
-    raw = "Here's the complete transcript of the call:\n***\nand that's the end of it.\n**Premlal**: [05:20] Hey Anand."
-    assert module.repair_transcript_formatting(raw) == "and that's the end of it.\n\n**Premlal**: [05:20] Hey Anand."
+    raw = "Here's the complete transcript of the call:\n***\nand that's the end of it.\n**Frank**: [05:20] Hey Anand."
+    assert module.repair_transcript_formatting(raw) == "and that's the end of it.\n\n**Frank**: [05:20] Hey Anand."
     assert "kept text before first speaker line: \"and that's the end of it.\"" in capsys.readouterr().err
-    clean = "Here is the transcript:\n**Premlal**: [05:20] Hey Anand."
-    assert module.repair_transcript_formatting(clean) == "**Premlal**: [05:20] Hey Anand."
+    clean = "Here is the transcript:\n**Frank**: [05:20] Hey Anand."
+    assert module.repair_transcript_formatting(clean) == "**Frank**: [05:20] Hey Anand."
     assert capsys.readouterr().err == ""
 
 
 def test_leaked_reasoning_marker_anywhere_drops_whole_preamble(capsys) -> None:
     module = load_module()
-    raw = "times\nthought\n**Nutan**: [00:00] couple of data engineers."
-    assert module.repair_transcript_formatting(raw) == "**Nutan**: [00:00] couple of data engineers."
+    raw = "times\nthought\n**Grace**: [00:00] couple of data engineers."
+    assert module.repair_transcript_formatting(raw) == "**Grace**: [00:00] couple of data engineers."
     draft = "The user wants a transcript.\nRules:\n- Drop fillers.\n00:00 - Anand: \"Hi\"\n**Anand**: [00:00] Hi."
     assert module.repair_transcript_formatting(draft) == "**Anand**: [00:00] Hi."
     assert capsys.readouterr().err == ""

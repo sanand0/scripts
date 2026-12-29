@@ -17,6 +17,7 @@ A selector chooses the latest audio, even if already queued/transcribed (then sk
 count as queued. Batch output omits unmatched entries; text output omits the
 calls-directory prefix. Automatic matching requires the same local meeting day, then
 title/header hints or a unique file modification time within 10 minutes.
+Names follow ~/Dropbox/notes/spellings.md, as in call.
 """
 from __future__ import annotations
 
