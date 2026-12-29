@@ -36,6 +36,7 @@ GRAPHENE_DIRS=(
   .claude/projects
   .claude/todos
   .copilot/session-state
+  .gemini/antigravity-cli/brain
 )
 GRAPHENE_FILES=(
   .codex/history.jsonl
@@ -43,9 +44,13 @@ GRAPHENE_FILES=(
   .claude/history.jsonl
   .claude/settings.json
   .claude/CLAUDE.md
+  .gemini/antigravity-cli/history.jsonl
 )
-# The Copilot database is copied as a consistent SQLite snapshot.
-COPILOT_DB=.copilot/session-store.db
+# Live databases are copied as consistent SQLite snapshots.
+SQLITE_DBS=(
+  .copilot/session-store.db
+  .gemini/antigravity-cli/conversation_summaries.db  # Session titles and folders; brain/ only has transcripts.
+)
 
 # Shared default branches reconcile both ways; new checkouts follow Graphene pushes.
 REPO_PUSH_SINCE=1796028847  # Initial cutoff from commit 04265a4.
@@ -169,9 +174,11 @@ for relative in "${GRAPHENE_FILES[@]}" "${SYNC_FILES[@]}"; do
   fi
   validate_sources+=("$HOME/$relative")
 done
-if [[ ! -f "$HOME/$COPILOT_DB" ]]; then
-  fail 2 "missing-file=~/$COPILOT_DB"
-fi
+for relative in "${SQLITE_DBS[@]}"; do
+  if [[ ! -f "$HOME/$relative" ]]; then
+    fail 2 "missing-file=~/$relative"
+  fi
+done
 
 # Preserve Documents filenames containing ':' with Windows-safe '%3A' names.
 # Skip other invalid names, case collisions and unsafe symlinks, sync the rest,
@@ -568,21 +575,27 @@ for relative in "${GRAPHENE_DIRS[@]}" "${GRAPHENE_FILES[@]}"; do
   ln -s "$HOME/$relative" "$work/$GRAPHENE_ARCHIVE/$relative"
 done
 
-# Copy the Copilot SQLite database through its backup API, not as a live DB/WAL.
-mkdir -p "$work/$GRAPHENE_ARCHIVE/$(dirname "$COPILOT_DB")"
-if ! python3 - "$HOME/$COPILOT_DB" "$work/$GRAPHENE_ARCHIVE/$COPILOT_DB" \
-  >"$work/sqlite.log" 2>&1 <<'PY_SQLITE'
+# Copy SQLite databases through the backup API, not as a live DB/WAL.
+for relative in "${SQLITE_DBS[@]}"; do
+  mkdir -p "$work/$GRAPHENE_ARCHIVE/$(dirname "$relative")"
+  if ! python3 - "$HOME/$relative" "$work/$GRAPHENE_ARCHIVE/$relative" \
+    >"$work/sqlite.log" 2>&1 <<'PY_SQLITE'
 import sqlite3, sys
 from pathlib import Path
 
 source, destination = map(Path, sys.argv[1:])
-with sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=30) as src:
-    with sqlite3.connect(destination) as dst:
-        src.backup(dst)
+src = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=30)
+dst = sqlite3.connect(destination)
+src.backup(dst)
+# A copy left in WAL mode can't be opened read-only on Plutonium without its -shm file.
+dst.execute("PRAGMA journal_mode=DELETE")
+dst.close()  # Also removes the copy's -wal and -shm files, so they aren't synced.
+src.close()
 PY_SQLITE
-then
-  fail 2 "Copilot SQLite snapshot failed: $(head -c 500 "$work/sqlite.log")"
-fi
+  then
+    fail 2 "SQLite snapshot failed: ~/$relative $(head -c 500 "$work/sqlite.log")"
+  fi
+done
 
 run_sync graphene "${open_modes[@]}" --from0 --exclude-from="$work/graphene-excludes" --relative "$work/./$GRAPHENE_ARCHIVE/" "$remote_drive/"
 

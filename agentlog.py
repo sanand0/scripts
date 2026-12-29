@@ -3053,14 +3053,15 @@ BACKENDS: dict[str, Backend] = {
 }
 
 
-def render_prompts(
-    backend: Backend, events: list[SessionEvent], kind_filter: frozenset[str]
-) -> str:
+def extract_prompts(
+    backend: Backend, events: list[SessionEvent], kind_filter: frozenset[str] = frozenset()
+) -> list[tuple[str, bool, str]]:
+    """Return (unfenced text, is_steering, timestamp) per user prompt. updateprompts.py uses this."""
     legacy_user = any(
         e.raw.get("type") == "event_msg" and _event_kind(e.raw) == "user"
         for e in events
     )
-    prompts: list[tuple[str, bool]] = []
+    prompts: list[tuple[str, bool, str]] = []
     # State for steering detection across backends:
     claude_queue_pending = False
     claude_queue_saw_work = False
@@ -3213,19 +3214,26 @@ def render_prompts(
             continue
         if not isinstance(text, str) or not text.strip():
             continue
-        text = text.strip()
-        if "---" in text or re.search(r"(?m)^ {0,3}(?:#{1,6}(?:\s|$)|=+\s*$)", text):
-            fence = "`" * max(
-                3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1
-            )
-            text = f"{fence}\n{text}\n{fence}"
-        prompts.append((text, is_steering))
+        prompts.append((text.strip(), is_steering, event.timestamp))
+    return prompts
 
+
+def fence_prompt(text: str) -> str:
+    """Wrap a prompt in a code fence if its own headings or --- would break the prompts file."""
+    if "---" in text or re.search(r"(?m)^ {0,3}(?:#{1,6}(?:\s|$)|=+\s*$)", text):
+        fence = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+        return f"{fence}\n{text}\n{fence}"
+    return text
+
+
+def render_prompts(
+    backend: Backend, events: list[SessionEvent], kind_filter: frozenset[str]
+) -> str:
     parts: list[str] = []
-    for idx, (text, is_steering) in enumerate(prompts):
+    for idx, (text, is_steering, _) in enumerate(extract_prompts(backend, events, kind_filter)):
         if idx > 0:
             parts.append("\n\n--- <!-- steering -->\n\n" if is_steering else "\n\n---\n\n")
-        parts.append(text)
+        parts.append(fence_prompt(text))
     return "".join(parts)
 
 

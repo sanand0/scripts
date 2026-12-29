@@ -97,6 +97,17 @@ That's because my fingers are trained to use Ctrl+Alt+F for files, and I want to
 <!-- Later changed to Ctrl+Alt+K manually -->
 <!-- codex resume 01a1d321-5531-74d1-a78f-866994265338 -->
 
+## Rewrite commit history so that the earlier rofi-related, 03 Nov 2026
+
+<!--
+cd ~/code/scripts
+codex --model gpt-6-luna --config model_reasoning_effort=low
+-->
+
+Rewrite commit history so that the earlier rofi-related commit includes the current prompts/rofi*.md update, and the commit after that is played afterwards.
+
+<!-- codex resume 01a1a0c7-bd13-7643-806b-43cff52795b2 # synced 2026-11-03T09:40:44.560Z -->
+
 ## Refactor, 03 Nov 2026
 
 <!-- Rofi keyboard shortcuts refactor: https://chatgpt.com/c/6ae8995b-0ac0-83ec-8b96-972d8dcb7e99 (2026-11-03T12:13:23+05:30) -->

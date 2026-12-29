@@ -195,6 +195,7 @@ Here are the setup details for my laptops.
 ## AI coding agent scripts
 
 - [agentlog.py](agentlog.py) reads logs from all AI coding agents: Codex, Claude, Copilot, and Antigravity.
+- [updateprompts.py](updateprompts.py) adds new and continued agent sessions to `prompts.md`, keeping my edits. Preview with `updateprompts.py ~/code/blog --dry-run`; add a chat with `updateprompts.py FILE --session URL`.
 - [opencodelog.jq](opencodelog.jq) converts OpenCode session logs to Markdown (from `opencode export sessionID`) but I rarely use it since I don't use OpenCode much.
 - [codextools.py](codextools.py) lists tools used by Codex
 - [codexerrors.py](codexerrors.py) lists tool errors by Codex
