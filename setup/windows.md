@@ -167,10 +167,9 @@ Set up Plutonium as an SSH server via Tailscale. After logging into Tailscale as
 ```powershell
 winget install--id Tailscale.Tailscale
 
-# Private HTTPS: direct files on 443 and the Tailrun command API on 10000
+# Private HTTPS: direct files on 443
 tailscale set --unattended=true
 tailscale serve --bg --https=443 --set-path=/~/ "$env:USERPROFILE"
-tailscale serve --bg --https=10000 --set-path=/tailrun http://127.0.0.1:8767
 tailscale drive share anand "C:\Users\Anand"  # needs the TailDrive boot task below to work before login
 
 # This can be slow. Download from https://github.com/PowerShell/Win32-OpenSSH/releases into C:\Program Files\OpenSSH. Run install-sshd.ps1 as Admin PowerShell.
@@ -342,31 +341,6 @@ After reboot, check `Get-ScheduledTaskInfo -TaskName DesktopCommanderRemote` and
 
 `@Plutonium` lets ChatGPT, Claude and Gemini run commands here. In **Admin PowerShell**, run `mcpserver on`, `mcpserver off` or `mcpserver status`. See [setup](localmcp.md#plutonium-windows).
 
-## Tailrun
-
-Tailrun is a separate repo at `C:\code\tailrun`. One Python HTTP server handles static pages, `/run`, and `/upload`; Tailscale proxies `/tailrun/` to it and persists the route across reboots. In **Admin PowerShell**:
-
-```powershell
-git clone https://github.com/sanand0/tailrun.git C:\code\tailrun  # first install only
-[Environment]::SetEnvironmentVariable('TAILRUN_USERS', 'root.node@gmail.com', 'User')
-$python = "$env:APPDATA\uv\python\cpython-3.13.0-windows-x86_64-none\python.exe"
-$action = New-ScheduledTaskAction -Execute $python -Argument '-u "C:\code\tailrun\runner.py" --port 8767' -WorkingDirectory 'C:\code\tailrun'
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$trigger.Delay = 'PT45S'
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$principal = New-ScheduledTaskPrincipal -UserId 'PLUTONIUM\Anand' -LogonType S4U -RunLevel Limited
-if (Get-ScheduledTask -TaskName Tailrun -ErrorAction SilentlyContinue) {
-    Set-ScheduledTask -TaskName Tailrun -Action $action
-} else {
-    Register-ScheduledTask -TaskName Tailrun -Action $action -Trigger $trigger -Settings $settings -Principal $principal
-}
-```
-
-No restart is required when updating tasks - they are run as sub-processes. Only restart if runner.py changes.
-Stop any manually launched runner, then run `Start-ScheduledTask -TaskName Tailrun`.
-Check `Get-ScheduledTaskInfo -TaskName Tailrun`, `tailscale serve status`, and <https://plutonium.tail87dc61.ts.net:10000/tailrun/> from another tailnet device.
-S4U runs without a password or admin privileges. Point direct Tailrun clients at `https://plutonium.tail87dc61.ts.net:10000/tailrun/run`. Keep port 443 for the launcher and the direct `/~/` file mount.
-
 ## TailDrive
 
 Plutonium's home folder is available over WebDAV from any device allowed by the tailnet policy (e.g. Twig on my phone), starting at boot, without a login.
@@ -509,9 +483,9 @@ Anyone on the tailnet can use the models. Don't add `--tools` or `--agent`: they
 
 The working checkout is `C:\code\personal-apps`. From Graphene, run `just test` and `just plutonium` in `~/code/personal-apps`. This stages and probes a temporary loopback service, backs up the current configuration, SQLite state and task definitions, then swaps the separate `C:\code\personal-apps.live` copy. Scheduled task `AIChatViewer` retains its existing S4U account and runs the new release at `127.0.0.1:8768`.
 
-Tailscale Serve uses port 8443 for Chats and Swipe and port 443 for the launcher and direct files. The one-time `just routes` migration adds the launcher root, moves Tailrun to 10000, and removes its old 443 proxy. It verifies the isolated Tailrun route before removing the old proxy. Run it after verifying the new app at 8443. Never enable Funnel. See the [Personal Apps repository](https://github.com/sanand0/personal-apps) for smoke checks and rollback.
+Tailscale Serve uses port 8443 for Chats and Swipe and port 443 for the launcher and direct files. Never enable Funnel. See the [Personal Apps repository](https://github.com/sanand0/personal-apps) for smoke checks and rollback.
 
-The launcher shortcuts are in `%USERPROFILE%\.config\personal-apps\home\index.html`. Edit its JSON in place. Swipe data lives in `%USERPROFILE%\Dropbox\Apps\swipe`; Chats continues to use its existing state database.
+The launcher ships with each release: edit `home/index.html` in the repo and deploy. Swipe data lives in `%USERPROFILE%\Dropbox\Apps\swipe`; Chats continues to use its existing state database.
 
 
 ## Google Workspace
