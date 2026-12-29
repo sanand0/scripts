@@ -170,13 +170,16 @@ def test_describe_does_not_require_input_file() -> None:
     assert "GEMINI_API_KEY" in payload["environment"]
 
 
-def test_load_environment_falls_back_to_script_dir_env(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("blank", [False, True])
+def test_load_environment_falls_back_to_script_dir_env(tmp_path: Path, monkeypatch, blank: bool) -> None:
     current_dir = tmp_path / "current"
     script_dir = tmp_path / "script"
     current_dir.mkdir()
     script_dir.mkdir()
     script_dir.joinpath(".env").write_text("GEMINI_API_KEY=fallback-key\n", encoding="utf-8")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    if not blank:
+        monkeypatch.delenv("GEMINI_API_KEY")
 
     podcast.load_environment(current_dir=current_dir, script_dir=script_dir)
 
@@ -271,3 +274,127 @@ def test_failed_encoding_does_not_clobber_existing_output(tmp_path: Path, monkey
     assert cached.read_bytes() == b"old cached content"
     assert output.read_bytes() == b"old podcast content"
     assert not list(tmp_path.glob(".podcast-*"))
+
+
+BOOK = """---
+narrator: Schedar
+author: A. Writer
+---
+# A *Short* Book
+
+> Not read: a note about the [source](https://example.com).
+
+<!-- Nor this -->
+
+## One
+
+First line
+wraps here.
+
+***
+
+Second paragraph.
+
+## Two!
+
+""" + "\n\n".join(f"Paragraph {i} " + "word " * 100 + "end." for i in range(7)) + "\n\nThe end.\n"
+
+
+def test_book_reads_headings_and_prose_in_even_chunks() -> None:
+    frontmatter, body = podcast.split_frontmatter(BOOK)
+    segments = podcast.narrator_segments(body)
+
+    assert frontmatter["narrator"] == "Schedar"
+    assert [(s.kind, s.text) for s in segments[:4]] == [
+        ("heading", "A Short Book."),
+        ("heading", "One."),
+        ("paragraph", "First line wraps here.\n\nSecond paragraph."),
+        ("heading", "Two!"),
+    ]
+    sizes = [len(s.text.split()) for s in segments[4:]]
+    assert len(sizes) == 3 and max(sizes) <= 1.2 * podcast.CHUNK_WORDS and min(sizes) > 150
+    assert segments[-1].text.endswith("The end.")
+    spoken = " ".join(" ".join(s.text for s in segments[4:]).split())
+    assert spoken == " ".join(body.split("## Two!")[1].split())  # Nothing lost or reordered
+
+
+def test_book_splits_a_long_paragraph_at_sentences() -> None:
+    text = " ".join(f'She said, "Sentence {i} has a few words in it."' for i in range(100))
+    segments = podcast.narrator_segments(text)
+
+    assert " ".join(s.text for s in segments) == text
+    assert [s.kind for s in segments] == ["sentence"] * (len(segments) - 1) + ["paragraph"]
+
+
+def test_misheard_ignores_spelling_but_not_missing_or_wrong_words() -> None:
+    text = "Lizaveta's colour faded. Hermann drew the bank-note and won with the ace."
+    assert podcast.misheard(text, "Elizaveta's color faded. Herman drew the banknote and won with the ace") == []
+    assert len(podcast.misheard(text, "Lizaveta's colour faded. Hermann drew the bank note and won with the queen.")) == 1
+    assert len(podcast.misheard(text, "Lizaveta's colour faded. Hermann won with the ace.")) == 1
+    assert podcast.misheard("He got it in 1870.", "He got it in eighteen seventy.") == []
+
+
+def test_price_changes_on_the_published_date() -> None:
+    million = 1_000_000
+    assert podcast.price("gemini-3.8-flash-lite-tts", million, million, "2026-12-31") == 6.5
+    assert podcast.price("gemini-3.8-flash-lite-tts", million, million, "2027-01-01") == 13
+    assert podcast.price("unknown-model", 1, 1) is None
+
+
+@pytest.mark.parametrize("mistake", ["never", "once", "always"])
+def test_book_checks_audio_and_logs_cost(tmp_path: Path, monkeypatch, mistake: str) -> None:
+    """Fake Gemini at the HTTP level: speech is a tone; transcripts come from the text it was asked to speak."""
+    source, output, cache = tmp_path / "book.md", tmp_path / "book.mp3", tmp_path / "cache"
+    source.write_text(BOOK, encoding="utf-8")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    tone = struct.pack("<h", 9000) + struct.pack("<h", -9000)
+
+    def fake_post(url, json, **kwargs):
+        part = {"inlineData": {"data": podcast.base64.b64encode(tone * 12000).decode()}}
+        body = {"candidates": [{"content": {"parts": [part]}}], "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 2000}}
+        return podcast.httpx.Response(200, json=body, request=podcast.httpx.Request("POST", url))
+
+    def fake_transcript(path, model):
+        right, wrong = transcripts[path.stem.removesuffix("-retake")]
+        return wrong if mistake == "always" or (mistake == "once" and not path.stem.endswith("-retake")) else right
+
+    transcripts = {}
+    segments = podcast.narrator_segments(podcast.split_frontmatter(BOOK)[1])
+    for s in segments:
+        transcripts[podcast.cache_key(s, "Schedar", podcast.DEFAULT_MODEL)] = s.text, s.text.replace("wraps here", "")
+    monkeypatch.setattr(podcast.httpx, "post", fake_post)
+    monkeypatch.setattr(podcast, "transcribe_segment", fake_transcript)
+
+    first = podcast.render_podcast(source, output, podcast.DEFAULT_MODEL, cache, False, 4)
+    second = podcast.render_podcast(source, output, podcast.DEFAULT_MODEL, cache, False, 4)
+    third = podcast.render_podcast(source, output, podcast.DEFAULT_MODEL, cache, False, 4, redo=(4,))
+
+    each = podcast.price(podcast.DEFAULT_MODEL, 1000, 2000)
+    retakes = {"never": 0, "once": 1, "always": podcast.RETAKES}[mistake]
+    assert first["cost"]["voice_usd"] == pytest.approx(each * (len(segments) + retakes))
+    assert not list(cache.glob("segments/*-retake*"))
+    assert second["cost"]["usd"] == 0
+    assert third["cost"]["usd"] == pytest.approx(each)
+    assert third["cost"]["file_total_usd"] == pytest.approx(each * (len(segments) + retakes + 1))
+    assert list(first["check"]) == (["3"] if mistake == "always" else [])
+    rows = [json.loads(line) for path in cache.glob("*-runs.jsonl") for line in path.read_text().splitlines()]
+    assert [row["status"] for row in rows] == ["ok"] * 3
+    # 1 s of audio a segment, plus pauses: heading before a heading, 1.0; section end, 1.8
+    pauses = 1.0 + 1.0 + 1.8 + 1.0 + 0.45 * (len(segments) - 4)
+    assert first["minutes"] * 60 == pytest.approx(len(segments) + pauses, abs=4)
+    tags = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=title,artist", "-of", "csv=p=0", str(output)],
+                          capture_output=True, text=True).stdout
+    assert "A Short Book" in tags and "A. Writer" in tags
+
+
+def test_failed_run_still_logs_its_cost(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "notes.md"
+    source.write_text("Alex: Hello\n")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(podcast.httpx, "post", lambda url, **kwargs: podcast.httpx.Response(
+        200, json={"candidates": [], "usageMetadata": {"promptTokenCount": 1000}}, request=podcast.httpx.Request("POST", url)))
+
+    with pytest.raises(RuntimeError):
+        podcast.render_podcast(source, tmp_path / "notes.mp3", podcast.DEFAULT_MODEL, tmp_path / "cache", False, 1)
+    row = json.loads(next((tmp_path / "cache").glob("*-runs.jsonl")).read_text())
+    assert row["status"] == "failed" and row["usd"] > 0

@@ -1,5 +1,13 @@
 # podcast
 
+## Make audiobooks, 29 Dec 2026
+
+[Claude Duet task](https://claude.ai/duet?pane=tasks&task=u9af80208aeab7ce64eb759fe2f36bb44). The skill and its prompts are in ~/r2/files/podcast/
+
+This book is good. I'd like you to add a skill to ~/r2/files/podcast/ on LocalMCP2 (which is back online now) that will allow me to (token-efficiently, with high quality) generate such an audiobook. Keep as much of it deterministic as possible - reusing existing infrastructure I have. In fact, if you think upgrading something like ~/code/scripts/podcast.py to produce such a book is a good idea, that's ideal, and the skill can just guide on how to apply it.
+
+Make sure the cost continues to get reported in the future as well.
+
 ## Avoid re-encoding podcasts, 20 Nov 2026
 
 <!-- Compare FFmpeg Changes: https://chatgpt.com/c/6b0045cf-5e6c-83ec-ae95-851b07b999f9 (Fri 20 Nov 2026, 9:06 PM SGT) -->
