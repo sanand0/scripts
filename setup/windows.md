@@ -18,7 +18,7 @@ Each home contains:
 - `code/` → `C:\code`: GitHub repos, including `scripts/` (this repo: shared `.gitconfig`, setup docs) and `skills/`
 - `Documents/` → `C:\Documents`: personal data copied from graphene
   - `data/`: mail, chat and calendar snapshots per account, WhatsApp, browsing history, the `context/` index
-  - `Mail/`: older mail as mbox files plus a search index
+  - `Mail/`: older mail as mbox files plus a search index. Lives only here, not on graphene
   - `chatgpt/`, `claude/`: AI conversation exports
   - `activities/`: daily activity logs
 - `r2/` → `C:\r2`: large files and media (`files/`, `media/`, `private/`)
@@ -64,11 +64,14 @@ If it warns about a real folder, check that `C:\<name>` already has everything i
 Copy these from graphene, then rerun the folder links so `~/r2` appears:
 
 - `~/Documents/data/` → `C:\Documents\data\`
-- `~/Documents/Mail/` → `C:\Documents\Mail\` (~49 GB)
 - `~/Documents/chatgpt/` → `C:\Documents\chatgpt\`
 - `~/Documents/claude/` → `C:\Documents\claude\`
 - `~/Documents/activities/` → `C:\Documents\activities\`
 - `~/r2/` → `C:\r2\` (~7 GB)
+
+Copy `Mail/` (~55 GB) from the Hetzner Storage Box instead. Graphene doesn't have it:
+
+- `hetzner:/home/Mail/` → `C:\Documents\Mail\`
 
 Check with `uv run $HOME\code\scripts\context.py status`.
 

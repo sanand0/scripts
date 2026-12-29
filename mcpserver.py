@@ -198,7 +198,7 @@ MOUNTED_PATHS = [
     ),
     (
         "~/Documents/Mail/{*.mbox,mail-index.sqlite}",
-        "2005-2025 email archives (use ?immutable=1)",
+        "2004-2025 email archives (use ?immutable=1)",
     ),
     ("~/Documents/data/linkedin-invites.json", "LinkedIn invites"),
     ("~/Documents/chatgpt/", "ChatGPT chat dumps"),
@@ -234,6 +234,7 @@ This is Plutonium, Anand's Windows laptop. LocalMCP2 is a different laptop, grap
 Commands run in Git Bash with administrator rights: change Windows itself only when asked. `C:\\code` is `/c/code`; quote paths with backslashes.
 For Windows tasks, use `powershell.exe -NoProfile -Command '...'`.
 `~/Documents`, `~/r2` and `~/Music` are one-way copies from graphene: make lasting changes there.
+Exception: `~/Documents/Mail` (email archives, 2004-2025) lives only here, not on graphene.
 """
 
 

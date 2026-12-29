@@ -4,7 +4,7 @@
 # one run every 24 hours compare them with a native listing of Plutonium instead.
 #
 # Sync scope (edit here). Paths are relative to Graphene's home.
-# The whole Documents tree goes to C:\Documents\, including landmark/,
+# The whole Documents tree except Mail/ goes to C:\Documents\, including landmark/,
 # iimb/, iitm/, and data/applog/ whenever present. Add directories outside
 # that tree to SYNC_DIRS and individual files outside it to SYNC_FILES.
 DOCUMENTS_DIR=Documents
@@ -54,6 +54,7 @@ REPO_PUSH_SINCE=1796028847  # Initial cutoff from commit 04265a4.
 # Re-creatable Linux dependencies and tool caches. Match directory names at
 # any depth in both the preflight validator and every rsync transfer.
 SKIP_DIRS=(
+  Mail  # ~/Documents/Mail lives only on Plutonium; a new one here must not overwrite it
   '.venv*'
   venv
   node_modules

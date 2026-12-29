@@ -1383,7 +1383,10 @@ def needs_historical(query: str, since: str, until: str, as_of: str) -> bool:
 def historical_hits(config: SourceConfig, tokens: list[str], since: str, until: str, limit: int) -> list[dict[str, Any]]:
     # The mbox FTS index uses detail=column, which supports terms but not phrase queries.
     clauses = [" AND ".join(f'"{part}"' for part in re.findall(r"[^\W_]+", token)) for token in tokens]
-    if not config.mail_index.exists() or not clauses:
+    if not config.mail_index.exists():
+        typer.echo("note: older mail (2004-2025) not searched. It is only on Plutonium: run this there.", err=True)
+        return []
+    if not clauses:
         return []
     sql = """SELECT m.date_utc timestamp,m.subject title,m.sender author,m.message_id native_id,
                     s.path, m.byte_offset,m.byte_length,bm25(search) rank
