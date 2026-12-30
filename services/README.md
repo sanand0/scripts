@@ -31,6 +31,9 @@ standalone services, and can run a health check.
   and every three hours while ADB is ready. Read connection diagnostics with
   `journalctl --user -u phonesync-usage.service`. The `usage phone` row in
   `servicestatus` tracks freshness.
+- `flow-work.service` runs jobs sent to Graphene from the Flows web page on
+  Plutonium. Graphene asks for them, so Plutonium needs no login here. Jobs wait
+  while Graphene is off. See `flow work --help`.
 - `cli-proxy-api.service` runs the local model gateway via the mise shim.
 - `trending-repo-weekly.*`: updates trending GitHub repos on Sunday mornings.
 - `vlc-history.service`: follows VLC over MPRIS using `playerctl` and appends one

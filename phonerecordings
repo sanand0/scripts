@@ -246,6 +246,7 @@ def main(
     list_only: Annotated[bool, typer.Option("--list", help="List recordings and stop.")] = False,
     fmt: Annotated[Literal["text", "json"], typer.Option("--format", help="For --list and --dry-run.")] = "text",
     limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=200, help="How many recent recordings to look at.")] = 20,
+    suggest: Annotated[bool, typer.Option("--suggest", help="Print a title from the calendar, if an event covers the recording, and stop.")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would be saved, and stop.")] = False,
     calls: Annotated[Path, typer.Option(help="Folder for the audio.")] = CALLS,
     out: Annotated[Path, typer.Option(help="Folder for the transcript.")] = NOTES,
@@ -257,6 +258,9 @@ def main(
     if not rows:
         raise fail(f"No recordings on the phone in {', '.join(FOLDERS)}.")
     row = choose(rows, recording)
+    if suggest:
+        typer.echo(suggest_title(row))
+        return
     if row["status"] == "unreadable":
         raise fail(f"Can't read {row['path']}. Is it still recording?")
     if row["audio"]:

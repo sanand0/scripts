@@ -128,6 +128,12 @@ def test_asks_for_the_recording_and_title(env, monkeypatch):
     assert (env.calls / "2026-12-30 Weekly sync.opus").exists()
 
 
+def test_prints_a_suggested_title_only(env, monkeypatch):
+    monkeypatch.setattr(PR, "suggest_title", lambda row: "Weekly sync")
+    assert env.run("latest", "--suggest").stdout.strip() == "Weekly sync"
+    assert not env.made
+
+
 def test_dry_run_changes_nothing(env):
     result = env.run("latest", "--title", "Demo", "--dry-run", "--format", "json")
     assert json.loads(result.stdout)["audio"].endswith("2026-12-30 Demo.opus")

@@ -23,6 +23,7 @@ ROWS = [
     ("Fail", "result", "~", "false", "fail", "*", "", "", ""),
     ("Needs tool", "result", "~", "true", "needs", "*", "", "", "no-such-tool"),
     ("Elsewhere", "result", "~", "true", "elsewhere", "other-laptop", "", "", ""),
+    ("Options", "terminal", "~", "tool $argv", "options", "*", "", "", ""),
     ("Meet", "terminal", "~", "meetcall $argv", "meet-transcribe", "*", "meet", "", ""),
 ]
 
@@ -38,7 +39,7 @@ def run(tmp_path, monkeypatch):
 
 def test_lists_only_what_runs_here(run):
     ids = [row["id"] for row in json.loads(run("ls", "--format", "json").stdout)]
-    assert ids == ["say", "count", "fail", "needs", "meet-transcribe"]
+    assert ids == ["say", "count", "fail", "needs", "options", "meet-transcribe"]
     assert "elsewhere" in run("ls", "--all").stdout
 
 
@@ -65,7 +66,7 @@ def test_exit_codes_and_missing_tools(run, capfd):
     assert statuses == ["launched", "failed", "launched", "failed", "launched", "failed"]  # Fish's `count` exits 1 for none
 
 
-@pytest.mark.parametrize("args", [("say",), ("say", "a", "b"), ("say", "a\nb"), ("say", ""), ("count", "x"), ("meetcall",)])
+@pytest.mark.parametrize("args", [("say",), ("say", "a", "b"), ("say", "a\nb"), ("say", ""), ("needs", "x"), ("meetcall",)])
 def test_bad_arguments_are_refused(run, args):
     assert run("run", *args).exit_code == 2
     assert not (FLOW.state_dir() / "usage.jsonl").exists()  # Nothing was launched
@@ -73,6 +74,12 @@ def test_bad_arguments_are_refused(run, args):
 
 def test_suggests_the_entry_for_a_script_name(run):
     assert "flow run meet-transcribe" in run("run", "meetcall").output
+
+
+def test_a_command_that_asks_for_itself_takes_its_own_options(run):
+    result = run("run", "--dry-run", "options", "--", "latest", "--title=It's")
+    assert json.loads(result.stdout)["args"] == ["latest", "--title=It's"]
+    assert json.loads(run("run", "--dry-run", "options").stdout)["args"] == []
 
 
 @pytest.mark.parametrize("args,expected", [(["TDS"], ["--", "TDS"]), (["--event-id=1", "--date=2026-12-30"], ["--event-id=1", "--date=2026-12-30"])])
@@ -105,4 +112,4 @@ def test_a_running_command_blocks_a_second_one(run):
 
 def test_the_real_registry_parses():
     rows = {row.id: row for row in FLOW.commands()}
-    assert rows["phone-transcribe"].command == "phonerecordings" and rows["accept-invites"].here
+    assert rows["phone-transcribe"].command == "phonerecordings $argv" and rows["accept-invites"].here

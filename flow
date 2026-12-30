@@ -17,6 +17,7 @@ Examples:
     flow run meet-transcribe            # lists recent recordings to pick from
     flow run audio-transcribe --dry-run
     flow choices meet-transcribe        # the same list as JSON, for a web page or an agent
+    flow work https://HOST:8443         # run jobs sent to this machine from the Flows web page
 """
 from __future__ import annotations
 
@@ -28,7 +29,9 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 import uuid
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
@@ -194,6 +197,8 @@ def check(item: Command, args: list[str]) -> list[str]:
         raise fail("Arguments can't contain line breaks or control characters.")
     if item.inputs == ["meet"]:  # Takes a title, or the options that `flow choices` prints
         return args if args[0].startswith("-") else ["--", *args]
+    if not item.inputs and "$argv" in item.command:  # The command asks for what it needs, or takes its own options
+        return args
     if len(args) != len(item.inputs) or not all(args):
         raise fail(f"{item.id} takes {len(item.inputs)} argument(s){': ' if item.inputs else ''}"
                    f"{', '.join(item.inputs)}. Got {len(args)}.")
@@ -250,6 +255,62 @@ def run(ident: Annotated[str, typer.Argument(metavar="ID", help="From: flow ls")
         journal(item, outcome, run_id, start, status)
     log(f"{'🔴' if status else '🟢'} {item.label} · exit {status} · {time.time() - start:.0f}s")
     raise typer.Exit(status)
+
+
+@app.command()
+def work(server: Annotated[str, typer.Argument(help="Address of the Flows web page's server.")]) -> None:
+    """Run jobs that the Flows web page sends to this machine, one at a time, until stopped.
+
+    This machine asks for work, so the web server needs no way to log in here. It can only name entries in the
+    registry, which run as `flow run` would.
+    """
+    host = socket.gethostname().lower()
+
+    def call(path: str, body: dict | None = None) -> dict:
+        request = urllib.request.Request(f"{server.rstrip('/')}/flows/api/agent/{path}", json.dumps(body).encode() if body else None,
+                                         {"X-Flow-Host": host, "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=90) as response:
+            return json.load(response)
+
+    def report(job: dict, log_file: Path, **status: object) -> None:
+        text = log_file.read_text(encoding="utf-8", errors="replace")[-20_000:]
+        for wait in (0, 2, 5, 15, 30, 60):  # The result matters more than progress, so try for about 2 minutes
+            time.sleep(wait if status else 0)
+            try:
+                call("update", {"id": job["id"], "log": text, **status})
+                return
+            except (OSError, ValueError):
+                if not status:
+                    return
+
+    failures = 0
+    log(f"🟢 {host} takes jobs from {server}")
+    while True:
+        try:
+            job = call("next").get("job")
+            failures = 0
+        except (OSError, ValueError) as error:
+            failures += 1
+            if failures == 1:
+                log(f"🟡 Can't reach {server}: {error}. Retrying.")
+            time.sleep(min(300, 5 * 2 ** failures))
+            continue
+        if not job:
+            continue
+        log(f"▶ {job['flow']}")
+        with tempfile.TemporaryDirectory() as folder:
+            path, shown = Path(folder) / "log.txt", 0
+            with path.open("wb") as output:
+                process = subprocess.Popen(["uv", "run", "--script", str(HERE / "flow"), "run", job["flow"], "--", *job["args"]],
+                                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+                report(job, path)
+                while process.poll() is None:
+                    time.sleep(2)
+                    if path.stat().st_size != shown:
+                        shown = path.stat().st_size
+                        report(job, path)
+            report(job, path, code=process.returncode)
+        log(f"{'🔴' if process.returncode else '🟢'} {job['flow']} · exit {process.returncode}")
 
 
 if __name__ == "__main__":

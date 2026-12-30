@@ -1,0 +1,15 @@
+[Unit]
+Description=Run jobs sent to Graphene from the Flows web page
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/home/sanand/code/scripts/flow work https://plutonium.tail87dc61.ts.net:8443
+WorkingDirectory=/home/sanand
+Restart=always
+RestartSec=30
+Environment=PATH=/home/sanand/.local/share/mise/shims:/home/sanand/.local/bin:/home/sanand/code/scripts:/home/sanand/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/home/sanand
+
+[Install]
+WantedBy=default.target

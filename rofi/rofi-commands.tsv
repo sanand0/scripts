@@ -17,7 +17,7 @@ Create meeting notes and record audio	terminal	~	meeting "$argv[1]"	meeting-note
 Start audio recording	terminal	~	record	record-audio	graphene		audio-recording	record ffmpeg
 Transcribe callprompt output	terminal	~/Downloads	bash ~/Downloads/transcribe.sh	transcribe-sh	graphene		transcribe-sh	call
 Transcribe a Google Meet recording	terminal	~/code/scripts	meetcall $argv	meet-transcribe	*	meet		meetcall
-Transcribe a phone recording	terminal	~	phonerecordings	phone-transcribe	*		phone-recording	phonerecordings
+Transcribe a phone recording	terminal	~	phonerecordings $argv	phone-transcribe	*		phone-recording	phonerecordings
 Transcribe a local audio recording	terminal	~/code/scripts	call -- "$argv[1]"	audio-transcribe	*	audio	audio-transcription	call
 Find untranscribed meetings	result	~/code/scripts	meetcall --scan --days 3 --dry-run	meet-pending	*			meetcall
 List pending or incomplete transcripts	result	~/code/scripts	call --list-changes	transcript-changes	*			call
