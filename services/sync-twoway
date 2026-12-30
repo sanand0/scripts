@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Two-way sync of a Graphene folder with Plutonium: adds, edits, renames and deletes go both ways.
+
+Runs hourly on Graphene from sync-plutonium.sh, for its TWOWAY_DIRS. Uses rclone bisync, plus checks for what
+bisync gets wrong between Linux and Windows:
+- A rename that only changes case made bisync delete the file on both sides, and still exit 0 (30 Dec 2026).
+- A name that Windows can't store, such as "Q: why", stopped every later sync.
+
+Deleted and replaced files are kept in ~/.local/share/sanand-scripts/sync-twoway/backup/DATE/ on each laptop.
+Files edited on both sides are kept as NAME.conflict1 and NAME.conflict2.
+
+Examples:
+    sync-twoway ~/Documents/calls C:/Documents/calls --dry-run
+    sync-twoway ~/Documents/calls C:/Documents/calls
+    sync-twoway ~/Documents/calls C:/Documents/calls --force    # after deleting many files on purpose
+    sync-twoway ~/Documents/calls C:/Documents/calls --resync   # merge both sides afresh, deleting nothing
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+DATA = Path.home() / ".local/share/sanand-scripts/sync-twoway"
+REMOTE_BACKUP = "C:/Users/Anand/.local/share/sanand-scripts/sync-twoway/backup"
+RCLONE = shutil.which("rclone") or str(Path.home() / ".local/share/mise/shims/rclone")  # systemd's PATH lacks mise
+SETTLE = 120  # s: a file changed more recently may still be recording. Skip the run, since bisync can't skip one file.
+MAX_DELETE = 5  # %: more deletions than this on either side need --force
+UNSAFE = re.compile(r'[<>:"\\|?*\x00-\x1f]|[ .]$|^ ')
+HIDDEN = ["--exclude", ".*", "--exclude", ".*/**"]  # Partial downloads and temporary folders
+
+
+class SyncError(Exception):
+    """Stops the sync. The message says what to do."""
+
+
+def log(marker: str, message: str) -> None:
+    print(marker, message, flush=True)
+
+
+def rclone(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([RCLONE, "--config", "", *args], capture_output=True, text=True, encoding="utf-8")
+
+
+def listing(root: str) -> dict[str, tuple[int, float]]:
+    """{path: (size, modified)} of every file under a folder."""
+    result = rclone("lsjson", "-R", "--files-only", "--no-mimetype", *HIDDEN, root)
+    if result.returncode:
+        raise SyncError(f"Can't list {root}: {result.stderr.strip()[-300:]}")
+    return {row["Path"]: (row["Size"], dt.datetime.fromisoformat(row["ModTime"]).timestamp()) for row in json.loads(result.stdout)}
+
+
+def pick_excluded(*sides: dict) -> list[str]:
+    """Names that can't exist safely on both laptops. They stay where they are, unsynced."""
+    excluded = set()
+    for names in sides:
+        folded = Counter(name.lower() for name in names)
+        excluded |= {name for name in names if folded[name.lower()] > 1 or any(UNSAFE.search(part) for part in name.split("/"))}
+    return sorted(excluded)
+
+
+def case_renames(left: dict, right: dict, known: set[str]) -> list[tuple[str, str, str]]:
+    """(side to rename on, from, to) for files whose names differ only by case. The side that changed since last time wins."""
+    other = {name.lower(): name for name in right}
+    renames = []
+    for name in left:
+        twin = other.get(name.lower())
+        if twin and twin != name:
+            renames.append(("left", name, twin) if name in known and twin not in known else ("right", twin, name))
+    return renames
+
+
+def rename_case(root: str, old: str, new: str) -> None:
+    """Windows ignores a rename that only changes case, so go through a temporary name."""
+    temporary = f"{old}.casetmp"
+    for source, target in ((old, temporary), (temporary, new)):
+        result = rclone("moveto", f"{root}/{source}", f"{root}/{target}")
+        if result.returncode:
+            raise SyncError(f"Can't rename {source!r} to {target!r} in {root}: {result.stderr.strip()[-300:]}")
+
+
+def escape(name: str) -> str:
+    return "/" + re.sub(r"([\\*?\[\]{}])", r"\\\1", name)
+
+
+def sync(left_root: str, right_root: str, right_backup: str, state: Path, *, dry_run: bool, force: bool, resync: bool) -> int:
+    """Return how many names were left out."""
+    names_file, today = state / "names.json", dt.date.today().isoformat()
+    first = resync or not names_file.exists()
+    known = set() if first else set(json.loads(names_file.read_text()))
+    with ThreadPoolExecutor() as pool:
+        left, right = pool.map(listing, (left_root, right_root))
+    if known and not (left and right):
+        raise SyncError(f"{left_root if not left else right_root} is empty. Restore it, or run with --resync to refill it.")
+    now = dt.datetime.now().timestamp()
+    recent = [name for side in (left, right) for name, (_, modified) in side.items() if 0 <= now - modified < SETTLE]
+    if recent:
+        log("🟡", f"WAIT changed under {SETTLE // 60} min ago, so it may still be recording: {recent[0]}. The next run syncs it.")
+        return 0
+
+    excluded = pick_excluded(left, right)
+    for name in excluded:
+        log("🔴", f"SKIP rename it, since Windows can't store this name next to the others: {name!r}")
+    keep = lambda side: {name: info for name, info in side.items() if name not in excluded}
+    left, right = keep(left), keep(right)
+    for side, old, new in case_renames(left, right, known):
+        log("🟢", f"RENAME {'here' if side == 'left' else 'there'} {old!r} -> {new!r}")
+        if not dry_run:
+            rename_case(left_root if side == "left" else right_root, old, new)
+
+    args = ["bisync", left_root, right_root, "--workdir", str(state / "bisync"), "--compare", "size,modtime",
+            "--conflict-resolve", "none", "--conflict-loser", "num", "--max-delete", str(MAX_DELETE), "--resilient", "--recover",
+            "--backup-dir1", str(state / "backup" / today), "--backup-dir2", f"{right_backup}/{today}", *HIDDEN]
+    args += [value for name in excluded for value in ("--exclude", escape(name))]
+    args += ["--resync", "--resync-mode", "newer"] if first else []
+    args += ["--force"] if force else []
+    args += ["--dry-run", "--verbose"] if dry_run else []
+    result = rclone(*args)
+    if result.returncode:
+        if "too many deletes" in result.stderr:
+            raise SyncError(f"More than {MAX_DELETE}% of the files were deleted on one side. Nothing was changed. "
+                            "If you meant it, run again with --force. If not, restore them first.")
+        raise SyncError(f"bisync exit {result.returncode}: {result.stderr.strip()[-500:]}. If it asks for --resync, that deletes nothing.")
+    if dry_run:
+        changes = [line.split("NOTICE: ", 1)[1] for line in result.stderr.splitlines() if "Skipped " in line and "NOTICE: " in line]
+        log("🟢", f"DRY-RUN changes={len(changes)}" + "".join(f"\n   {line}" for line in changes))
+        return len(excluded)
+
+    # bisync has exited 0 after losing files, so check the result instead of trusting it.
+    with ThreadPoolExecutor() as pool:
+        after_left, after_right = map(keep, pool.map(listing, (left_root, right_root)))
+    if {name: info[0] for name, info in after_left.items()} != {name: info[0] for name, info in after_right.items()}:
+        differ = sorted(set(after_left) ^ set(after_right)) or ["sizes"]
+        raise SyncError(f"The folders still differ after syncing: {differ[:3]}. Older copies are in {state / 'backup'}.")
+    names_file.write_text(json.dumps(sorted(after_left), ensure_ascii=False))
+    for name in sorted(name for name in set(after_left) - set(left) if re.search(r"\.conflict\d+$", name)):
+        log("🟡", f"CONFLICT edited on both laptops. Keep one and delete the other: {name!r}")
+    log("🟢", f"OK files={len(after_left)} here=+{len(set(after_left) - set(left))}/-{len(set(left) - set(after_left))} "
+              f"there=+{len(set(after_right) - set(right))}/-{len(set(right) - set(after_right))}")
+    return len(excluded)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder", type=Path, help="folder on this laptop")
+    parser.add_argument("remote", help="the same folder on Plutonium, such as C:/Documents/calls")
+    parser.add_argument("--ssh-command", default="ssh -o BatchMode=yes Anand@plutonium")
+    parser.add_argument("--dry-run", action="store_true", help="show what would change")
+    parser.add_argument("--force", action="store_true", help=f"allow deleting more than {MAX_DELETE}%% of the files")
+    parser.add_argument("--resync", action="store_true", help="merge both sides afresh; deletes nothing")
+    args = parser.parse_args()
+    folder = args.folder.expanduser().resolve()
+    if not folder.is_dir():
+        parser.error(f"No such folder: {folder}")
+    if not re.match(r"[A-Za-z]:/", args.remote):
+        parser.error("Give Plutonium's folder with its drive, such as C:/Documents/calls")
+    # Define the remote here, so it needs no rclone config. shell_type none: don't run Unix commands on Windows.
+    os.environ |= {"RCLONE_CONFIG_PLUTONIUM_TYPE": "sftp", "RCLONE_CONFIG_PLUTONIUM_SSH": args.ssh_command, "RCLONE_CONFIG_PLUTONIUM_SHELL_TYPE": "none"}
+    key = re.sub(r"\W+", "-", str(folder)).strip("-")
+    state = DATA / key
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("🟡", f"WAIT {folder} is already syncing.")
+            return 0
+        try:
+            excluded = sync(str(folder), f"plutonium:/{args.remote}", f"plutonium:/{REMOTE_BACKUP}/{key}", state,
+                            dry_run=args.dry_run, force=args.force, resync=args.resync)
+        except SyncError as error:
+            log("🔴", f"ERROR {error}")
+            return 1
+    return 2 if excluded else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -9,6 +9,13 @@
 # that tree to SYNC_DIRS and individual files outside it to SYNC_FILES.
 DOCUMENTS_DIR=Documents
 
+# Folders inside Documents where Plutonium's changes also come back: sync-twoway
+# handles these, and the one-way copy leaves them alone. Otherwise it would
+# restore files that were renamed or deleted on Plutonium.
+TWOWAY_DIRS=(
+  calls
+)
+
 # Additional paths copied under C:\ with the same relative paths.
 SYNC_DIRS=(
   r2
@@ -554,6 +561,12 @@ log '🟢' "SYNC files=$file_mode"
 run_incremental() {
   local group=$1
   shift
+  if [[ "$group" == documents* ]]; then
+    for dir in "${TWOWAY_DIRS[@]}"; do
+      grep -zv "^$dir/" "$work/$group.list" >"$work/oneway.list" || true  # Exits 1 when nothing is left
+      mv -- "$work/oneway.list" "$work/$group.list"
+    done
+  fi
   if [[ -s "$work/$group.list" ]]; then
     run_sync "$group" --no-recursive --dirs --from0 --files-from="$work/$group.list" "$@"
   fi
@@ -567,6 +580,19 @@ documents_destination="Anand@plutonium:/sync-documents/"
 renamed_documents="$work/windows-renamed/$DOCUMENTS_DIR/"
 run_incremental documents "$HOME/$DOCUMENTS_DIR/" "$documents_destination"
 run_incremental documents-renamed "$renamed_documents" "$documents_destination"
+
+twoway_args=()
+[[ "$mode" != dry-run ]] || twoway_args=(--dry-run)
+for dir in "${TWOWAY_DIRS[@]}"; do
+  code=0
+  "$(dirname "$(realpath "$0")")/sync-twoway" "$HOME/$DOCUMENTS_DIR/$dir" "C:/$DOCUMENTS_DIR/$dir" \
+      --ssh-command "$ssh_cmd Anand@plutonium" "${twoway_args[@]}" >"$work/twoway.log" 2>&1 || code=$?
+  while read -r marker line; do
+    log "$marker" "TWOWAY folder=$dir $line"
+  done <"$work/twoway.log"
+  # Copy everything else first, then end non-zero so that it gets fixed.
+  (( code == 0 )) || skipped=$((skipped + 1))
+done
 
 # Stage links under the archive name so rsync --relative creates that directory.
 mkdir -p "$work/$GRAPHENE_ARCHIVE"
@@ -988,5 +1014,5 @@ fi
 
 if (( skipped )); then
   status=partial
-  fail 2 "Skipped $skipped unsafe paths listed above; synced everything else"
+  fail 2 "Skipped $skipped paths or folders listed above; synced everything else"
 fi

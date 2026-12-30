@@ -42,7 +42,10 @@ standalone services, and can run a health check.
   after a missed hour. Fish displays unread alerts on the next prompt.
 - `sync-plutonium.*`: hourly, one-way rsync of the entire
   `~/Documents/` on Graphene to `C:\Documents\` on Plutonium, and
-  `~/r2/` to `C:\r2\`.
+  `~/r2/` to `C:\r2\`. Folders in its `TWOWAY_DIRS`, such as `~/Documents/calls`,
+  sync both ways instead, with [`sync-twoway`](sync-twoway): it stops at mass
+  deletions, keeps deleted files under `~/.local/share/sanand-scripts/sync-twoway/`
+  on both laptops, and keeps both versions of a file edited on both.
   It also archives the selected Codex, Claude, and Copilot history/settings under
   `C:\graphene\`, takes a consistent snapshot of Copilot's SQLite store, and
   copies the selected private code directories and environment files listed in
