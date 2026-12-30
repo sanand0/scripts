@@ -1,0 +1,258 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer>=0.12"]
+# ///
+"""Run a command palette entry on this machine, without rofi.
+
+Reads the same rofi/rofi-commands.tsv as Ctrl+Alt+J. It never contacts the other laptop:
+entries whose host is another machine are refused here.
+
+\b
+Examples:
+    flow ls
+    flow ls --format json | jaq -r '.[].id'
+    flow run accept-invites
+    flow run meet-transcribe TDS
+    flow run meet-transcribe            # lists recent recordings to pick from
+    flow run audio-transcribe --dry-run
+    flow choices meet-transcribe        # the same list as JSON, for a web page or an agent
+"""
+from __future__ import annotations
+
+import contextlib
+import difflib
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Annotated, Literal
+
+import typer
+
+HERE = Path(__file__).resolve().parent
+REGISTRY = Path(os.environ.get("ROFI_COMMANDS_REGISTRY", HERE / "rofi/rofi-commands.tsv"))
+WINDOWS = os.name == "nt"
+# Windows has Fish only through Cygwin, which needs a login shell to find its own tools.
+FISH = ["C:/cygwin/bin/fish.exe", "-l"] if WINDOWS else ["fish"]
+# Code and arguments travel as environment variables: Cygwin re-parses quotes and * on a Windows command line.
+RUNNER = "set -q FLOW_ARGS; and set -g argv (string split \\n -- $FLOW_ARGS); eval $FLOW_CODE"
+app = typer.Typer(add_completion=False, help=__doc__, no_args_is_help=True, rich_markup_mode=None)
+
+
+@dataclass
+class Command:
+    id: str
+    label: str
+    mode: str
+    cwd: str
+    command: str
+    host: str
+    inputs: list[str]
+    lock: str
+    requires: list[str]
+
+    @property
+    def here(self) -> bool:
+        return self.host.lower() in ("*", socket.gethostname().lower())
+
+
+def log(message: str) -> None:
+    typer.echo(message, err=True)
+
+
+def interactive() -> bool:
+    """Whether someone can answer a question. On Windows, stdin alone looks like a terminal even when it is NUL."""
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def fail(message: str, code: int = 2) -> typer.Exit:
+    log(f"🔴 {message}")
+    return typer.Exit(code)
+
+
+def commands() -> list[Command]:
+    """Entries with a stable ID. Column meanings are at the top of the registry."""
+    rows = []
+    for line in REGISTRY.read_text(encoding="utf-8").splitlines():
+        fields = line.split("\t")
+        if line.startswith("#") or len(fields) < 6:
+            continue  # Rows without an ID are legacy Bash snippets, which only rofi runs.
+        label, mode, cwd, command, ident, host, inputs, lock, requires = (fields + [""] * 9)[:9]
+        rows.append(Command(ident, label, mode, cwd, command, host,
+                            [name for name in inputs.split(",") if name], lock, requires.split()))
+    return rows
+
+
+def find(ident: str) -> Command:
+    rows = commands()
+    item = next((row for row in rows if row.id == ident), None)
+    if item is None:
+        # People remember the script's name, such as meetcall, more than the entry's ID.
+        near = [row.id for row in rows if row.command.split()[0] == ident] or difflib.get_close_matches(
+            ident, [row.id for row in rows], 1, 0.4)
+        raise fail(f"No command {ident!r}. " + (f"Did you mean: flow run {near[0]}" if near else "Run: flow ls"))
+    if not item.here:
+        raise fail(f"{ident} runs only on {item.host}. This is {socket.gethostname()}.")
+    return item
+
+
+def state_dir() -> Path:
+    """Shared with rofi-commands.py, so both see the same locks, usage counts and ignored recordings."""
+    path = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "sanand-scripts/rofi-commands"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def journal(item: Command, status: str, run: str, start: float, code: int | None = None) -> None:
+    end = None if status == "launched" else time.time()
+    row = dict(action=f"command:{item.id}", mode="flow", status=status, run=run, start=start, end=end,
+               exit_status=code, duration=None if end is None else round(end - start, 3))
+    with (state_dir() / "usage.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+
+
+@contextlib.contextmanager
+def locked(item: Command, args: list[str]) -> Iterator[None]:
+    """Hold the entry's lock, named as rofi-commands.py names it."""
+    if not item.lock:
+        yield
+        return
+    name = item.lock
+    if name == "audio-transcription" and args:
+        name += "-" + hashlib.sha256(Path(args[0]).stem.encode()).hexdigest()
+    with (state_dir() / f"lock-{name}").open("a") as handle:
+        try:
+            if WINDOWS:
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise fail(f"Already running: {item.label}", 1) from None
+        yield
+
+
+def script(name: str, *args: str) -> str:
+    """Output of a sibling script. Windows can't start one from its #! line, so go through uv."""
+    result = subprocess.run(["uv", "run", "--script", str(HERE / name), *args], stdout=subprocess.PIPE,
+                            encoding="utf-8", env=os.environ | {"PYTHONUTF8": "1"})
+    if result.returncode:
+        raise fail(f"{name} failed with exit {result.returncode}. Run: {name} {' '.join(args)}", 1)
+    return result.stdout
+
+
+def choices_for(kind: str) -> list[dict]:
+    """What can be picked for an input, as {label, args}. Empty when it is free text."""
+    if kind == "meet":
+        log("Looking for meetings to transcribe (about 30s)…")
+        path = state_dir() / "ignored.json"
+        ignored = set(json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else set()
+        rows = json.loads(script("meetcall", "--scan", "--days", "14", "--list-pending"))
+        return [{"label": row["label"], "args": row["args"]} for row in rows
+                if not any(f"meet:{arg.removeprefix('--event-id=')}" in ignored for arg in row["args"])]
+    if kind == "audio":
+        log("Looking for audio to transcribe…")
+        paths = [Path(line.split("\t")[1]) for line in script("call", "--list-changes").splitlines() if "\t" in line]
+        return [{"label": path.name, "args": [str(path)]} for path in sorted(paths, reverse=True)]
+    return []
+
+
+def ask_number(label: str, count: int, default: int | None = None) -> int:
+    while not 1 <= (number := typer.prompt(label, default=default, type=int, err=True)) <= count:
+        log(f"Enter a number from 1 to {count}.")
+    return number
+
+
+def ask(kind: str) -> list[str]:
+    rows = choices_for(kind)
+    if not rows and kind in ("meet", "audio"):
+        raise fail("Nothing is waiting to be transcribed.", 1)
+    if not rows:
+        return [typer.prompt(kind.capitalize(), err=True).strip()]
+    for index, row in enumerate(rows[:30], 1):
+        log(f"{index:3} {row['label']}")
+    return rows[ask_number("Number", min(30, len(rows))) - 1]["args"]
+
+
+def check(item: Command, args: list[str]) -> list[str]:
+    """Fill in and validate the arguments an entry expects."""
+    if not args and item.inputs:
+        if not interactive():
+            raise fail(f"{item.id} needs: {', '.join(item.inputs)}. See the options with: flow choices {item.id}")
+        args = [value for kind in item.inputs for value in ask(kind)]
+    if any(ord(char) < 32 or ord(char) == 127 for value in args for char in value):
+        raise fail("Arguments can't contain line breaks or control characters.")
+    if item.inputs == ["meet"]:  # Takes a title, or the options that `flow choices` prints
+        return args if args[0].startswith("-") else ["--", *args]
+    if len(args) != len(item.inputs) or not all(args):
+        raise fail(f"{item.id} takes {len(item.inputs)} argument(s){': ' if item.inputs else ''}"
+                   f"{', '.join(item.inputs)}. Got {len(args)}.")
+    return args
+
+
+@app.command("ls")
+def ls(everywhere: Annotated[bool, typer.Option("--all", help="Include commands that run only on the other laptop.")] = False,
+       fmt: Annotated[Literal["text", "tsv", "json"] | None, typer.Option("--format", help="Default: text in a terminal, else tsv.")] = None) -> None:
+    """List the commands that run on this machine."""
+    rows = [row for row in commands() if everywhere or row.here]
+    if fmt == "json":
+        typer.echo(json.dumps([asdict(row) | {"here": row.here} for row in rows], ensure_ascii=False, indent=1))
+        return
+    width = max((len(row.id) for row in rows), default=0)
+    for row in rows:
+        inputs = ",".join(row.inputs)
+        if (fmt or ("text" if sys.stdout.isatty() else "tsv")) == "tsv":
+            typer.echo("\t".join((row.id, row.host, inputs, row.label)))
+        else:
+            typer.echo(f"{row.id:{width}}  {row.label}{f'  [{inputs}]' if inputs else ''}")
+
+
+@app.command()
+def choices(ident: Annotated[str, typer.Argument(metavar="ID")]) -> None:
+    """Print what an entry asks for, and the options for each input, as JSON."""
+    item = find(ident)
+    typer.echo(json.dumps([{"input": kind, "choices": choices_for(kind)} for kind in item.inputs], ensure_ascii=False))
+
+
+@app.command(context_settings={"ignore_unknown_options": True})
+def run(ident: Annotated[str, typer.Argument(metavar="ID", help="From: flow ls")],
+        args: Annotated[list[str] | None, typer.Argument(help="Values for its inputs. Asks if omitted.")] = None,
+        dry_run: Annotated[bool, typer.Option("--dry-run", help="Print what would run, as JSON.")] = False) -> None:
+    """Run an entry here and exit with its exit code."""
+    item = find(ident)
+    args = check(item, args or [])
+    cwd = Path(item.cwd).expanduser()
+    if dry_run:
+        typer.echo(json.dumps({"command": item.command, "args": args, "cwd": str(cwd)}, ensure_ascii=False))
+        return
+    requires = "".join(f"type -q -- {name}; or begin; echo 'Missing command: {name}' >&2; exit 127; end\n"
+                       for name in item.requires)
+    env = os.environ | {"FLOW_CODE": requires + item.command} | ({"FLOW_ARGS": "\n".join(args)} if args else {})
+    with locked(item, args):
+        run_id, start = uuid.uuid4().hex, time.time()
+        journal(item, "launched", run_id, start)
+        log(f"▶ {item.label}")
+        try:
+            status = subprocess.run([*FISH, "-c", RUNNER], cwd=cwd, env=env).returncode
+        except KeyboardInterrupt:
+            status = 130
+        outcome = "completed" if not status else "interrupted" if status in (129, 130, 143) or status < 0 else "failed"
+        journal(item, outcome, run_id, start, status)
+    log(f"{'🔴' if status else '🟢'} {item.label} · exit {status} · {time.time() - start:.0f}s")
+    raise typer.Exit(status)
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # Windows pipes default to a legacy code page
+    app()

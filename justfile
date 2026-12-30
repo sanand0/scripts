@@ -10,7 +10,7 @@ fastmcp := "3.4.7"
 verify: test
 
 # Run the complete test suite, failing on the first test module with an error.
-test: test-git-sync test-drivegit test-agentlog test-updateprompts test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-chatgpt-space test-concur test-darwinbox test-feedlysync test-browsing-history test-fish-usage test-chatcli test-claudecli test-geminicli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-usage test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-music-intro test-phone-wireless test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-weekly test-citeshift test-call test-meetcall test-meetjobs test-meetprep test-callprompt test-transcribe test-translate test-timestamp
+test: test-git-sync test-drivegit test-agentlog test-updateprompts test-ai-usage test-backup-chatgpt test-backup-google test-backup-observability test-backup-twitter test-backup-whatsapp test-wabackup test-chatgpt-space test-concur test-darwinbox test-feedlysync test-flow test-browsing-history test-fish-usage test-chatcli test-claudecli test-geminicli test-codextags test-context test-memory test-mail-archive test-daily-activities test-servicestatus test-usage test-edge test-htmlemail test-linkedin test-linkedin-api test-mcpserver test-musictag test-music-intro test-phone-wireless test-phonerecordings test-podcast test-prompt test-rofi test-run-at test-skilluse test-summarize-blog-tags test-summarize-transcript test-weekly test-citeshift test-call test-meetcall test-meetjobs test-meetprep test-callprompt test-transcribe test-translate test-timestamp
 
 # Test safe Git reconciliation with disposable local repositories.
 test-git-sync:
@@ -63,6 +63,10 @@ test-chatgpt-space:
 # Run offline Feedly auth, pagination, and archive tests.
 test-feedlysync:
     {{ pytest }} --with typer --with httpx --with python-dotenv pytest -q tests/test_feedlysync.py
+
+# Run the palette command runner tests. Argument tests need Fish.
+test-flow:
+    {{ pytest }} --with typer pytest -q tests/test_flow.py
 
 # Run the browsing history tests.
 test-browsing-history:
@@ -151,6 +155,10 @@ test-music-intro:
 # Run phone SSH/USB sync tests against an isolated phone filesystem.
 test-phone-wireless:
     {{ pytest }} --with typer pytest -q tests/test_phone_wireless.py
+
+# Run phone recording naming, saving and resume tests without a phone or Gemini calls.
+test-phonerecordings:
+    {{ pytest }} --with typer --with tzdata pytest -q tests/test_phonerecordings.py
 
 # Run the podcast tests.
 test-podcast:

@@ -192,7 +192,8 @@ abbr --add mic-volume 'wpctl set-volume @DEFAULT_AUDIO_SOURCE@'
 abbr --add phonescreen 'scrcpy --tcpip=redmi-note-14-pro-5g --keep-active --no-audio'
 
 # Hidden files include Android's .trashed-* files. --backup keeps any same-named file in ~/Downloads as FILE~
-function phonerecordings --description "Move screen & audio recordings from phone to ~/Downloads"
+# The phonerecordings script names and transcribes one recording, and keeps it on the phone. This moves the original files.
+function phonerecordings-move --description "Move screen & audio recordings from phone to ~/Downloads"
     rsync -rtvh --progress --omit-dir-times --exclude='.*' --backup --remove-source-files \
         termux-phone:storage/dcim/ScreenRecorder/ \
         :storage/shared/Recordings/ \

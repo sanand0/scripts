@@ -1,5 +1,5 @@
 # Label | final mode | working directory | trusted Fish code | stable ID | host | inputs | lock | required commands
-# Fields are tab-separated. The last three are optional. Host "*" means any host.
+# Fields are tab-separated. The last three are optional. Host "*" means any host: use it once the command works on Windows too.
 # Inputs: title, meet, audio, caption, timezone, duration. Values are passed in $argv.
 # Locks serialize palette runs with the same lock name. Dependencies are space-separated.
 # Legacy rows: Label | terminal/background | working directory | trusted Bash code.
@@ -16,12 +16,13 @@ Copy previously played song name	background	~/Music	set -l song (ug -v / music-h
 Create meeting notes and record audio	terminal	~	meeting "$argv[1]"	meeting-notes	graphene	title	audio-recording	meeting ffmpeg code
 Start audio recording	terminal	~	record	record-audio	graphene		audio-recording	record ffmpeg
 Transcribe callprompt output	terminal	~/Downloads	bash ~/Downloads/transcribe.sh	transcribe-sh	graphene		transcribe-sh	call
-Transcribe a Google Meet recording	terminal	~/code/scripts	meetcall $argv	meet-transcribe	graphene	meet		meetcall
-Transcribe a local audio recording	terminal	~/code/scripts	call -- "$argv[1]"	audio-transcribe	graphene	audio	audio-transcription	call
-Find untranscribed meetings	result	~/code/scripts	meetcall --scan --days 3 --dry-run	meet-pending	graphene			meetcall
-List pending or incomplete transcripts	result	~/code/scripts	call --list-changes	transcript-changes	graphene			call
+Transcribe a Google Meet recording	terminal	~/code/scripts	meetcall $argv	meet-transcribe	*	meet		meetcall
+Transcribe a phone recording	terminal	~	phonerecordings	phone-transcribe	*		phone-recording	phonerecordings
+Transcribe a local audio recording	terminal	~/code/scripts	call -- "$argv[1]"	audio-transcribe	*	audio	audio-transcription	call
+Find untranscribed meetings	result	~/code/scripts	meetcall --scan --days 3 --dry-run	meet-pending	*			meetcall
+List pending or incomplete transcripts	result	~/code/scripts	call --list-changes	transcript-changes	*			call
 Prepare pending transcription prompts	terminal	~/code/scripts	callprompt	callprompt-run	graphene		callprompt	callprompt
-Preview pending transcription matches	result	~/code/scripts	callprompt --dry-run	callprompt-preview	graphene			callprompt
+Preview pending transcription matches	result	~/code/scripts	callprompt --dry-run	callprompt-preview	*			callprompt
 Prepare a specific transcription	terminal	~/code/scripts	callprompt --audio "$argv[1]" --caption "$argv[2]"	callprompt-specific	graphene	audio,caption	callprompt	callprompt
 Find free meeting slots this week	result	~/code/scripts	freeslots.py --days 7	free-slots	graphene			freeslots.py
 Find free meeting slots for someone	result	~/code/scripts	freeslots.py --days 7 --timezone "$argv[1]" --duration "$argv[2]"	free-slots-person	graphene	timezone,duration		freeslots.py
@@ -42,10 +43,10 @@ Check all background jobs	result	~/code/scripts	servicestatus	jobs-all	graphene	
 Inspect scheduled job logs	terminal	~	timers	job-logs	graphene			timers
 Review email archive queue	result	~/code/scripts	mail-archive --queue	mail-queue	graphene			mail-archive
 Check email archive completeness	result	~/code/scripts	mail-archive --completeness	mail-completeness	graphene			mail-archive
-Accept calendar invites	background	~/code/scripts	accept-invites	accept-invites	graphene			accept-invites
+Accept calendar invites	background	~/code/scripts	accept-invites	accept-invites	*			accept-invites
 Refresh personal context index	terminal	~/code/scripts	context.py rebuild	context-refresh	graphene		context-index	context.py
 Refresh Rofi file index	background	~/code/scripts	./daily-activities --refresh-file-index	file-index	graphene
-Check Tailscale connectivity	result	~	tailscale status	tailscale-status	graphene			tailscale
+Check Tailscale connectivity	result	~	tailscale status	tailscale-status	*			tailscale
 Show disk usage	terminal	~	gdu ~	disk-usage	graphene			gdu
 Open scripts in VS Code	background	~/code/scripts	code --reuse-window .	scripts-code	graphene			code
 Open Plutonium in VS Code	background	~	code --folder-uri vscode-remote://ssh-remote+plutonium/C:/code/scripts	plutonium-code	graphene			code

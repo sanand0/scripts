@@ -1,0 +1,298 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["typer>=0.12", "tzdata; sys_platform == 'win32'"]
+# ///
+"""Name a screen or audio recording on my phone, save its audio in ~/Documents/calls and transcribe it.
+
+The phone extracts the audio and sends only that, over SSH. The recording stays on the phone.
+Rerun to resume: audio that is already saved is not copied again.
+
+\b
+Examples:
+    phonerecordings                                # pick one and name it
+    phonerecordings --list --format json | jaq '.[] | select(.status == "new")'
+    phonerecordings latest --title "Course ideation"
+    phonerecordings 09-19-06 --title "Course ideation" --prompt "Speakers: ..." --dry-run
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Annotated, Literal
+
+import typer
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import sanand_observability as obs
+
+HOST = os.environ.get("PHONE_SSH_HOST", "termux-phone")
+# On Windows, only Git's SSH client is set up to reach the phone, and it needs HOME to find its keys.
+SSH = "C:/Program Files/Git/usr/bin/ssh.exe" if os.name == "nt" else "ssh"
+FOLDERS = ["DCIM/ScreenRecorder", "Recordings", "MIUI/sound_recorder"]
+SUFFIXES = {".mp4", ".mkv", ".3gp", ".m4a", ".mp3", ".aac", ".amr", ".wav", ".ogg", ".opus"}
+CALLS = Path.home() / "Documents/calls"
+NOTES = Path.home() / "Dropbox/notes/transcripts"
+CACHE = Path.home() / ".cache/sanand-scripts/phonerecordings"
+TAG = "phone_source"  # Opus tag naming the phone file, so a renamed copy is still recognized
+# One command at a time: Android kills Termux, with its SSH server, above 32 processes.
+LIST = """cd /sdcard || exit 1
+date +%z
+find {folders} -type f -not -path '*/.*' -printf '%T@\\t%s\\t%p\\n' 2>/dev/null | sort -rn | head -n {limit} |
+while IFS=$'\\t' read -r time size path; do
+  seconds=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$path" </dev/null 2>/dev/null)
+  printf '%s\\t%s\\t%s\\t%s\\n' "$time" "$size" "$seconds" "$path"
+done
+echo END"""
+
+
+def log(message: str) -> None:
+    typer.echo(message, err=True)
+
+
+def interactive() -> bool:
+    """Whether someone can answer a question. On Windows, stdin alone looks like a terminal even when it is NUL."""
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def fail(message: str, code: int = 1) -> typer.Exit:
+    log(f"🔴 {message}")
+    return typer.Exit(code)
+
+
+def phone(script: str, output: int | object = subprocess.PIPE) -> bytes:
+    """Run Bash on the phone. The script goes through stdin, since the phone's login shell is Fish."""
+    result = subprocess.run(
+        [SSH, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+         "-o", "ServerAliveInterval=15", HOST, "exec bash -s"],
+        input=script.encode(), stdout=output, stderr=subprocess.PIPE, env=os.environ | {"HOME": str(Path.home())})
+    if result.returncode:
+        error = result.stderr.decode("utf-8", "replace").strip()
+        if re.search(r"timed out|no route|unreachable|resolve", error, re.I):
+            raise fail("The phone is offline. Check Tailscale on the phone, then rerun.")
+        if "refused" in error:
+            raise fail("Termux's SSH server is off. In Termux run: ~/.termux/boot/start-sshd")
+        raise fail(f"The phone reported: {error[-500:] or f'exit {result.returncode}'}")
+    return result.stdout
+
+
+def probe(path: Path) -> dict:
+    """Duration and tags of a local audio file."""
+    result = subprocess.run(["ffprobe", "-v", "error", "-show_entries", f"format=duration:stream_tags={TAG}",
+                             "-of", "json", str(path)], capture_output=True, encoding="utf-8")
+    data = json.loads(result.stdout or "{}")
+    tags = {key.lower(): value for stream in data.get("streams", []) for key, value in stream.get("tags", {}).items()}
+    return {"seconds": float(data.get("format", {}).get("duration") or 0), "source": tags.get(TAG)}
+
+
+def parse(text: str) -> list[dict]:
+    """Recordings from LIST's output, newest first."""
+    zone, *lines = text.splitlines()
+    if not lines or lines[-1] != "END":
+        raise fail("The connection dropped while listing recordings. Rerun.")
+    tz = dt.datetime.strptime(zone, "%z").tzinfo
+    rows = []
+    for line in lines[:-1]:
+        modified, size, seconds, path = line.split("\t", 3)
+        if Path(path).suffix.lower() not in SUFFIXES:
+            continue
+        seconds = float(seconds) if re.fullmatch(r"[\d.]+", seconds) else 0
+        # Screen recordings are named by start time. Others are last written when they end.
+        named = re.search(r"(\d{4})-(\d\d)-(\d\d)-(\d\d)-(\d\d)-(\d\d)", path)
+        start = (dt.datetime(*map(int, named.groups()), tzinfo=tz) if named
+                 else dt.datetime.fromtimestamp(float(modified) - seconds, tz))
+        rows.append({"path": path, "start": start.isoformat(timespec="seconds"), "seconds": round(seconds), "bytes": int(size)})
+    return sorted(rows, key=lambda row: row["start"], reverse=True)
+
+
+def has_transcript(note: Path) -> bool:
+    """Whether call finished this note. An interrupted one says so in its frontmatter."""
+    return note.exists() and not re.search(r"^transcription_status:\s*['\"]?incomplete", note.read_text(encoding="utf-8"), re.M)
+
+
+def add_status(rows: list[dict], calls: Path, notes: Path) -> list[dict]:
+    """Mark each new, saved (audio only), transcribed or unreadable. Only same-day audio is opened."""
+    sources: dict[str, dict[str, Path]] = {}
+    for row in rows:
+        day = row["start"][:10]
+        if day not in sources:
+            sources[day] = {source: path for path in calls.glob(f"{day} *.opus") if (source := probe(path)["source"])}
+        audio = sources[day].get(row["path"])
+        row["audio"] = str(audio) if audio else None
+        row["status"] = ("transcribed" if audio and has_transcript(notes / f"{audio.stem}.md") else "saved" if audio
+                         else "new" if row["seconds"] else "unreadable")
+    return rows
+
+
+def recordings(limit: int, calls: Path, notes: Path) -> list[dict]:
+    log("Reading recordings from the phone…")
+    script = LIST.format(folders=" ".join(FOLDERS), limit=limit)
+    return add_status(parse(phone(script).decode("utf-8", "replace")), calls, notes)
+
+
+def clean_title(title: str, day: str) -> str:
+    """A name both laptops can store. Matches how meetcall names meetings."""
+    title = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]|\s+-\s+', " ", title.removeprefix(day))
+    return " ".join(title.split()).strip(". ")[:150]
+
+
+def suggest_title(row: dict) -> str:
+    """The calendar event that covers most of the recording, or nothing: a nearby meeting is a wrong name."""
+    start = dt.datetime.fromisoformat(row["start"])
+    end = start + dt.timedelta(seconds=row["seconds"])
+    config = Path.home() / ".config"
+    accounts = [config / "gws", *(p for p in config.glob("gws-*@*") if (p / "credentials.enc").exists())]
+    params = json.dumps({"calendarId": "primary", "timeMin": start.isoformat(), "timeMax": end.isoformat(),
+                         "singleEvents": True, "fields": "items(summary,start,end)"})
+
+    def events(account: Path) -> list[dict]:
+        try:
+            result = subprocess.run(["gws", "calendar", "events", "list", "--params", params], capture_output=True, check=True,
+                                    encoding="utf-8", timeout=20, env=os.environ | {"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": str(account)})
+            return json.loads(result.stdout).get("items", [])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            log(f"🟡 Could not read the calendar in {account.name}")
+            return []
+
+    def overlap(event: dict) -> float:
+        begin, finish = (dt.datetime.fromisoformat(event[key]["dateTime"]) for key in ("start", "end"))
+        return (min(end, finish) - max(start, begin)).total_seconds()
+
+    with ThreadPoolExecutor() as pool:
+        found = [event for items in pool.map(events, accounts) for event in items
+                 if "dateTime" in event["start"] and event.get("summary")]
+    best = max(found, key=overlap, default=None)
+    return clean_title(best["summary"], row["start"][:10]) if best and overlap(best) > row["seconds"] / 2 else ""
+
+
+def describe(row: dict) -> str:
+    start = dt.datetime.fromisoformat(row["start"])
+    minutes, seconds = divmod(row["seconds"], 60)
+    return f"{start:%a %d %b %H:%M}  {minutes:3}m {seconds:02}s  {row['status']:11}  {Path(row['path']).name}"
+
+
+def ask_number(label: str, count: int, default: int | None = None) -> int:
+    while not 1 <= (number := typer.prompt(label, default=default, type=int, err=True)) <= count:
+        log(f"Enter a number from 1 to {count}.")
+    return number
+
+
+def choose(rows: list[dict], query: str | None) -> dict:
+    if query:
+        matches = rows[:1] if query == "latest" else [row for row in rows if query.lower() in row["path"].lower()]
+        if len(matches) != 1:
+            raise fail(f"{len(matches)} recordings match {query!r}. Run: phonerecordings --list", 2)
+        return matches[0]
+    if not interactive():
+        raise fail('Say which recording and its title: phonerecordings latest --title "..."', 2)
+    for index, row in enumerate(rows, 1):
+        log(f"{index:3}  {describe(row)}")
+    default = next((index for index, row in enumerate(rows, 1) if row["status"] == "new"), 1)
+    return rows[ask_number("Which recording", len(rows), default) - 1]
+
+
+def target_for(row: dict, title: str | None, calls: Path) -> Path:
+    """Where to save the audio. Asks for a title if there is none."""
+    day = row["start"][:10]
+    if title is None:
+        if not interactive():
+            raise fail('Add a title: --title "..."', 2)
+        log("Checking the calendar for a title…")
+        title = typer.prompt("Title", default=suggest_title(row) or None, err=True)
+    name = clean_title(title, day)
+    if not name:
+        raise fail("The title is empty. Use letters or numbers.", 2)
+    target = calls / f"{day} {name}.opus"
+    # Compare without case: names that differ only by case collide on Windows, and lose a file when synced.
+    clash = next((path for path in calls.glob(f"{day} *") if path.stem.casefold() == target.stem.casefold()), None)
+    if clash:
+        raise fail(f"{clash.name} already exists. Choose another title.", 2)
+    return target
+
+
+def fetch(row: dict, target: Path) -> None:
+    """Extract the audio on the phone and save it, only if it is complete. Encoder settings match `opus` in setup.fish."""
+    source = row["path"]
+    script = (f"cd /sdcard && ffmpeg -nostdin -v error -i {shlex.quote(source)} -map 0:a:0 -map_metadata -1 "
+              "-c:a libopus -b:a 12k -ac 1 -application voip -vbr on -compression_level 10 "
+              f"-metadata:s:a:0 {TAG}={shlex.quote(source)} -f opus -")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=CACHE) as folder:
+        temporary = Path(folder) / "audio.opus"
+        with temporary.open("wb") as output:
+            phone(script, output)
+        seconds = probe(temporary)["seconds"]
+        if abs(seconds - row["seconds"]) > max(3, row["seconds"] * 0.02):
+            raise fail(f"Got {seconds:.0f}s of audio from a {row['seconds']}s recording. Nothing was saved. Rerun.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(temporary, target)
+
+
+def main(
+    recording: Annotated[str | None, typer.Argument(help="Part of its file name, or 'latest'. Asks if omitted.")] = None,
+    title: Annotated[str | None, typer.Option(help="Name for the audio and transcript, without the date.")] = None,
+    prompt: Annotated[str | None, typer.Option(help="Speaker names and context, passed to call.")] = None,
+    transcribe: Annotated[bool, typer.Option(help="Transcribe with call after saving the audio.")] = True,
+    list_only: Annotated[bool, typer.Option("--list", help="List recordings and stop.")] = False,
+    fmt: Annotated[Literal["text", "json"], typer.Option("--format", help="For --list and --dry-run.")] = "text",
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=200, help="How many recent recordings to look at.")] = 20,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show what would be saved, and stop.")] = False,
+    calls: Annotated[Path, typer.Option(help="Folder for the audio.")] = CALLS,
+    out: Annotated[Path, typer.Option(help="Folder for the transcript.")] = NOTES,
+) -> None:
+    rows = recordings(limit, calls, out)
+    if list_only:
+        typer.echo(json.dumps(rows, ensure_ascii=False, indent=1) if fmt == "json" else "\n".join(map(describe, rows)))
+        return
+    if not rows:
+        raise fail(f"No recordings on the phone in {', '.join(FOLDERS)}.")
+    row = choose(rows, recording)
+    if row["status"] == "unreadable":
+        raise fail(f"Can't read {row['path']}. Is it still recording?")
+    if row["audio"]:
+        target = Path(row["audio"])
+        log(f"Already saved as {target.name}")
+        if title and clean_title(title, row["start"][:10]) != target.stem[11:]:
+            raise fail(f"To rename it, rename both the audio and its transcript: {target}", 2)
+    else:
+        target = target_for(row, title, calls)
+    if dry_run:
+        plan = {"recording": row["path"], "audio": str(target), "note": str(out / f"{target.stem}.md"),
+                "transcribe": transcribe and row["status"] != "transcribed"}
+        typer.echo(json.dumps(plan, ensure_ascii=False) if fmt == "json" else "\n".join(f"{k}: {v}" for k, v in plan.items()))
+        return
+    if not row["audio"]:
+        log(f"Extracting {row['seconds'] / 60:.0f} min of audio on the phone…")
+        with obs.meeting_stage(target.stem, "opus", inputs=[row["path"]], outputs=[str(target)]):
+            fetch(row, target)
+        log(f"🟢 Saved {target}")
+    note = out / f"{target.stem}.md"
+    if row["status"] == "transcribed":  # call would pay to redo it if the audio was renamed or came from the other laptop
+        log(f"🟢 Already transcribed: {note}")
+        return
+    if not transcribe:
+        return
+    # Windows can't start a script from its #! line, so go through uv on both laptops.
+    command = ["uv", "run", "--script", str(HERE / "call"), str(target), "--out", str(out)]
+    status = subprocess.run([*command, *(["--prompt", prompt] if prompt else [])]).returncode
+    if status:
+        raise fail(f'Not transcribed, but the audio is saved. Retry with: call "{target.stem}"', status)
+    log(f"🟢 Transcribed: {note}")
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # Windows pipes default to a legacy code page
+    app = typer.Typer(add_completion=False, rich_markup_mode=None)
+    app.command(help=__doc__)(main)
+    app()
