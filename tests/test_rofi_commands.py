@@ -189,9 +189,12 @@ class CommandTests(unittest.TestCase):
         caption.touch()
         item = MODULE.Item("Prepare", "command", inputs=("audio", "caption"))
         with patch.dict(os.environ, {"HOME": str(self.home)}):
-            with patch.object(MODULE, "pick", side_effect=[0, None]):
+            def first(prompt, load, *options):
+                return next(iter(load()[1]))
+
+            with patch.object(MODULE, "pick_row", side_effect=[MODULE.Row("a", "a", ["a"]), None]):
                 self.assertIsNone(MODULE.collect_inputs(item))
-            with patch.object(MODULE, "pick", side_effect=[0, 0]):
+            with patch.object(MODULE, "pick_row", side_effect=first):
                 self.assertEqual([str(filename), str(caption)], MODULE.collect_inputs(item))
 
     def test_missing_command_and_failed_device_are_reported(self):
@@ -238,6 +241,49 @@ class CommandTests(unittest.TestCase):
         self.assertEqual([second, first], MODULE.ordered([first, second], history, now))
         self.assertEqual([first, second], MODULE.ordered([first, second], [], now))
 
+    def fake_rofi(self, *replies):
+        """Install a Rofi that logs each menu's rows and answers with (exit status, output)."""
+        for index, (status, output) in enumerate(replies):
+            (self.home / f"reply{index}").write_text(output)
+            (self.home / f"status{index}").write_text(str(status))
+        rofi = self.home / "rofi"
+        rofi.write_text(f"""#!/bin/bash
+cd '{self.home}'; n=$(ls menu* 2>/dev/null | wc -l)
+cat > "menu$n"; cat "reply$n"; exit "$(cat "status$n")"
+""")
+        rofi.chmod(0o755)
+        return patch.dict(os.environ, {"PATH": f"{self.home}:{os.environ['PATH']}", "XDG_STATE_HOME": str(self.home)})
+
+    def menu(self, index):
+        return (self.home / f"menu{index}").read_text().splitlines()
+
+    def test_ctrl_enter_ignores_and_restores_rows(self):
+        rows = [MODULE.Row(f"meet:{name}", name, [name]) for name in ("A", "B", "C")]
+        load = lambda: ("Choose", iter(rows))  # noqa: E731
+        # Ignore A, then cancel its action menu, then restore it, then choose the first row.
+        with self.fake_rofi((10, "0:A"), (0, "0"), (10, "2:A"), (1, ""), (10, "2:A"), (0, "0"), (0, "0:A")):
+            self.assertEqual(rows[0], MODULE.pick_row("Pick", load))
+            self.assertEqual(set(), MODULE.ignored_keys())
+        self.assertEqual(["A", "B", "C"], self.menu(0))
+        self.assertEqual(["Ignore"], self.menu(1))
+        self.assertEqual(["B", "C", "🚫 IGNORED  ·  A"], self.menu(2))
+        self.assertEqual(["Un-ignore"], self.menu(3))
+        self.assertEqual(self.menu(2), self.menu(4))
+        self.assertEqual(["A", "B", "C"], self.menu(6))
+
+    def test_ignored_meetings_stay_below_late_arrivals_and_remain_selectable(self):
+        old, new = ({"label": name, "args": [f"--event-id={name}", "--account=x"]} for name in ("old", "new"))
+        with self.fake_rofi((0, "1:old")), patch.object(MODULE, "detach"), patch.object(
+            MODULE, "cached_meetings", side_effect=[([old], MODULE.MEET_CACHE_TTL), ([old, new], 0)]
+        ):
+            MODULE.set_ignored("meet:old", True)
+            self.assertEqual(old["args"], MODULE.pick_meeting())
+        self.assertEqual(["new", "🚫 IGNORED  ·  old"], self.menu(0))
+
+    def test_meeting_picker_returns_typed_title(self):
+        with self.fake_rofi((0, "-1: New: title ")), patch.object(MODULE, "cached_meetings", return_value=([], 0)):
+            self.assertEqual(["--", "New: title"], MODULE.pick_meeting())
+
     def test_audio_picker_hides_complete_notes_and_keeps_incomplete_ones(self):
         notes = self.home / "Dropbox/notes/transcripts"
         notes.mkdir(parents=True)
@@ -248,9 +294,9 @@ class CommandTests(unittest.TestCase):
             path.touch()
         with patch.dict(os.environ, {"HOME": str(self.home)}), patch.object(
             MODULE, "audio_files", return_value=records
-        ), patch.object(MODULE, "pick", return_value=None) as pick:
+        ), patch.object(MODULE, "pick_row", return_value=None) as pick:
             MODULE.collect_inputs(MODULE.Item("Audio", "command", inputs=("audio",)))
-        labels = pick.call_args.args[1]
+        labels = [row.label for row in pick.call_args.args[1]()[1]]
         self.assertEqual({"Partial.opus", "Missing.opus"}, {label.split()[0] for label in labels})
 
     def test_checked_in_registry_has_unique_ids_and_valid_fish(self):

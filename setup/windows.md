@@ -257,6 +257,7 @@ $tools = @(
   'github:junegunn/fzf'
   'github:pnpm/pnpm'
   'github:walles/moor'
+  'github:openclaw/wacli'
   'github:Genivia/ugrep'                 # ug; not in mise's registry
   'github:phiresky/ripgrep-all@0.10.9'   # rga; 0.10.10 has no Windows build
 )

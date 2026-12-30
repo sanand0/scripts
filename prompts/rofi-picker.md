@@ -1,5 +1,21 @@
 # rofi-picker
 
+## Allow sub-options, 30 Dec 2026
+
+<!--
+cd ~/code/scripts/prompts
+claude --model opus --effort medium
+-->
+
+When I press Ctrl+Alt+J and select "Meet recording" I get a list of options.
+I would like to press Ctrl+Enter and mark a few of these as to be ignored. For example, the Vizchitra weekly catch-up.
+I still want them to be displayed, but clearly marked as ignored, and at the bottom, so I don't have to consider them.
+But if I make a mistake, pressing Ctrl+Enter on that option should allow me to bring it back.
+There may be other things I might want to do later on Ctrl+Enter, so make this a menu that lets me choose what to do - Ignore, Un-ignore, ... maybe other things in the future.
+There might be other commands that provide an option I pick from and I might need the Ctrl+Enter feature there too, so implement this in a simple, efficient, generalizable way.
+
+<!-- claude --resume 1a08e01a-f316-4751-b7bc-a5bf50727993 -->
+
 ## Add Music, 22 Dec 2026
 
 <!--

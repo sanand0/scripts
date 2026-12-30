@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -61,6 +61,13 @@ class Item:
     @property
     def key(self) -> str:
         return f"{self.kind}:{self.ident or self.name}"
+
+
+@dataclass
+class Row:
+    key: str  # Stable ID that remembers what the user did to this row, e.g. ignored.
+    label: str
+    args: list[str]
 
 
 def panel_items() -> list[Item]:
@@ -376,61 +383,127 @@ def refresh_meetings() -> None:
                 temporary.unlink(missing_ok=True)
 
 
-def pick_meeting() -> list[str] | None:
-    cached, age = cached_meetings()
-    refreshing = age >= MEET_CACHE_TTL
-    if refreshing:
-        detach("--refresh-meet")
-    rows = []
-    stop = threading.Event()
-    options = ["rofi", "-dmenu", "-p", "Meet recording", "-format", "i:s", "-matching", "fuzzy",
-               "-kb-accept-alt", "", "-kb-accept-custom-alt", "", "-kb-accept-custom", "Shift+Return",
-               "-mesg", "Choose a recording, or type a title. Shift+Enter uses exactly what you typed."
-               + (" Recent recordings load in the background." if refreshing else "")]
-    with subprocess.Popen(options, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as menu:
-        def feed_rows() -> None:
-            def append_options(choices: list[dict]) -> None:
-                seen = {tuple(row["args"]) for row in rows}
-                for row in choices:
-                    key = tuple(row["args"])
-                    if row.get("note") and transcript_complete(Path(row["note"])):
-                        continue
-                    if key not in seen:
-                        seen.add(key)
-                        rows.append(row)
-                        label = " ".join(row["label"].replace("\0", "").split())
-                        menu.stdin.write(label + "\n")
-                menu.stdin.flush()
+def ignored_path() -> Path:
+    return state_dir() / "ignored.json"
 
+
+def ignored_keys() -> set[str]:
+    path = ignored_path()
+    return set(json.loads(path.read_text())) if path.is_file() else set()
+
+
+def set_ignored(key: str, ignore: bool) -> None:
+    keys = ignored_keys()
+    (keys.add if ignore else keys.discard)(key)
+    path = ignored_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(sorted(keys), indent=1))
+    temporary.replace(path)
+
+
+def row_actions(row: Row) -> list[tuple[str, Callable[[], None]]]:
+    """Ctrl+Enter menu for any pick_row() list. Add new actions here."""
+    ignored = row.key in ignored_keys()
+    return [("Un-ignore" if ignored else "Ignore", lambda: set_ignored(row.key, not ignored))]
+
+
+def pick_row(prompt: str, load: Callable[[], tuple[str, Iterable[Row | None]]],
+             *options: str) -> Row | str | None:
+    """Pick a row, or typed text if options allow it. Ctrl+Enter opens row_actions(), then the list again.
+
+    load() returns a message and rows, which may arrive slowly; None means "still waiting".
+    Ignored rows are held back until the others have loaded, so they stay at the bottom.
+    """
+    selected = 0
+    while True:
+        message, source = load()
+        ignored, rows, stop = ignored_keys(), [], threading.Event()
+        args = ["rofi", "-dmenu", "-p", prompt, "-format", "i:s", "-selected-row", str(selected),
+                "-kb-accept-alt", "", "-kb-accept-custom-alt", "", "-kb-accept-custom", "Shift+Return",
+                "-kb-custom-1", "Control+Return,Alt+Return",
+                "-mesg", html.escape(f"{message} Ctrl+Enter: ignore or un-ignore.".strip()), *options]
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as menu:
+            def feed_rows() -> None:
+                def show(row: Row, prefix: str = "") -> None:
+                    rows.append(row)
+                    menu.stdin.write(prefix + " ".join(row.label.replace("\0", "").split()) + "\n")
+                    menu.stdin.flush()
+
+                held = []
+                try:
+                    with menu.stdin:
+                        for row in source:
+                            if stop.is_set():
+                                return
+                            if row and row.key in ignored:
+                                held.append(row)
+                            elif row:
+                                show(row)
+                        for row in held:
+                            show(row, "🚫 IGNORED  ·  ")
+                except BrokenPipeError:
+                    pass  # The user chose or cancelled while the list was loading.
+
+            feeder = threading.Thread(target=feed_rows)
+            feeder.start()
             try:
-                with menu.stdin:
-                    if age < MEET_CACHE_MAX_AGE:
-                        append_options(cached)
-                    deadline = time.monotonic() + 95
-                    while refreshing and time.monotonic() < deadline and not stop.wait(0.15):
-                        updated, updated_age = cached_meetings()
-                        if updated_age < MEET_CACHE_TTL:
-                            append_options(updated)
-                            break
-            except BrokenPipeError:
-                pass  # The user submitted a title or cancelled while the list was loading.
+                value = menu.stdout.read().removesuffix("\n")
+                status = menu.wait()
+            finally:
+                stop.set()
+                feeder.join()
+        if status == 1:
+            return None
+        if status not in (0, 10):
+            raise ValueError(f"{prompt}: Rofi exited with status {status}.")
+        index, _, text = value.partition(":")
+        row = rows[int(index)] if index.isdecimal() and int(index) < len(rows) else None
+        if status == 0:
+            return row or text.strip() or None
+        if row:
+            selected = int(index)
+            actions = row_actions(row)
+            if (choice := pick("Action", [label for label, _ in actions], message=row.label)) is not None:
+                actions[choice][1]()
 
-        feeder = threading.Thread(target=feed_rows)
-        feeder.start()
-        try:
-            value = menu.stdout.read().removesuffix("\n")
-            status = menu.wait()
-        finally:
-            stop.set()
-            feeder.join()
-    if status == 1:
-        return None
-    if status:
-        raise ValueError(f"Meet picker exited with status {status}.")
-    index, _, text = value.partition(":")
-    if index.isdecimal() and int(index) < len(rows):
-        return rows[int(index)]["args"]
-    return ["--", text.strip()] if text.strip() else None
+
+def meeting_rows(cached: list[dict], age: float) -> Iterator[Row | None]:
+    """Yield cached recordings, then any new ones once the background refresh finishes."""
+    seen = set()
+
+    def fresh(choices: list[dict]) -> Iterator[Row]:
+        for choice in choices:
+            key = tuple(choice["args"])
+            if key in seen or choice.get("note") and transcript_complete(Path(choice["note"])):
+                continue
+            seen.add(key)
+            # The event ID is the same in every account's calendar.
+            event = next((arg for arg in key if arg.startswith("--event-id=")), " ".join(key))
+            yield Row(f"meet:{event.removeprefix('--event-id=')}", choice["label"], choice["args"])
+
+    if age < MEET_CACHE_MAX_AGE:
+        yield from fresh(cached)
+    deadline = time.monotonic() + 95
+    while age >= MEET_CACHE_TTL and time.monotonic() < deadline:
+        yield None
+        time.sleep(0.15)
+        cached, age = cached_meetings()
+        if age < MEET_CACHE_TTL:
+            yield from fresh(cached)
+
+
+def pick_meeting() -> list[str] | None:
+    def load() -> tuple[str, Iterator[Row | None]]:
+        cached, age = cached_meetings()
+        message = "Choose a recording, or type a title. Shift+Enter uses exactly what you typed."
+        if age >= MEET_CACHE_TTL:
+            detach("--refresh-meet")
+            message += " Recent and ignored recordings load in the background."
+        return message, meeting_rows(cached, age)
+
+    choice = pick_row("Meet recording", load, "-matching", "fuzzy")
+    return choice.args if isinstance(choice, Row) else ["--", choice] if choice else None
 
 
 def collect_inputs(item: Item) -> list[str] | None:
@@ -456,11 +529,13 @@ def collect_inputs(item: Item) -> list[str] | None:
                 completed = completed_audio_notes(Path.home() / "Dropbox/notes/transcripts")
                 paths = [path for path in paths if path.stem not in completed]
             paths.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-            labels = [f"{' '.join(p.name.splitlines())}  ·  {p.parent.relative_to(Path.home())}" for p in paths]
-            index = pick(prompt, labels)
-            if index is None:
+            if not paths:
+                raise ValueError(f"{prompt}: no choices available")
+            rows = [Row(f"{kind}:{p}", f"{p.name}  ·  {p.parent.relative_to(Path.home())}", [str(p)]) for p in paths]
+            choice = pick_row(prompt, lambda rows=rows: ("", rows), "-no-custom")
+            if not isinstance(choice, Row):
                 return None
-            args.append(str(paths[index]))
+            args.extend(choice.args)
             continue
         values = sorted(available_timezones() - {"localtime", "posixrules"}) if kind == "timezone" else DURATIONS
         index = pick(prompt, values)
