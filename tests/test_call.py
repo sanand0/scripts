@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -2373,6 +2374,21 @@ def test_revision_source_change_invalidates_single_chunk_cache(revision_case):
     c.audio.write_bytes(b'new recording')
     assert c.run().returncode == 0
     assert (c.root / 'requests.log').read_text().count('AUDIO\t') == 2
+
+
+def test_a_note_finished_on_another_laptop_is_not_paid_for_again(revision_case):
+    c = revision_case
+    c.env['FAKE_FFPROBE_DURATION'] = '20'
+    assert c.run().returncode == 0
+    note = c.note.read_text(encoding='utf-8')
+    source = json.loads(re.search(r'(?m)^audio_source: (.*)$', note)[1])
+    source |= {'path': '/home/other/calls/meeting.opus', 'mtime_ns': source['mtime_ns'] // 10**9 * 10**9}
+    note = re.sub(r'(?m)^audio_source: .*$', lambda _: f'audio_source: {json.dumps(source)}', note)
+    c.note.write_text(note, encoding='utf-8')
+    result = c.run()
+    assert result.returncode == 0 and 'Already transcribed' in result.stdout
+    assert c.note.read_text(encoding='utf-8') == note
+    assert (c.root / 'requests.log').read_text().count('AUDIO\t') == 1
 
 
 def test_failed_source_replacement_preserves_complete_note(revision_case):

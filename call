@@ -1402,6 +1402,14 @@ def note_metadata(markdown: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def is_same_audio(saved: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Whether a note was made from this recording, even if it was renamed or finished on the other laptop.
+
+    Ignores the path, which differs between laptops. Allows 2s in mtime, since some copies keep only whole seconds.
+    """
+    return saved["size"] == current["size"] and abs(saved["mtime_ns"] - current["mtime_ns"]) < 2_000_000_000
+
+
 def process_audio(
     audio: str,
     user_prompt: str | None,
@@ -1427,7 +1435,7 @@ def process_audio(
         _, candidate, _ = read_existing_note(candidate_path)
         candidate_metadata = note_metadata(candidate)
         owned_candidate = candidate_metadata.get("replacement_for") == str(output_path.resolve())
-        if not force and owned_candidate and candidate_metadata.get("transcription_status") == "incomplete" and candidate_metadata.get("audio_source") == identity:
+        if not force and owned_candidate and candidate_metadata.get("transcription_status") == "incomplete" and candidate_metadata.get("audio_source") and is_same_audio(candidate_metadata["audio_source"], identity):
             if output_path.exists() and output_path.stat().st_mtime_ns > candidate_path.stat().st_mtime_ns:
                 typer.echo(f"WARNING preserved older replacement {candidate_path.name}; {output_path.name} is newer. Review the candidate manually.", err=True)
             else:
@@ -1437,7 +1445,7 @@ def process_audio(
     cleaned_prompt = user_prompt.strip() if user_prompt and user_prompt.strip() else None
     has_transcript = has_transcript_content(existing_markdown)
     incomplete = metadata.get("transcription_status") == "incomplete"
-    source_changed = bool(metadata.get("audio_source") and metadata["audio_source"] != identity)
+    source_changed = bool(metadata.get("audio_source") and not is_same_audio(metadata["audio_source"], identity))
     replacing_primary = primary_complete and (force or recovering_replacement or (source_changed and not patch))
     if patch and not has_transcript:
         raise RuntimeError(f"{output_path.name}: no transcript section to patch. Run without --patch.")
@@ -1459,7 +1467,7 @@ def process_audio(
             return
     duration, windows = plan_audio_chunks(audio_path, chunk_minutes)
     if patch:
-        if metadata.get("audio_source") and metadata["audio_source"] != identity:
+        if source_changed:
             raise RuntimeError("Audio source changed since this note was created. Use --force instead of --patch.")
         if metadata.get("audio_chunks"):
             windows = [tuple(window) for window in metadata["audio_chunks"]]
