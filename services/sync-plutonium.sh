@@ -273,6 +273,7 @@ def report_names(parent, names, occupied):
 
 
 issues = []
+to_rename = set()  # Folders to pass to ntfsrename
 graphene_excludes = []
 renames = []
 for original in map(Path, roots):
@@ -312,6 +313,7 @@ for original in map(Path, roots):
                     renamed = rel.with_name(safe)
                     mapped_names.add(safe.casefold())
                     renames.append((rel, renamed, path))
+                    to_rename.add(original)
                 else:
                     unsafe_names.append(name)
                     continue
@@ -335,6 +337,7 @@ for original in map(Path, roots):
         if unsafe_names:
             occupied = set(folded) | mapped_names | {d.casefold() for d in all_dirs}
             report_names(Path(base), unsafe_names, occupied)
+            to_rename.add(original)
         skipped = {*unsafe_names, *unsafe_links}
         dirs[:] = [d for d in dirs if d not in skipped]
         if not group:
@@ -343,6 +346,8 @@ for original in map(Path, roots):
 
 if issues:
     print("\n".join(issues))
+
+(work / "ntfsrename-args").write_text(" ".join(f"~/{p.relative_to(home)}" for p in sorted(to_rename)))
 
 
 def rsync_pattern(path):
@@ -396,6 +401,16 @@ done <"$work/check.log"
 while IFS=$'\t' read -r src dst; do
   log '🟠' "NTFS-safe-name from=~/$DOCUMENTS_DIR/$src to=C:/$DOCUMENTS_DIR/$dst"
 done <"$work/documents-renames.tsv"
+# servicestatus shows every line that starts with "ERROR NTFS-compatibility Unsafe Windows".
+ntfs_args=$(<"$work/ntfsrename-args")
+if [[ -n "$ntfs_args" ]]; then
+  ntfs_fix="fix with: ntfsrename --dry-run $ntfs_args  # preview, then run without --dry-run"
+  if grep -q '^Unsafe Windows' "$work/check.log"; then
+    log '🔴' "ERROR NTFS-compatibility Unsafe Windows names: $ntfs_fix"
+  else
+    log '🟠' "NTFS-safe-name $ntfs_fix"
+  fi
+fi
 
 if ! ssh-keyscan -4 -T 8 -t ed25519 plutonium >"$work/known_hosts" 2>"$work/ssh.err"; then
   fail 3 "SSH host=plutonium reason=key-scan-failed detail=$(head -c 250 "$work/ssh.err")"

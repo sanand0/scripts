@@ -1,0 +1,304 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["typer"]
+# ///
+r"""Rename files that Windows (NTFS) can't store, on this laptop, in Google Drive and on Plutonium.
+
+"Q: why?.docx" becomes "Q - why？.docx". Nothing is deleted or overwritten.
+
+- Google Drive: files in a drivegit folder are renamed there first, in place, so links still work.
+  Colleagues who share a file see its new name.
+- Plutonium: sync-plutonium.sh stored "Q: why.docx" as "Q%3A why.docx". That copy is renamed too.
+
+If a run stops part-way, run it again: the local file is renamed last.
+
+Examples:
+  ntfsrename --dry-run                     # preview all of ~/Documents
+  ntfsrename                               # rename them
+  ntfsrename ~/r2 "notes/Q: why.md"        # only these folders or files
+  ntfsrename --dry-run | xclip -selection clipboard
+"""
+import contextlib
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+import typer
+
+DOCUMENTS = Path.home() / "Documents"
+SYNC_LOCK = Path.home() / ".cache/sanand-scripts/sync-plutonium/run.lock"
+PLUTONIUM = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "Anand@plutonium", "C:/cygwin/bin/bash.exe -l"]
+PLUTONIUM_DOCUMENTS = "/cygdrive/c/Documents"
+# Keep the name rules and skipped folders in step with services/sync-plutonium.sh.
+SKIP_DIRS = ("Mail", ".venv*", "venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+             ".wrangler", ".cloudflare", ".rsync-partial", ".git", ".drivegit")
+INVALID = re.compile(r'[<>:"\\|?*\x00-\x1f\udc80-\udcff]')
+RESERVED = re.compile(r"(CON|PRN|AUX|NUL|(COM|LPT)[1-9¹²³]) *(\.|$)", re.I)
+
+
+class Blocked(Exception):
+    """This file can't be renamed safely. The message says what to do."""
+
+
+@dataclass
+class Rename:
+    old: Path
+    new: Path
+    repo: Path | None = None  # drivegit folder
+    drive_id: str | None = None  # None: Drive doesn't have the old name
+    in_drive: bool = False  # Drive has the new name already, usually from a run that stopped part-way
+    tracked: bool = False  # drivegit publishes it, so its index needs the new name
+
+
+def is_safe(name: str) -> bool:
+    return not (INVALID.search(name) or name.startswith(" ") or name.endswith((" ", ".")) or RESERVED.match(name))
+
+
+def safe_name(name: str) -> str:
+    name = re.sub(r"(?<=\d):(?=\d)", ".", name)  # 6:54 -> 6.54
+    name = re.sub(r"\s*:\s+", " - ", name).replace(":", "-")
+    name = name.replace("?", "？").replace('"', "'")  # Full-width ？: dropping it could clash with another file
+    name = INVALID.sub("_", name).lstrip(" ").rstrip(" .") or "_"
+    return "_" + name if RESERVED.match(name) else name
+
+
+def show(path: Path | str) -> str:
+    """Printable path, even if its name isn't valid UTF-8."""
+    return str(path).encode("utf-8", "backslashreplace").decode()
+
+
+def say(marker: str, message: str) -> None:
+    print(marker, message, flush=True)
+
+
+def find_unsafe(roots: list[Path]) -> tuple[list[Path], list[Path]]:
+    """(unsafe paths, paths that differ from a neighbour only by case). Children come before their folder."""
+    unsafe, clashes = {}, {}
+    for root in roots:
+        if not root.is_dir() or root.is_symlink():
+            if not is_safe(root.name):
+                unsafe[root] = None
+            continue
+        for base, dirs, files in os.walk(root, topdown=True):
+            dirs[:] = [d for d in dirs if not any(fnmatch.fnmatchcase(d, pattern) for pattern in SKIP_DIRS)]
+            folded = Counter(name.casefold() for name in dirs + files)
+            for name in dirs + files:
+                if folded[name.casefold()] > 1:
+                    clashes[Path(base, name)] = None
+                elif not is_safe(name):
+                    unsafe[Path(base, name)] = None
+    return sorted(unsafe, key=lambda path: (-len(path.parts), path)), sorted(clashes)
+
+
+class Drive:
+    """The Google Drive side of one drivegit folder."""
+
+    def __init__(self, repo: Path):
+        self.repo = repo
+        config = json.loads((repo / ".drivegit/config.json").read_text())
+        self.target = config["target"]
+        self.flags = ["--drive-root-folder-id", config["folder_id"]] if config.get("folder_id") else []
+        state = repo / ".drivegit/state.json"
+        self.index = json.loads(state.read_text())["index"] if state.exists() else {}
+        self.listings: dict[str, list[dict]] = {}
+
+    def endpoint(self, path: str) -> str:
+        return self.target + ("" if self.target.endswith(":") else "/") + path
+
+    def list(self, folder: str, refresh: bool = False) -> list[dict]:
+        """Files directly in a Drive folder. Google Docs appear with their export extension, such as .docx."""
+        if refresh or folder not in self.listings:
+            result = subprocess.run(["rclone", "lsjson", "--hash", self.endpoint(folder), *self.flags],
+                                    capture_output=True, text=True)
+            if result.returncode not in (0, 3):  # 3: the folder isn't in Drive
+                raise Blocked(f"Can't list Drive: {result.stderr.strip()[-300:]}")
+            self.listings[folder] = json.loads(result.stdout) if result.returncode == 0 else []
+        return self.listings[folder]
+
+    def plan(self, rename: Rename) -> None:
+        """Set rename.drive_id if Drive has the old name. Raise Blocked if renaming could mix up two files."""
+        folder = rename.old.parent.relative_to(self.repo).as_posix()
+        rows = self.list("" if folder == "." else folder)
+        old = [row for row in rows if row["Name"] == rename.old.name]
+        new = [row for row in rows if row["Name"].casefold() == rename.new.name.casefold()]
+        rename.tracked = rename.old.relative_to(self.repo).as_posix() in self.index
+        if len(old) > 1:
+            raise Blocked("Drive has several files with this name. Rename them in Drive first")
+        if old and new:
+            raise Blocked(f"Drive already has {rename.new.name!r}. Rename one of them in Drive first")
+        for row in old or new:
+            # Google Docs have no checksum: the local file is only an export.
+            checksum = row.get("Hashes", {}).get("md5")
+            if checksum is None and row["Size"] >= 0:
+                raise Blocked("Drive has no checksum for this file. Rename it in Drive first")
+            if checksum and checksum != md5(rename.old):
+                raise Blocked("Drive has different contents under this name. Run drivegit sync first" if old
+                              else f"Drive has a different file called {rename.new.name!r}. Rename it in Drive first")
+        if old:
+            rename.drive_id = old[0].get("ID", "")
+        rename.in_drive = bool(new)
+
+    def rename(self, rename: Rename) -> None:
+        old, new = (path.relative_to(self.repo).as_posix() for path in (rename.old, rename.new))
+        (self.repo / ".drivegit/remote-cache.json").unlink(missing_ok=True)
+        result = subprocess.run(["rclone", "moveto", self.endpoint(old), self.endpoint(new), *self.flags],
+                                capture_output=True, text=True)
+        folder = rename.old.parent.relative_to(self.repo).as_posix()
+        rows = {row["Name"]: row.get("ID", "") for row in self.list("" if folder == "." else folder, refresh=True)}
+        if result.returncode or rename.old.name in rows or rows.get(rename.new.name) != rename.drive_id:
+            raise Blocked(f"Drive didn't rename it. Check it in Drive, then retry. {result.stderr.strip()[-300:]}")
+
+
+def md5(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "md5").hexdigest()
+
+
+def plan_rename(old: Path, taken: set[Path], drives: dict[Path, Drive]) -> Rename:
+    """Work out one rename without changing anything. taken: names planned so far."""
+    name = safe_name(old.name)
+    stem, ext = os.path.splitext(name)
+    siblings = {sibling.name.casefold() for sibling in old.parent.iterdir()} | {
+        path.name.casefold() for path in taken if path.parent == old.parent}
+    number = 1
+    while name.casefold() in siblings:
+        number += 1
+        name = f"{stem}-{number}{ext}"
+    if len(os.fsencode(name)) > 255:
+        raise Blocked("The new name is too long. Shorten it yourself")
+    rename = Rename(old, old.with_name(name))
+    rename.repo = next((p for p in old.parents if (p / ".drivegit/config.json").is_file()), None)
+    if rename.repo:
+        if old.is_dir() or old.is_symlink():
+            raise Blocked("Folders and links in a drivegit folder can't be renamed safely. Rename it here and in Drive")
+        drives.setdefault(rename.repo, Drive(rename.repo)).plan(rename)
+    return rename
+
+
+def plutonium_names(rename: Rename) -> tuple[str, str] | None:
+    """(old, new) path on Plutonium, if sync-plutonium.sh would have stored it as %3A. It does so only for Documents files."""
+    stored = rename.old.name.replace(":", "%3A")
+    if stored == rename.old.name or not is_safe(stored) or rename.old.is_dir() or not rename.old.is_relative_to(DOCUMENTS):
+        return None
+    folder = rename.old.parent.relative_to(DOCUMENTS)
+    return str(folder / stored), str(folder / rename.new.name)
+
+
+def rename_on_plutonium(names: list[tuple[str, str]]) -> None:
+    lines = [f"cd {shlex.quote(PLUTONIUM_DOCUMENTS)} || exit 1", "status=0",
+             'move() { [ -e "$1" ] || return 0; '
+             'if [ -e "$2" ]; then echo "Plutonium already has $2"; status=1; '
+             'else mv -nT -- "$1" "$2" || status=1; fi; }',
+             *(f"move {shlex.quote('./' + old)} {shlex.quote('./' + new)}" for old, new in names), "exit $status"]
+    result = subprocess.run(PLUTONIUM, input="\n".join(lines) + "\n", capture_output=True, text=True)
+    if result.returncode:
+        raise Blocked(f"Can't rename on Plutonium: {(result.stdout + result.stderr).strip()[-500:]}\n"
+                      "   Nothing changed here or in Drive. Wake Plutonium and retry, or add --no-plutonium to leave its old copies")
+
+
+def lock(path: Path, message: str):
+    """Take a lock that lasts until the returned file is closed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = path.open("a")
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        file.close()
+        raise Blocked(message) from None
+    return file
+
+
+def apply(renames: list[Rename], drives: dict[Path, Drive], plutonium: bool) -> int:
+    """Rename on Plutonium, then in Drive, then here. Return how many failed."""
+    names = [pair for rename in renames if (pair := plutonium_names(rename))] if plutonium else []
+    if names:
+        say("🟢", f"Renaming old copies on Plutonium: {len(names)} to check")
+        rename_on_plutonium(names)
+    failed = 0
+    for rename in renames:
+        try:
+            if rename.drive_id is not None:
+                drives[rename.repo].rename(rename)
+            if os.path.lexists(rename.new):
+                raise Blocked(f"{rename.new.name!r} now exists. Run ntfsrename again")
+            rename.old.rename(rename.new)
+        except (Blocked, OSError) as error:
+            failed += 1
+            say("🔴", f"{show(rename.old)}: {show(str(error))}")
+        else:
+            say("🟢", describe(rename))
+    for repo in drives:
+        if tracked := [r for r in renames if r.repo == repo and r.tracked and r.new.exists()]:
+            paths = shlex.join(str(path) for r in tracked for path in (r.old, r.new))
+            say("🟡", f"Tell drivegit about {len(tracked)} new names: cd {shlex.quote(str(repo))} && drivegit add {paths} && "
+                "drivegit commit -m 'Rename for Windows' && drivegit push --prune --dry-run")
+    return failed
+
+
+def describe(rename: Rename) -> str:
+    return f"{show(rename.old)} -> {rename.new.name}" + (
+        "  (and in Drive)" if rename.drive_id is not None else "  (Drive has this name already)" if rename.in_drive else "")
+
+
+app = typer.Typer(add_completion=False)
+
+
+@app.command(help=__doc__.replace("\n\n", "\n\n\b\n"))
+def main(
+    paths: list[Path] = typer.Argument(None, help="Folders or files to check. Default: ~/Documents", show_default=False),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show the new names. Change nothing."),
+    no_plutonium: bool = typer.Option(False, "--no-plutonium", help="Leave old %3A copies on Plutonium."),
+) -> None:
+    roots = [Path(os.path.abspath(path.expanduser())) for path in paths or [DOCUMENTS]]
+    for root in roots:
+        if not os.path.lexists(root):
+            say("🔴", f"Not found: {show(root)}")
+            raise typer.Exit(2)
+    unsafe, clashes = find_unsafe(roots)
+    drives: dict[Path, Drive] = {}
+    renames: list[Rename] = []
+    blocked = len(clashes)
+    for path in clashes:
+        say("🔴", f"{show(path)}: another name here differs only by case. Rename one yourself")
+    if any((p / ".drivegit").is_dir() for path in unsafe for p in path.parents) and not shutil.which("rclone"):
+        say("🔴", "rclone is needed to rename files in Drive. Run: mise use -g rclone")
+        raise typer.Exit(2)
+    for path in unsafe:
+        try:
+            renames.append(plan_rename(path, {r.new for r in renames}, drives))
+        except (Blocked, OSError) as error:
+            blocked += 1
+            say("🔴", f"{show(path)}: {show(str(error))}")
+    if dry_run:
+        for rename in renames:
+            say("🟡", describe(rename))
+    failed = 0
+    if renames and not dry_run:
+        try:
+            with contextlib.ExitStack() as locks:
+                locks.enter_context(lock(SYNC_LOCK, "sync-plutonium.sh is running. Retry when it finishes"))
+                for repo in drives:
+                    locks.enter_context(lock(repo / ".drivegit/lock", f"drivegit is running in {repo}. Retry when it finishes"))
+                failed = apply(renames, drives, not no_plutonium)
+        except Blocked as error:
+            say("🔴", str(error))
+            raise typer.Exit(1)
+    done, blocked = len(renames) - failed, blocked + failed
+    say("🔴" if blocked else "🟢", f"{done} {'to rename (dry run)' if dry_run else 'renamed'}, {blocked} blocked")
+    raise typer.Exit(1 if blocked else 0)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
+    app()

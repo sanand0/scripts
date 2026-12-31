@@ -60,7 +60,8 @@ standalone services, and can run a health check.
   never deleted**. Colon-containing Documents filenames are copied with
   Windows-safe names. Other Windows-invalid names, case collisions and unsafe
   symlinks are skipped and reported with a suggested name; the rest still syncs,
-  then the run ends `status=partial` (exit 2) until they are renamed.
+  then the run ends `status=partial` (exit 2) until they are renamed. To rename
+  them, run the [`ntfsrename`](../ntfsrename) command that the log suggests.
   `SKIP_DIRS` excludes regenerable environments and caches (such as `.venv*`,
   `node_modules`, `__pycache__`, and `.wrangler`) from both validation and rsync.
   Symlinks to files within the selected trees are copied as files.

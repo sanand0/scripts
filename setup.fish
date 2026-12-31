@@ -367,6 +367,7 @@ abbr --add redirectsync  rclone bisync ~/r2/redirect r2:redirect $_RCLONE_BISYNC
 # Connect to plutonium via rsync, tmux, VS Code, etc.
 abbr --add plutonium 'ssh -t plutonium tmux new -As main'
 abbr --add codepl 'code --folder-uri "vscode-remote://ssh-remote+plutonium/C:/code/scripts"'
+abbr --add syncplutonium '~/code/scripts/services/sync-plutonium.sh'
 
 function pullplutonium --description 'Reconcile the current default branch across Graphene, Plutonium and GitHub'
   set -l repo (git rev-parse --show-toplevel 2>/dev/null)
