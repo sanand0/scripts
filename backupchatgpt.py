@@ -41,6 +41,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 from select import select as wait_readable
 import subprocess
 import sys
@@ -65,13 +66,15 @@ import sanand_observability as obs
 app = typer.Typer(add_completion=False, help=__doc__)
 SCRAPERS = Path(__file__).resolve().parent.parent / "tools" / "aiscrapers"
 RAW_DIR = Path.home() / "Documents/data/anand-chrome-tools/chatgpt-raw"
+MARKDOWN_DIR = Path.home() / "Documents/chatgpt"
+EXPORT_MAX_AGE_DAYS = 30
 CONVERTER = Path(__file__).resolve().parent.parent / "chatgpt-to-markdown/chatgpt-to-markdown.js"
 SOURCES = ("chatgptscraper.js", "chatgpt-sidebar-scraper.js")
 UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 LOCAL_ACTIVITY_PATTERN = rf"local-activity:({UUID_PATTERN}):(0|[1-9][0-9]*)"
 NAVIGATION_INTERVAL = 10
 SYNC_CAPTURE_TIMEOUT = 20
-SYNC_RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000
+SYNC_RETRY_DELAY_MS = {404: 24 * 60 * 60 * 1000, 429: 5 * 60 * 1000}
 
 
 class IncompleteChat(ValueError):
@@ -156,9 +159,9 @@ def page_event(page, name: str, data: dict) -> None:
         trace.event(name, {**getattr(page, "backup_context", {}), **data})
 
 
-def atomic(path: Path, text: str | bytes) -> bool:
+def atomic(path: Path, text: str | bytes, *, create_only: bool = False) -> bool:
     data = text.encode() if isinstance(text, str) else text
-    if path.exists() and path.read_bytes() == data:
+    if not create_only and path.exists() and path.read_bytes() == data:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -166,7 +169,13 @@ def atomic(path: Path, text: str | bytes) -> bool:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
-    tmp.replace(path)
+    if create_only:
+        try:
+            os.link(tmp, path)  # Publish atomically and refuse an intervening file.
+        finally:
+            tmp.unlink()
+    else:
+        tmp.replace(path)
     return True
 
 
@@ -490,6 +499,15 @@ def transcript_records(messages: list[dict]) -> list[dict]:
     ]
 
 
+def hidden_system_only(snapshot: dict) -> bool:
+    messages = raw_messages(snapshot, complete=True)
+    return bool(messages) and all(
+        message.get("author", {}).get("role") == "system" and
+        (message.get("metadata") or {}).get("is_visually_hidden_from_conversation") is True
+        for message in messages
+    )
+
+
 def same_records(old: list[dict], new: list[dict], *, overlap: bool = False) -> bool:
     return len(old) == len(new) and all(same_message(a, b, overlap=overlap) for a, b in zip(old, new))
 
@@ -530,8 +548,17 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
         return None, None, {}
     newest = max(dated[latest], key=lambda obs: obs["startedAt"])
 
+    def cursor_query(obs, *, older=False):
+        # ChatGPT sends this display-metadata flag on heads but omits it on older
+        # pages. The extension may record only its name in queryKeys.
+        advisory = {"include_model_switcher_metadata"}
+        query = {key: val for key, val in obs["query"].items() if key not in advisory}
+        allowed = {"num_turns", "include_has_versions", "before"} if older else {"num_turns", "include_has_versions"}
+        if set(obs["queryKeys"]) - advisory == query.keys() and query.keys() <= allowed:
+            return query
+
     def standard_query(obs):
-        return set(obs["queryKeys"]) == obs["query"].keys() and not obs["query"].keys() - {"num_turns", "include_has_versions"}
+        return cursor_query(obs) is not None
 
     windows_by_hash = {}
 
@@ -576,6 +603,7 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
         return None, None, {}
 
     def visit(anchor, base):
+        base_query = cursor_query(anchor)
         # A new base request in this tab may switch versions, even for the same conversation.
         later = sorted((other for other in bases if other is not anchor and other["tabId"] == anchor["tabId"] and
                         other["startedAt"] >= anchor["startedAt"]), key=lambda other: other["startedAt"])
@@ -584,17 +612,17 @@ def recover_cursor_pages(version_dir: Path, cid: str, observations: list[dict], 
             # An equivalent base refetch can overlap a base response or a linked older page.
             return next((other["startedAt"] for other in later if not (
                 other["startedAt"] < through and other["path"] == anchor["path"] and
-                other["query"] == anchor["query"] and standard_query(other) and same_head(valid_head(other), base)
+                cursor_query(other) == base_query and same_head(valid_head(other), base)
             )), math.inf)
 
         pages = defaultdict(list)
         for obs in observations:
-            if (obs["path"] == f"{anchor['path']}/messages" and obs["tabId"] == anchor["tabId"] and
-                anchor["startedAt"] < obs["startedAt"] and
-                set(obs["queryKeys"]) == obs["query"].keys() and
-                {key: val for key, val in obs["query"].items() if key != "before"} == anchor["query"] and
-                isinstance(obs["query"].get("before"), str)):
-                pages[obs["query"]["before"]].append(obs)
+            if (obs["path"] != f"{anchor['path']}/messages" or obs["tabId"] != anchor["tabId"] or
+                anchor["startedAt"] >= obs["startedAt"]):
+                continue
+            query = cursor_query(obs, older=True)
+            if query is not None and isinstance(before := query.pop("before", None), str) and query == base_query:
+                pages[before].append(obs)
         windows = [base]
         seen = {m["id"] for m in base["messages"]}
         started, finished = anchor["startedAt"], anchor["finishedAt"]
@@ -772,11 +800,47 @@ def backup_action(status: str, pending: str, gap: dict) -> str | None:
     return None
 
 
-def sync_candidate(message: dict) -> bool:
+def sync_http_status(message: dict) -> int | None:
     gap = message.get("gap", {})
+    return gap.get("httpStatus", gap.get("lastFailedFetch", {}).get("httpStatus"))
+
+
+def sync_candidate(message: dict) -> bool:
     return (message["status"] in {"missing", "stale-capture", "deferred"} and
             message.get("action") != "wait" and
-            gap.get("httpStatus", gap.get("lastFailedFetch", {}).get("httpStatus")) not in {401, 403, 404, 410})
+            sync_http_status(message) not in {401, 403, 410})
+
+
+def report_backup_gaps(results: dict, attempted: set, sync_command: str, now_ms: int, attempts: dict) -> None:
+    count = defaultdict(int)
+    for cid, message in results.items():
+        if message["status"] not in {"missing", "stale-capture", "deferred"} or message.get("action") == "wait":
+            continue
+        status = sync_http_status(message)
+        delay = SYNC_RETRY_DELAY_MS.get(status, 0)
+        if delay and cid in attempts and now_ms - attempts[cid][0] < delay:
+            if status == 429:
+                count["limited"] += 1
+            continue  # A recent 404 already has a scheduled retry window.
+        if status in {401, 403, 410}:
+            count["access"] += 1
+        elif cid in attempted:
+            count["capture"] += 1
+        else:
+            count["sync"] += 1
+    if count["sync"]:
+        backup_notice(f"{count['sync']} chats need a newer or fuller capture. Start signed-in Edge on "
+                      f"localhost:9222 and run `{sync_command}`.")
+    if count["capture"]:
+        backup_notice(f"{count['capture']} chats stayed incomplete after sync. Check Anand Chrome Tools "
+                      "Settings → ChatGPT backups for folder access and pending fragments. Open the flagged chat, "
+                      "scroll up if it needs older pages, then run `chatcli backup`.")
+    if count["access"]:
+        backup_notice(f"{count['access']} chats were unavailable. Open the flagged chats in the correct ChatGPT "
+                      f"account or workspace, then run `{sync_command}`. Use a data export if access cannot be restored.")
+    if count["limited"]:
+        backup_notice(f"{count['limited']} chats hit ChatGPT's rate limit. Wait at least five minutes, "
+                      f"then run `{sync_command}`.")
 
 
 @contextmanager
@@ -792,18 +856,33 @@ def snapshot_renderer(directory: Path):
             process.communicate()
             process = None
 
-    def render(data: bytes, replay: bool, *, previous: str | None = None) -> Path:
+    def render(data: bytes, replay: bool, *, previous: str | None = None, export: bool = False) -> Path:
         nonlocal process
         source.write_bytes(data)
         if process is None:
             process = subprocess.Popen(
                 ["node", "--input-type=module", "-e", r"""
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 for await (const mode of readline.createInterface({input: process.stdin})) {
   try {
-    const {renderSnapshot} = await import(process.argv[1]);
-    let markdown = renderSnapshot(JSON.parse(fs.readFileSync('input.json', 'utf8')), {
+    const {renderSnapshot, processConversation} = await import(process.argv[1]);
+    const input = JSON.parse(fs.readFileSync('input.json', 'utf8'));
+    if (mode === 'export') {
+      const {conversation, assets} = input;
+      renderSnapshot(conversation); // Require a complete, visible active branch.
+      const temp = fs.mkdtempSync('export-');
+      try {
+        await processConversation(conversation, temp, assets);
+        fs.renameSync(path.join(temp, fs.readdirSync(temp)[0]), 'render.md');
+      } finally {
+        fs.rmSync(temp, {recursive: true, force: true});
+      }
+      process.stdout.write('1');
+      continue;
+    }
+    let markdown = renderSnapshot(input, {
       rich: mode !== 'legacy', wrappers: mode !== 'plain', voice: mode === 'native' || mode === 'replay',
     });
     if (mode === 'replay') markdown = markdown.replace('\n---\n', '\ncapture: "stream-replay"\n---\n');
@@ -818,7 +897,7 @@ for await (const mode of readline.createInterface({input: process.stdin})) {
                 stderr=subprocess.DEVNULL, bufsize=0,
             )
         try:
-            mode = previous or ("replay" if replay else "native")
+            mode = "export" if export else previous or ("replay" if replay else "native")
             process.stdin.write(f"{mode}\n".encode())
             if not wait_readable([process.stdout], [], [], 30)[0]:
                 raise subprocess.TimeoutExpired("ChatGPT Markdown renderer", 30)
@@ -849,6 +928,14 @@ def verified_entity_snapshot(path: Path) -> tuple[dict, dict]:
             or (when is not None and (type(when) not in (int, float) or not math.isfinite(when) or when < 0))):
         raise ValueError(f"Invalid entity snapshot or sidecar hash mismatch: {path.name}")
     return value, info
+
+
+def complete_entity_capture(path: Path) -> bool:
+    try:
+        _, info = verified_entity_snapshot(path)
+    except (OSError, ValueError):
+        return False
+    return info["coverage"] != "partial"
 
 
 def entity_frontmatter_meta(path: Path) -> tuple[str | None, str | None]:
@@ -1140,7 +1227,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                verbose: bool = False, cache_path: Path | None = None,
                sync: bool = False, limit: int = 10, reconvert: bool = False) -> int:
     if not raw_dir.is_dir():
-        raise ValueError(f"Raw capture directory is missing: {raw_dir}")
+        raise ValueError(f"Raw capture directory {raw_dir} is missing. Connect the data folder in Anand Chrome "
+                         "Tools Settings, enable ChatGPT backups, and open a chat in Edge.")
     if raw_dir.resolve() == markdown_dir.resolve():
         raise ValueError("Raw and Markdown directories must be separate")
     if not CONVERTER.is_file():
@@ -1183,6 +1271,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
     )
     attempts = snapshot_attempts(raw_dir / "events")
     actions = set()
+    results = {}
+    planned = set()
     label_width = len("would-update" if dry_run else "missing")
     failures = 0
     with tempfile.TemporaryDirectory(prefix="chatgpt-render-") as tmp, snapshot_renderer(Path(tmp)) as render_snapshot:
@@ -1367,6 +1457,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                                     if status == "unknown-markdown-version":
                                         files = ", ".join(p.name for p, (t, _) in zip(matches, versions) if t is None)
                                         message["warning"] = f"Check the update date in {files} before replacing the Markdown."
+                        elif hidden_system_only(value):
+                            status = "no-visible-messages"
                         else:
                             rendered = render_snapshot(data if data is not None else encoded(value).encode(), replay)
                             if markdown_owner(rendered) != cid:
@@ -1390,7 +1482,8 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                 message["status"] = status
                 if action := backup_action(status, pending_label, gap):
                     message["action"] = action
-                if status in {"up-to-date", "unknown-markdown-version", "deferred", "missing", "stale-capture", "replay-held"}:
+                if status in {"up-to-date", "unknown-markdown-version", "deferred", "missing", "stale-capture",
+                              "replay-held", "no-visible-messages"}:
                     current["chats"][cid] = [key, page_dependencies, [message, replay, latest_update, title, pending_label]]
             if sync and not dry_run and "file" in message:
                 owned[cid] = [p for p, owner in index.items() if owner == cid]
@@ -1410,7 +1503,7 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
             if verbose:
                 if severity:
                     icon, label = "🔴", "check"
-                elif status == "deleted":
+                elif status in {"deleted", "no-visible-messages"}:
                     icon, label = "⚪", status
                 elif status in {"deferred", "missing", "stale-capture", "replay-held"}:
                     icon, label = "🟡", {"deferred": pending_label, "missing": "missing",
@@ -1468,21 +1561,29 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                         return None
             checked[cid] = state
             message, _, _ = scan(cid, refreshed=True)
+            results[cid] = message
             pages = {obs["query"].get("before") for obs in observations[cid]
                      if obs["startedAt"] >= visited_at and obs["path"].endswith("/messages")}
             return message, len(pages)
 
         ids = paths.keys() | catalog_times.keys() | turns.keys() | renames.keys()
+        checked = {}
         if sync:
             sync_log(f"Scanning {len(ids)} local conversations")
         pending = []
-        retry_before = time.time_ns() // 1_000_000 - SYNC_RATE_LIMIT_COOLDOWN_MS
+        now_ms = time.time_ns() // 1_000_000
         for cid in sorted(ids):
             message, updated, title = scan(cid)
-            if (sync and sync_candidate(message) and
-                (message.get("action") != "429" or attempts[cid][0] <= retry_before)):
-                pending.append((updated, cid, " ".join(title.split())))
+            results[cid] = message
+            if message["status"].startswith("would-"):
+                planned.add(cid)
+            if sync and sync_candidate(message):
+                retry_delay = SYNC_RETRY_DELAY_MS.get(sync_http_status(message), 0)
+                if not retry_delay or attempts[cid][0] <= now_ms - retry_delay:
+                    pending.append((updated, cid, " ".join(title.split())))
+        attempted = set()
         if sync:
+            sync_stopped = False
             selected = [(cid, title) for _, cid, title in sorted(pending, key=lambda chat: (-chat[0], chat[1]))[:limit]]
             sync_log(f"Scanned {len(ids)} conversations. Selected {len(selected)} of {len(pending)} refreshable pending")
             if dry_run:
@@ -1490,16 +1591,30 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                     sync_log(f"Would visit {cid} {title}")
             elif selected:
                 checked = {cid: capture_state(cid) for cid, _ in selected}
-                asyncio.run(sync_pending(selected, check))
+                try:
+                    attempted = asyncio.run(sync_pending(selected, check))
+                except (OSError, RuntimeError, TimeoutError, WebSocketException) as exc:
+                    failures += 1
+                    sync_stopped = True
+                    next_action = ("Wait at least five minutes before retrying." if "rate limited" in str(exc).lower() else
+                                   "Start Edge with CDP port 9222, sign in at https://chatgpt.com/, and check extension folder access.")
+                    print(f"error[chatcli-backup]: {exc}. {next_action}", file=sys.stderr, flush=True)
             entity_targets = find_pending_chatgpt_entities(raw_dir, limit)
-            if entity_targets["dot_topics"] or entity_targets["scheduled_tasks"]:
+            if not sync_stopped and (entity_targets["dot_topics"] or entity_targets["scheduled_tasks"]):
                 if dry_run:
                     for item in entity_targets["dot_topics"]:
                         sync_log(f"Would sync Dot topic {item['id']} {item['title']}")
                     if entity_targets["scheduled_tasks"]:
                         sync_log(f"Would visit /scheduled for {len(entity_targets['scheduled_tasks'])} partial task(s)")
                 else:
-                    asyncio.run(sync_chatgpt_entities(raw_dir, entity_targets))
+                    try:
+                        asyncio.run(sync_chatgpt_entities(raw_dir, entity_targets))
+                    except (OSError, RuntimeError, TimeoutError, WebSocketException) as exc:
+                        failures += 1
+                        print(f"error[chatcli-backup]: Cannot sync Dots or scheduled tasks: {exc}. "
+                              "Open ChatGPT in signed-in Edge and check extension folder access.", file=sys.stderr, flush=True)
+            for cid in checked:
+                check(cid, now_ms)  # Pick up writes that reached disk after the visit ended.
 
         entity_tmp = Path(tmp) / "entity.md"
         for spec in collect_chatgpt_entities(raw_dir):
@@ -1620,6 +1735,42 @@ def raw_backup(raw_dir: Path, markdown_dir: Path, dry_run: bool, output_format: 
                 print(f"{icon} {out_row['label']:<{label_width}}\t{public_id}\t{out_row.get('updatedAt') or '—'}\t{fname}", flush=True)
             elif not severity:
                 print(f"{public_id}\t{status}\t{out_row.get('file', '')}", flush=True)
+        def emit_export(row, title, source_time):
+            if verbose and output_format == "jsonl":
+                row.update(title=" ".join(title.split()), updatedAt=format_iso_seconds(source_time), label=row["status"])
+            if output_format == "jsonl":
+                print(encoded(row), flush=True)
+            elif verbose:
+                print(f"🟢 {row['status']:<{label_width}}\t{row['conversationId']}\t"
+                      f"{format_iso_seconds(source_time)}\t{row['file']}", flush=True)
+            else:
+                print(f"{row['conversationId']}\t{row['status']}\t{row['file']}", flush=True)
+
+        restored = audit_backup_export(markdown_dir, index, planned, previous, current, render_snapshot,
+                                       dry_run, verbose, emit_export)
+    for cid, timestamp in restored.items():
+        if timestamp + 1 >= catalog_times.get(cid, 0):
+            results.pop(cid, None)
+    sync_command = "chatcli backup --sync --verbose"
+    if markdown_dir.resolve() != MARKDOWN_DIR.resolve():
+        sync_command += f" --markdown-dir {shlex.quote(str(markdown_dir))}"
+    if raw_dir.resolve() != RAW_DIR.resolve():
+        sync_command += f" --raw-dir {shlex.quote(str(raw_dir))}"
+    report_backup_gaps(results, attempted, sync_command, now_ms, attempts)
+    entity_gaps = find_pending_chatgpt_entities(raw_dir, None)
+    topics = [item for item in entity_gaps["dot_topics"] if not item["active"]]
+    if topics:
+        first = topics[0]
+        count = len(topics)
+        label = "topic" if count == 1 else "topics"
+        link = f"https://chatgpt.com/dots/{first['dot_id']}#topic={first['id']}"
+        extra = f" Run `{sync_command}` to list the other topics." if count > 1 else ""
+        backup_notice(f"Run history or messages are incomplete for {count} Dot {label}. Open {first['title']!r} "
+                      f"in the Dot Activity drawer ({link}), load older runs or the linked chat, then run `chatcli backup`."
+                      + extra)
+    if tasks := len(entity_gaps["scheduled_tasks"]):
+        backup_notice(f"{tasks} scheduled tasks have partial captures. Open https://chatgpt.com/scheduled "
+                      f"in Edge or run `{sync_command}`.")
     if actions:
         print()
         for action, meaning in BACKUP_ACTIONS.items():
@@ -1947,7 +2098,7 @@ async def sync_visit(page: CDPPage, cid: str, check) -> str:
     return "older history still pending" if scrolled_at >= 0 else "no usable capture arrived"
 
 
-async def sync_pending(targets: list[tuple[str, str]], check) -> None:
+async def sync_pending(targets: list[tuple[str, str]], check) -> set[str]:
     refreshed = attempted = 0
     try:
         async with owned_page("http://localhost:9222", inspect=False) as page:
@@ -1958,9 +2109,10 @@ async def sync_pending(targets: list[tuple[str, str]], check) -> None:
                 sync_log(f"[{attempted}/{len(targets)}] {cid} {outcome}")
     finally:
         sync_log(f"{refreshed} refreshed, {attempted - refreshed} unresolved, {len(targets) - attempted} unvisited")
+    return {cid for cid, _ in targets[:attempted]}
 
 
-def find_pending_chatgpt_entities(raw_dir: Path, limit: int) -> dict:
+def find_pending_chatgpt_entities(raw_dir: Path, limit: int | None) -> dict:
     dot_topics = []
     scheduled_tasks = []
     for spec in collect_chatgpt_entities(raw_dir):
@@ -1973,25 +2125,24 @@ def find_pending_chatgpt_entities(raw_dir: Path, limit: int) -> dict:
             items_ok = False
             needs_msgs = True
             msgs_ok = False
+            active = val.get("status") == "in_progress"
             if spec["items_path"]:
                 try:
                     i_val, i_info = verified_entity_snapshot(spec["items_path"])
                     items_ok = i_info["coverage"] != "partial"
                     needs_msgs = i_val.get("has_visible_messages") is not False
+                    if isinstance(i_val.get("topic"), dict):
+                        active = i_val["topic"].get("status", val.get("status")) == "in_progress"
                 except (OSError, ValueError):
                     items_ok = False
             if spec["msgs_path"]:
-                try:
-                    _, m_info = verified_entity_snapshot(spec["msgs_path"])
-                    msgs_ok = m_info["coverage"] != "partial"
-                except (OSError, ValueError):
-                    msgs_ok = False
+                msgs_ok = complete_entity_capture(spec["msgs_path"])
             if not (items_ok and (not needs_msgs or msgs_ok)):
                 title_str = str(val.get("title") or "").strip()
                 if title_str:
                     dot_topics.append(dict(
                         id=spec["public_id"], dot_id=spec["dot_id"], title=title_str,
-                        when=when, need_items=not items_ok, need_msgs=needs_msgs and not msgs_ok,
+                        when=when, active=active,
                     ))
         elif spec["kind"] == "chatgpt-task":
             if info["coverage"] == "partial":
@@ -2006,6 +2157,16 @@ async def sync_chatgpt_entities(raw_dir: Path, entity_targets: dict) -> None:
     by_dot: dict[str, list[dict]] = defaultdict(list)
     for item in entity_targets["dot_topics"]:
         by_dot[item["dot_id"]].append(item)
+    click_topic = r'''({title, occ}) => {
+      const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+      const matches = [...document.querySelectorAll('ul button[aria-label], button[aria-label]')]
+        .filter(button => norm(button.getAttribute('aria-label')) === norm(title));
+      const button = matches[occ] || matches[0];
+      if (!button) return false;
+      button.scrollIntoView({ block: 'center' });
+      button.click();
+      return true;
+    }'''
 
     async with owned_page("http://localhost:9222", inspect=False) as page:
         try:
@@ -2055,10 +2216,7 @@ async def sync_chatgpt_entities(raw_dir: Path, entity_targets: dict) -> None:
             }''', timeout=5)
             await asyncio.sleep(0.4)
 
-            title_counts: dict[str, int] = defaultdict(int)
             clicked_titles: dict[str, int] = defaultdict(int)
-            for it in items:
-                title_counts[it["title"].strip()] += 1
 
             refreshed_topics = 0
             for idx, item in enumerate(items, 1):
@@ -2066,26 +2224,12 @@ async def sync_chatgpt_entities(raw_dir: Path, entity_targets: dict) -> None:
                 t_title = item["title"]
                 occ = clicked_titles[t_title.strip()]
                 clicked_titles[t_title.strip()] += 1
+                topic = dict(title=t_title, occ=occ)
                 items_file = topics_dir / f"{tid}-items.json"
                 msgs_file = topics_dir / f"{tid}-messages.json"
                 clicked = False
                 for direction in (0, 1, -1):
-                    clicked = await page.evaluate(
-                        r'''({title, occ}) => {
-                          const norm = s => (s || '').replace(/\s+/g, ' ').trim();
-                          const want = norm(title);
-                          const matches = [...document.querySelectorAll('ul button[aria-label], button[aria-label]')].filter(b => norm(b.getAttribute('aria-label')) === want);
-                          const btn = matches[occ] || matches[0];
-                          if (btn) {
-                            btn.scrollIntoView({ block: 'center' });
-                            btn.click();
-                            return true;
-                          }
-                          return false;
-                        }''',
-                        dict(title=t_title, occ=occ),
-                        timeout=5,
-                    )
+                    clicked = await page.evaluate(click_topic, topic, timeout=5)
                     if clicked:
                         break
                     for _ in range(6):
@@ -2103,19 +2247,7 @@ async def sync_chatgpt_entities(raw_dir: Path, entity_targets: dict) -> None:
                             timeout=5,
                         )
                         await asyncio.sleep(0.35)
-                        clicked = await page.evaluate(
-                            r'''({title, occ}) => {
-                              const norm = s => (s || '').replace(/\s+/g, ' ').trim();
-                              const matches = [...document.querySelectorAll('ul button[aria-label], button[aria-label]')].filter(b => norm(b.getAttribute('aria-label')) === norm(title));
-                              const btn = matches[occ] || matches[0];
-                              if (!btn) return false;
-                              btn.scrollIntoView({ block: 'center' });
-                              btn.click();
-                              return true;
-                            }''',
-                            dict(title=t_title, occ=occ),
-                            timeout=5,
-                        )
+                        clicked = await page.evaluate(click_topic, topic, timeout=5)
                         if clicked or not moved:
                             break
                     if clicked:
@@ -2157,13 +2289,16 @@ async def sync_chatgpt_entities(raw_dir: Path, entity_targets: dict) -> None:
                             await asyncio.sleep(0.25)
                         if got:
                             break
-                got_items = items_file.is_file()
-                got_msgs = msgs_file.is_file() or not has_msgs
+                got_items = complete_entity_capture(items_file)
+                got_msgs = not has_msgs or complete_entity_capture(msgs_file)
                 if got_items and got_msgs:
                     refreshed_topics += 1
                     sync_log(f"[{idx}/{len(items)}] Synced Dot topic: {t_title}")
                 else:
-                    sync_log(f"[{idx}/{len(items)}] Partial Dot topic ({'items' if got_items else 'no-items'}, {'msgs' if got_msgs else 'no-msgs'}): {t_title}")
+                    pending = ["run history"] if not got_items else []
+                    if not got_msgs:
+                        pending.append("messages")
+                    sync_log(f"[{idx}/{len(items)}] Dot topic needs complete {' and '.join(pending)}: {t_title}")
                 # Return to Activity topic list for the next topic
                 await page.evaluate('''() => {
                   const back = document.querySelector('button[aria-label="Back to activity"]');
@@ -2644,7 +2779,12 @@ def export_manifest_warnings(directory: Path, shards: dict[str, Path]) -> Iterat
                 yield f"export_files size_bytes disagrees with {path.name} on disk"
 
 
-def export_conversations(shard: Path) -> Iterator[tuple[str, str]]:
+def export_shards(directory: Path) -> dict[str, Path]:
+    return {path.name: path for path in sorted(directory.glob("conversations*.json"))
+            if EXPORT_SHARD.fullmatch(path.name) and path.is_file()}
+
+
+def export_rows(shard: Path) -> Iterator[tuple[str, dict]]:
     try:
         rows = json.loads(shard.read_bytes())
     except (UnicodeError, json.JSONDecodeError) as exc:
@@ -2657,8 +2797,98 @@ def export_conversations(shard: Path) -> Iterator[tuple[str, str]]:
         cid = (row.get("conversation_id") or row.get("id")) if isinstance(row, dict) else None
         if not isinstance(cid, str) or not re.fullmatch(UUID_PATTERN, cid):
             raise ValueError(f"Invalid conversation UUID in {shard.name}, entry {index}")
-        title = row.get("title")
-        yield cid.lower(), title if isinstance(title, str) else ""
+        yield cid.lower(), row
+
+
+def backup_notice(message: str, *, warning: bool = True) -> None:
+    prefix = "warning[chatcli-backup]: " if warning else "Backup: "
+    print(prefix + " ".join(message.splitlines()), file=sys.stderr, flush=True)
+
+
+def audit_backup_export(directory: Path, index: dict, planned: set, previous: dict, current: dict,
+                        render, dry_run: bool, verbose: bool, emit) -> dict[str, float]:
+    """Check official export UUIDs and restore only conversations with no Markdown owner."""
+    shards = export_shards(directory)
+    extract = f"Extract the ChatGPT export into {shlex.quote(str(directory))}, then run `chatcli backup`."
+    refresh = f"Request a fresh ChatGPT data export. Copy the emailed link and run `chatgpt-export`. {extract}"
+    manifest = directory / "export_manifest.json"
+    if not shards and not manifest.exists():
+        if directory.resolve() == MARKDOWN_DIR.resolve():
+            backup_notice(f"No local ChatGPT export for a coverage check. {refresh}")
+        return {}
+
+    cached = current["export"] = {}
+    owners = {owner for owner in index.values() if owner} | planned
+    sources = defaultdict(list)
+    if manifest.exists():
+        for warning in export_manifest_warnings(directory, shards):
+            backup_notice(f"{warning}. {extract}")
+    for shard in shards.values():
+        try:
+            ids = cached_file(shard, previous.get("export", {}), cached,
+                              lambda path: [cid for cid, _ in export_rows(path)])
+        except (OSError, ValueError) as exc:
+            backup_notice(f"Cannot check {shard}: {exc}. {extract}")
+            continue
+        for cid in ids:
+            sources[cid].append(shard)
+
+    restored = {}
+    missing = sources.keys() - owners
+    by_shard = defaultdict(set)
+    for cid in missing:
+        if len(sources[cid]) == 1:
+            by_shard[sources[cid][0]].add(cid)
+    assets = None
+    for shard, wanted in by_shard.items():
+        try:
+            for cid, conversation in export_rows(shard):
+                if cid not in wanted:
+                    continue
+                if file_stamp(shard) != cached[shard.name][0]:
+                    raise ValueError("shard changed during reconciliation")
+                try:
+                    source_time = parse_unix_seconds(conversation.get("update_time") or conversation.get("create_time"))
+                    if not source_time or not isinstance(conversation.get("mapping"), dict) or conversation.get("is_temporary_chat"):
+                        raise ValueError("no dated, durable conversation tree")
+                    if assets is None:
+                        names = directory / "conversation_asset_file_names.json"
+                        assets = dict(assetNames=json.loads(names.read_bytes()) if names.is_file() else {},
+                                      assetFiles={p.stem: p.name for p in directory.glob("*.dat") if p.is_file()})
+                    title = conversation.get("title")
+                    title = title if isinstance(title, str) and title.strip() else cid
+                    payload = dict(conversation=dict(conversation, conversation_id=cid, title=title), assets=assets)
+                    rendered = render(encoded(payload).encode(), False, export=True)
+                    if markdown_owner(rendered) != cid:
+                        raise ValueError("rendered Markdown identity mismatch")
+                    file = publish_markdown(rendered, cid, title, directory, index, {}, dry_run=True)["file"]
+                    target = directory / file
+                    if not dry_run:
+                        atomic(target, rendered.read_bytes(), create_only=True)
+                    index[target] = cid  # Also reserve names in a dry run.
+                    emit(dict(conversationId=cid, status="would-create" if dry_run else "created",
+                              sourceType="official-export", file=file), title, source_time)
+                    restored[cid] = source_time
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    backup_notice(f"Export chat {cid} from {shard.name} could not be restored: {exc}. "
+                                  f"Open https://chatgpt.com/c/{cid} in Edge, then run `chatcli backup`.")
+        except (OSError, ValueError) as exc:
+            backup_notice(f"Cannot read {shard}: {exc}. {extract}")
+
+    if leftovers := missing - restored.keys():
+        reconcile = "chatcli reconcile-export"
+        if directory.resolve() != MARKDOWN_DIR.resolve():
+            reconcile += f" --markdown-dir {shlex.quote(str(directory))}"
+        backup_notice(f"{len(leftovers)} exported chats still lack Markdown. "
+                      f"Run `{reconcile}` for their IDs and source shards.")
+    if verbose or cached != previous.get("export") or restored:
+        verb = "would restore" if dry_run else "restored"
+        backup_notice(f"Checked {len(sources)} export IDs across {len(cached)} readable shards. "
+                      f"Backup {verb} {len(restored)}, with {len(missing - restored.keys())} unmatched after recovery.",
+                      warning=False)
+    if cached and (age := (time.time() - max(entry[0][3] for entry in cached.values()) / 1e9) / 86400) >= EXPORT_MAX_AGE_DAYS:
+        backup_notice(f"The latest local ChatGPT export files are {int(age)} days old. {refresh}")
+    return restored
 
 
 @reconcile_app.command()
@@ -2682,7 +2912,7 @@ def reconcile_export(
     markdown_dir = markdown_dir.expanduser()
     export_dir = export_dir.expanduser() if export_dir else markdown_dir
     try:
-        shards = {p.name: p for p in sorted(export_dir.iterdir()) if EXPORT_SHARD.fullmatch(p.name) and p.is_file()}
+        shards = export_shards(export_dir)
         if not shards:
             raise ValueError(f"No official conversation shards found in {export_dir}")
         if not markdown_dir.is_dir():
@@ -2693,9 +2923,10 @@ def reconcile_export(
         owners = set(markdown_index(markdown_dir).values()) - {None}
         seen = set()
         for shard in shards.values():
-            for cid, title in export_conversations(shard):
+            for cid, row in export_rows(shard):
                 seen.add(cid)
                 if cid not in owners:
+                    title = row.get("title") if isinstance(row.get("title"), str) else ""
                     if format == "jsonl":
                         typer.echo(encoded(dict(id=cid, title=title, shard=shard.name)))
                     else:
@@ -2710,7 +2941,7 @@ def reconcile_export(
 @raw_app.command()
 def backup_raw(
     raw_dir: Path = typer.Option(RAW_DIR, help="Local extension capture directory."),
-    markdown_dir: Path = typer.Option(Path.home() / "Documents/chatgpt", help="Markdown publication directory."),
+    markdown_dir: Path = typer.Option(MARKDOWN_DIR, help="Markdown publication and local export directory."),
     dry_run: bool = typer.Option(False, help="Show proposed changes without publishing."),
     format: str = typer.Option("text", help="Output format: text (TSV) or jsonl."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show each chat’s status, ID, UTC update, title, and any action needed."),
@@ -2718,7 +2949,7 @@ def backup_raw(
     limit: int = typer.Option(10, "--limit", "-n", min=1, help="Maximum pending conversations to visit with --sync, newest first."),
     reconvert: bool = typer.Option(False, "--reconvert", help="Re-render same-version native Markdown only when it exactly matches the old converter; archive prior bytes."),
 ):
-    """Update Markdown from local ChatGPT snapshots and completed generation streams.
+    """Update Markdown from local ChatGPT captures and repair gaps from nearby export shards.
 
     Examples:
       chatcli backup --sync --limit 10

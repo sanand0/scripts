@@ -1105,7 +1105,7 @@ def test_raw_publication_preserves_exports_and_is_idempotent(tmp_path, capsys, m
         assert b.raw_backup(raw, output, dry_run, "jsonl", verbose=verbose, cache_path=cache) == 1
         out, err = capsys.readouterr()
         rows = {row["conversationId"]: row for row in map(json.loads, out.splitlines())}
-        assert sorted(err.splitlines()) == [
+        assert sorted(line for line in err.splitlines() if "chats need a newer or fuller capture" not in line) == [
             f"error[chatcli-backup]: {corrupt} Snapshot identity or sidecar hash mismatch",
             f"warning[chatcli-backup]: {unknown} Check the update date in Undated.md before replacing the Markdown.",
         ]
@@ -1395,7 +1395,8 @@ def test_raw_confirmed_rename_preserves_existing_body_without_a_new_snapshot(tmp
                                      "overlapping-conflict", "mid-page-refetch", "equivalent-page",
                                      "overlapping-page", "page-before-base", "page-finished-before-base",
                                      "duplicate", "bad-hash", "conflict",
-                                     "changed-branch", "hidden-message", "held-branch"])
+                                     "changed-branch", "hidden-message", "held-branch", "model-metadata",
+                                     "unknown-query"])
 def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem):
     raw, output = tmp_path / "raw", tmp_path / "md"
     cid = str(uuid4())
@@ -1420,8 +1421,11 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
         query = {"num_turns": "10"}
         if before:
             query["before"] = before
+        query_keys = list(query)
+        if not before and problem in {"model-metadata", "unknown-query"}:
+            query_keys.append("include_model_switcher_metadata" if problem == "model-metadata" else "branch_selector")
         meta = dict(id=cid, path=f"{endpoint}/messages" if before else endpoint, tabId=tab,
-                    startedAt=start, finishedAt=finished or start + 1, query=query, queryKeys=list(query),
+                    startedAt=start, finishedAt=finished or start + 1, query=query, queryKeys=query_keys,
                     hash=fingerprint, updateTime=value.get("update_time"), coverage="partial", format=1)
         (observations / f"{start}.json").write_text(b.encoded(meta))
         return data, meta
@@ -1490,7 +1494,7 @@ def test_raw_backup_recovers_only_a_proven_page_chain(tmp_path, capsys, problem)
     assert b.raw_backup(raw, output, True, "jsonl", verbose=True) == 0
     row = json.loads(capsys.readouterr().out)
     if problem not in {None, "page-current", "overlapping-repeat", "mid-page-refetch", "equivalent-page", "overlapping-page",
-                       "page-finished-before-base"}:
+                       "page-finished-before-base", "model-metadata"}:
         assert row["status"] == ("stale-capture" if problem in {"changed-branch", "hidden-message", "held-branch"} else "deferred")
         if problem == "held-branch":
             assert "preserved in version history" in row["reason"]
@@ -1642,7 +1646,7 @@ def test_raw_backup_reports_latest_failed_snapshot_http_status(tmp_path, capsys,
 
 
 @pytest.mark.parametrize("code,status", [("conversation_deleted", "deleted"), ("conversation_inaccessible", "missing")])
-def test_raw_backup_settles_only_server_confirmed_deletions(tmp_path, capsys, code, status):
+def test_raw_backup_settles_only_server_confirmed_deletions(tmp_path, capsys, monkeypatch, code, status):
     raw, output = tmp_path / "raw", tmp_path / "md"
     cid = str(uuid4())
     events = raw / "events" / f"1-{uuid4()}"
@@ -1661,6 +1665,11 @@ def test_raw_backup_settles_only_server_confirmed_deletions(tmp_path, capsys, co
     assert b.raw_backup(raw, output, True, "text", verbose=True) == 0
     line = capsys.readouterr().out
     assert line.startswith("⚪ deleted" if status == "deleted" else "🟡 missing"), line
+    refresh_at = 31_000 + 24 * 60 * 60 * 1000
+    for now in (refresh_at - 1, refresh_at):
+        monkeypatch.setattr(b.time, "time_ns", lambda: now * 1_000_000)
+        assert b.raw_backup(raw, output, True, "jsonl", sync=True) == 0
+        assert (f"Would visit {cid}" in capsys.readouterr().err) == (status == "missing" and now == refresh_at)
 
 
 def test_raw_sync_selects_newest_pending_after_scanning_every_chat(tmp_path, monkeypatch, capsys):
@@ -1687,6 +1696,7 @@ def test_raw_sync_selects_newest_pending_after_scanning_every_chat(tmp_path, mon
             coverage="branch", hash=b.hashlib.sha256(payload.encode()).hexdigest(), updateTime=30)))
         assert check(cid, 100)[0]["status"] == "created"
         assert "Recovered prompt" in (tmp_path / "md" / "Recovered chat.md").read_text()
+        return {cid}
 
     monkeypatch.setattr(b, "sync_pending", sync)
     assert b.raw_backup(raw, tmp_path / "md", False, "jsonl", verbose=True, sync=True, limit=2) == 0
@@ -1790,6 +1800,24 @@ def test_sync_visit_waits_for_capture_after_slow_render(renders, monkeypatch):
     assert asyncio.run(b.sync_visit(Page(), str(uuid4()), check)) == (
         "created" if renders else "no usable capture arrived"
     )
+
+
+def test_raw_backup_skips_complete_hidden_system_only_chat(tmp_path, capsys):
+    raw, output = tmp_path / "raw", tmp_path / "md"
+    raw.mkdir()
+    cid = str(uuid4())
+    snapshot = dict(conversation_id=cid, title="Empty", update_time=20, current_node="a",
+                    page_info=dict(has_previous_page=False, has_next_page=False),
+                    messages=[dict(id="a", author=dict(role="system"), content=dict(content_type="text", parts=["Setup"]),
+                                   metadata=dict(is_visually_hidden_from_conversation=True))])
+    data = b.encoded(snapshot)
+    (raw / f"{cid}.json").write_text(data)
+    (raw / f"{cid}.backup.json").write_text(b.encoded(dict(
+        coverage="branch", updateTime=20, hash=b.hashlib.sha256(data.encode()).hexdigest())))
+    assert b.raw_backup(raw, output, False, "jsonl", verbose=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "no-visible-messages"
+    assert not output.exists()
+    assert (raw / f"{cid}.json").read_text() == data
 
 
 def test_raw_backup_renders_newer_retained_branch_beside_accepted_tree(tmp_path, capsys):
@@ -1899,6 +1927,81 @@ def test_reconcile_export_scans_unlisted_shards_and_legacy_owners(tmp_path):
     assert {p: p.read_bytes() for p in tmp_path.glob("*/*")} == before
 
 
+def test_backup_reconciles_changed_export_shards_and_restores_only_unowned_chats(tmp_path, capsys, monkeypatch):
+    output, raw, cache = tmp_path / "md", tmp_path / "raw", tmp_path / "cache.json"
+    output.mkdir()
+    raw.mkdir()
+    existing, missing, added = (str(uuid4()) for _ in range(3))
+    previous = output / "Shared title.md"
+    original = f"---\nsource: \"https://chatgpt.com/c/{existing}\"\n---\n\nEdited text\n"
+    previous.write_text(original)
+
+    def conversation(cid):
+        return dict(conversation_id=cid, title="Shared title", create_time=20, update_time=30, current_node="u",
+                    mapping={"u": dict(parent=None, message=dict(id="u", author=dict(role="user"),
+                                 content=dict(content_type="text", parts=["Recovered transcript"])))})
+
+    first = output / "conversations-000.json"
+    first.write_text(b.encoded([conversation(existing), conversation(missing)]))
+    assert b.raw_backup(raw, output, True, "jsonl", cache_path=cache) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["status"] == "would-create"
+    assert "2 export IDs" in err
+    assert not (output / "Shared title (1).md").exists() and not cache.exists()
+
+    assert b.raw_backup(raw, output, False, "jsonl", cache_path=cache) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["status"] == "created" and row["sourceType"] == "official-export"
+    restored = output / row["file"]
+    assert b.markdown_owner(restored) == missing
+    assert b.markdown_version(restored)[0] == 30
+    assert "Recovered transcript" in restored.read_text()
+    assert previous.read_text() == original
+    old_rows, reads = b.export_rows, []
+
+    def seen(path):
+        reads.append(path.name)
+        return old_rows(path)
+
+    monkeypatch.setattr(b, "export_rows", seen)
+    assert b.raw_backup(raw, output, False, "jsonl", cache_path=cache) == 0
+    assert capsys.readouterr() == ("", "")
+    assert reads == []
+
+    second = output / "conversations-001.json"
+    second.write_text(b.encoded([conversation(added)]))
+    assert b.raw_backup(raw, output, False, "jsonl", cache_path=cache) == 0
+    assert json.loads(capsys.readouterr().out)["conversationId"] == added
+    assert reads and set(reads) == {second.name}
+    assert previous.read_text() == original
+    assert not (output / ".revisions").exists()
+
+    reads.clear()
+    restored.unlink()
+    assert b.raw_backup(raw, output, False, "jsonl", cache_path=cache) == 0
+    assert b.markdown_owner(output / json.loads(capsys.readouterr().out)["file"]) == missing
+    assert reads == [first.name]
+
+
+def test_backup_reports_export_age_and_chat_it_cannot_restore(tmp_path, capsys, monkeypatch):
+    output, raw = tmp_path / "md", tmp_path / "raw"
+    output.mkdir()
+    raw.mkdir()
+    monkeypatch.setattr(b, "MARKDOWN_DIR", output)
+    assert b.raw_backup(raw, output, False, "jsonl") == 0
+    assert "No local ChatGPT export" in capsys.readouterr().err
+    cid = str(uuid4())
+    shard = output / "conversations.json"
+    shard.write_text(b.encoded([dict(conversation_id=cid, title="Incomplete")]))
+    old = b.time.time() - 31 * 86400
+    os.utime(shard, (old, old))
+    assert b.raw_backup(raw, output, False, "jsonl") == 0
+    out, err = capsys.readouterr()
+    assert not out and not list(output.glob("*.md"))
+    assert f"https://chatgpt.com/c/{cid}" in err
+    assert "31 days old" in err and "chatgpt-export" in err and "chatcli reconcile-export" in err
+
+
 def test_raw_backup_renders_dot_topics_and_chatgpt_tasks_with_upgrades_and_cache(tmp_path, capsys):
     from typer.testing import CliRunner
     import conversation_open
@@ -1954,8 +2057,10 @@ def test_raw_backup_renders_dot_topics_and_chatgpt_tasks_with_upgrades_and_cache
     )
 
     assert b.raw_backup(raw, output, True, "jsonl", verbose=True, cache_path=cache) == 0
-    dry_rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    out, err = capsys.readouterr()
+    dry_rows = [json.loads(line) for line in out.splitlines()]
     assert {r["status"] for r in dry_rows} == {"would-create", "would-update"}
+    assert "1 Dot topic." in err and "Check the ROE Maze re-entry reports" in err
 
     assert b.raw_backup(raw, output, False, "jsonl", verbose=True, cache_path=cache) == 0
     capsys.readouterr()

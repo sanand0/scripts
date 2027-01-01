@@ -1,5 +1,29 @@
 # chatcli
 
+## Fix chatcli backup, 01 Jan 2027
+
+<!--
+cd ~/code/scripts/prompts
+codex --model gpt-6.2-sol --config model_reasoning_effort=high
+-->
+
+I ran `chatcli backup --verbose --sync --limit 30` a few times but it's not backing up a bunch of pages.
+Check. Has something on the site changed? What's required to smoothly back things up (or is something in ~/code/anand-chrome-tools/ required or helpful?)
+Stepping back, why does this sort of thing happen and what robust ways can we minimize future issues?
+
+---
+
+I won't know when to run `chatcli reconcile-export`. Either it should be run automatically when required (ideal) or if this is not a good idea, the log should indicate that I should run it.
+Similarly, if there are things that can be auto-healed, do so. Or, log what I need to do, clearly.
+
+---
+
+Clean up unnecessary files, config, code, etc. Commit (including prompts/chatcli.md) and push.
+
+<!-- codex resume 01a2cfd1-b00a-7940-ba7f-2c751687ccd3 -->
+
+## Fix chatcli open, 19 Dec 2026
+
 <!--
 cd ~/code/scripts
 agy --mode auto --model gemini-4-carbon --effort medium
