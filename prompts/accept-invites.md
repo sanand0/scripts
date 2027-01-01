@@ -1,5 +1,31 @@
 # accept-invites
 
+## Fix pending, 01 Jan 2027
+
+<!--
+cd ~/code/scripts/prompts
+agy --model gemini-4-neon --effort high
+-->
+
+I just ran `accept-invites`. Yet there are some "Updated invitation" items pending in my root.node@gmail.com inbox. Why? Fix, and prevent recurrance.
+You are the owner and long-term maintainer of this script. Its design is up to you.
+Read this entire project. Find everything that’s broken, inconsistent, inefficient, or no longer needed.
+Fix what you’re sure about and list the rest for me to review.
+
+---
+
+1. sendUpdates="none" for work ↔ root RSVPs: do it.
+2. For third-party events where both accounts are attendees, auto-accept if the other has accepted.
+3. Purged tombstones (>30 days old): auto-trash >30d-old emails absent from both calendars if those ever show up.
+5. Add accept-invites into daily-activities with with sanand_observability.py run logs (YYYY-MM-runs.jsonl) and optional non-zero exit code on 🟡 unprocessed items to make it hands-off and visible in servicestatus.
+6. Length & --describe: Skip --describe
+
+---
+
+Clean up unnecessary files, config, code, etc. Commit (including prompts/accept-invites.md) and push.
+
+<!-- agy --conversation=3574379d-ac21-4443-9974-61724efbb129 -->
+
 ## Be more liberal, 10 Nov 2026
 
 <!--

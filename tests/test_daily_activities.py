@@ -11,6 +11,7 @@ WRAPPER = (ROOT / "daily-activities").read_text()
 FUNCTIONS = WRAPPER[WRAPPER.index("log() {") : WRAPPER.index("refresh_file_index()")]
 BACKUPS = {
     "mail-archive": "run --script /home/sanand/code/scripts/mail-archive --mail-actions --quiet",
+    "accept-invites": "run --script /home/sanand/code/scripts/accept-invites --fail-on-unprocessed",
     "wabackup": "run --script /home/sanand/code/scripts/wabackup",
     "chatcli-backup": "run --script /home/sanand/code/scripts/chatcli backup",
     "claudecli-backup": "run --script /home/sanand/code/scripts/claudecli backup",

@@ -72,7 +72,7 @@ Here are the setup details for my laptops.
 # Scripts
 
 - [aboutmerge.py](aboutmerge.py). Updates people-specific notes from my transcripts. I run [About Updates](https://github.com/sanand0/blog/blob/45ff12dee5c617d6ef27abcd9865077877146479/pages/prompts/about-updates.md) on ChatGPT, save output in `~/Dropbox/notes/about/week-YYYY-MM-DD.md`, and run `aboutmerge.py` to merge the new notes into `~/Dropbox/notes/about/*.md`.
-- [accept-invites](accept-invites). Accepts calendar invites shared between my work and personal calendars and cleans up the invites and acceptances.
+- [accept-invites](accept-invites). Accepts calendar invites shared between my work and personal calendars (including third-party events accepted by the other account) and cleans up the invites and acceptances. Runs in `daily-activities`; logs in `~/.cache/sanand-scripts/accept-invites/`.
 - [activities.py](activities.py) generates daily activity TSVs in `~/Documents/activities/` with calendar, mail, commits, browser episodes, agent activity, usage evidence, task completions, and the food diary. It fills pending days through yesterday and refreshes recent reports. Preview with `activities.py --sources usage,food --date 2026-12-12 --dry-run`.
 - [ai-usage/](ai-usage/) is the GNOME panel widget for both, with colored quotas, reset countdowns, and adjustable refresh. Install with `cd ~/code/scripts/ai-usage && ./install.sh`; see its [README](ai-usage/README.md).
 - [ask](ask) records a short voice note, sends it to `llm` for custom action (transcribe, bash code, fish code, ...), copies to clipboard

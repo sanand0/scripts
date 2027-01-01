@@ -1,17 +1,23 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["tzdata; sys_platform == 'win32'"]
+# dependencies = ["typer>=0.12", "tzdata; sys_platform == 'win32'"]
 # ///
 """Reconcile calendar invitations and notification mail between two accounts.
 
-Accept pending RSVPs even for past/hidden invites. If a live invitation email
-refers to a deleted recipient copy, restore it from the organizer's event.
-Only trash invitation mail once the event is accepted (or the event was cancelled).
+Accept pending RSVPs (including past/hidden invites, recurring series/instances,
+and third-party events already accepted by the other account), restore missing
+recipient copies from the other calendar, and trash reconciled, cancelled, or
+>30d purged notification mail. Logs: ~/.cache/sanand-scripts/accept-invites/.
+
+Examples:
+  accept-invites --dry-run
+  accept-invites --full
+  accept-invites --fail-on-unprocessed
+  accept-invites --dry-run --format json | jaq .
 """
 from __future__ import annotations
 
-import argparse
 import base64
 import json
 import os
@@ -19,166 +25,136 @@ import re
 import subprocess
 import sys
 import time
-from datetime import date, datetime
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
-from email.utils import getaddresses
+from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import typer
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sanand_observability as obs
 
 WORK = "s.anand@straive.com"
 ROOT = "root.node@gmail.com"
 ROOT_CONFIG = Path(os.environ.get("GWS_ROOT_CONFIG_DIR", "~/.config/gws-root.node@gmail.com")).expanduser()
+CACHE_DIR = Path(os.environ.get("ACCEPT_INVITES_CACHE_DIR", "~/.cache/sanand-scripts/accept-invites")).expanduser()
 ACCOUNTS = {"work": (WORK, ROOT), "root": (ROOT, WORK)}
-INVITATION_PREFIXES = ("invitation:", "updated invitation:")
-NOTIFICATION_PREFIXES = INVITATION_PREFIXES + ("cancelled event:", "canceled event:")
-MAX_PAGES = 100
+
+INVITATION_PREFIXES = ("invitation:", "invitation with note:", "updated invitation:", "updated invitation with note:")
+CANCEL_PREFIXES = ("cancelled event:", "canceled event:", "cancelled event with note:", "canceled event with note:")
+NOTIFICATION_PREFIXES = INVITATION_PREFIXES + CANCEL_PREFIXES
+ACCEPTANCE_PREFIXES = ("accepted:", "accepted with note:")
+INVITE_SUBJECT_FILTER = '{subject:"Invitation" subject:"Updated invitation" subject:"Cancelled event" subject:"Canceled event"}'
+WINDOWS_TZ = {
+    "AUS Eastern Standard Time": "Australia/Sydney", "Central European Standard Time": "Europe/Warsaw",
+    "Central Standard Time": "America/Chicago", "China Standard Time": "Asia/Shanghai",
+    "Eastern Standard Time": "America/New_York", "GMT Standard Time": "Europe/London",
+    "India Standard Time": "Asia/Kolkata", "Mountain Standard Time": "America/Denver",
+    "Pacific Standard Time": "America/Los_Angeles", "Singapore Standard Time": "Asia/Singapore",
+    "Tokyo Standard Time": "Asia/Tokyo", "UTC": "UTC", "W. Europe Standard Time": "Europe/Berlin",
+}
+MAX_PAGES, FULL_SYNC_DAYS, OVERLAP_HOURS, ORPHAN_DAYS = 100, 7, 1, 30
+app = typer.Typer(add_completion=False, help=__doc__)
+
+
+@dataclass(frozen=True)
+class IcsInfo:
+    uid: str | None
+    instance: date | datetime | None
+    cancelled: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class LookupResult:
+    event: dict | None
+    known: bool
+    ambiguous: bool = False
 
 
 def log(message: str) -> None:
     print(f"accept-invites: {message}", file=sys.stderr, flush=True)
 
 
-def gws(account: str, *args: str) -> object:
+def _auth_hint(account: str) -> str:
+    return f"GOOGLE_WORKSPACE_CLI_CONFIG_DIR={ROOT_CONFIG} gws auth login" if account == "root" else "gws auth login"
+
+
+def _run_gws(account: str, args: tuple[str, ...]) -> str:
     env = os.environ.copy()
     if account == "root":
         env["GOOGLE_WORKSPACE_CLI_CONFIG_DIR"] = str(ROOT_CONFIG)
     else:
         env.pop("GOOGLE_WORKSPACE_CLI_CONFIG_DIR", None)
-    result = subprocess.run(["gws", *args], env=env, capture_output=True, text=True)
+    result = subprocess.run(["gws", *args], check=False, env=env, capture_output=True, text=True)
     if result.returncode:
-        raise RuntimeError(f"{account}: gws {' '.join(args[:3])} failed: {result.stderr.strip()}")
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"{account}: gws {' '.join(args[:3])} failed: {detail} (try: {_auth_hint(account)})")
+    return result.stdout
+
+
+def gws(account: str, *args: str) -> object:
+    stdout = _run_gws(account, args)
     # Gmail batchModify returns HTTP 204 with no JSON body.
-    return json.loads(result.stdout) if result.stdout.strip() else {}
+    return json.loads(stdout) if stdout.strip() else {}
 
 
 def paged(account: str, *args: str) -> list[dict]:
-    env = os.environ.copy()
-    if account == "root":
-        env["GOOGLE_WORKSPACE_CLI_CONFIG_DIR"] = str(ROOT_CONFIG)
-    else:
-        env.pop("GOOGLE_WORKSPACE_CLI_CONFIG_DIR", None)
-    result = subprocess.run(
-        ["gws", *args, "--page-all", "--page-limit", str(MAX_PAGES)],
-        env=env, capture_output=True, text=True,
-    )
-    if result.returncode:
-        raise RuntimeError(f"{account}: list failed: {result.stderr.strip()}")
-    pages = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    stdout = _run_gws(account, (*args, "--page-all", "--page-limit", str(MAX_PAGES)))
+    pages = [json.loads(line) for line in stdout.splitlines() if line.strip()]
     if pages and pages[-1].get("nextPageToken"):
         raise RuntimeError(f"{account}: pagination stopped before all pages were read")
     return [item for page in pages for item in page.get("items", page.get("messages", []))]
 
 
-def calendar(account: str, other: str) -> list[dict]:
-    params = {
+def state_path() -> Path:
+    return CACHE_DIR / "state.json"
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    obs.atomic_write_json(state_path(), state)
+
+
+def calendar(account: str, other: str, updated_min: str | None = None) -> list[dict]:
+    params: dict[str, object] = {
         "calendarId": "primary", "q": other, "showDeleted": False,
         "showHiddenInvitations": True, "singleEvents": False, "maxResults": 2500,
-        "fields": "nextPageToken,items(id,iCalUID,summary,organizer(email),attendees(email,responseStatus),status)",
+        "fields": "nextPageToken,items(id,summary,end,recurrence,organizer(email),attendees(email,responseStatus),status)",
     }
+    if updated_min:
+        params["updatedMin"] = updated_min
     events = paged(account, "calendar", "events", "list", "--params", json.dumps(params))
     self_email = ACCOUNTS[account][0]
-    return [
-        event for event in events
-        if event.get("organizer", {}).get("email", "").lower() == other
-        and any(a.get("email", "").lower() == self_email for a in event.get("attendees", []))
-    ]
+    out = []
+    for e in events:
+        if e.get("status") == "cancelled":
+            continue
+        self_status = recipient_status(e, self_email)
+        if self_status is None:
+            continue
+        org = e.get("organizer", {}).get("email", "").lower()
+        if org == other or (org != self_email and self_status == "needsAction" and recipient_status(e, other) == "accepted"):
+            out.append(e)
+    return out
 
 
 def recipient_status(event: dict, recipient: str) -> str | None:
     return next(
         (a.get("responseStatus", "needsAction") for a in event.get("attendees", [])
          if a.get("email", "").lower() == recipient), None,
-    )
-
-
-def patch_rsvp(account: str, event: dict, self_email: str, dry_run: bool) -> None:
-    if recipient_status(event, self_email) == "accepted":
-        return
-    log(f"{'would accept' if dry_run else 'accepting'} in {account}: {event.get('summary', '?')} [{event['id']}]")
-    if dry_run:
-        return
-    params = {"calendarId": "primary", "eventId": event["id"], "sendUpdates": "all"}
-    body = {"attendeesOmitted": True, "attendees": [{"email": self_email, "responseStatus": "accepted"}]}
-    gws(account, "calendar", "events", "patch", "--params", json.dumps(params), "--json", json.dumps(body))
-    verified = gws(account, "calendar", "events", "get", "--params", json.dumps({"calendarId": "primary", "eventId": event["id"]}))
-    if recipient_status(verified, self_email) != "accepted":
-        raise RuntimeError(f"{account}: RSVP did not persist for {event['id']}")
-
-
-def calendar_by_uid(account: str, uid: str, recipient: str, instance: date | datetime | None = None) -> dict | None:
-    """Find an active recipient-calendar event by UID, regardless of organizer."""
-    params = {"calendarId": "primary", "iCalUID": uid, "showDeleted": False, "maxResults": 250}
-    events = paged(account, "calendar", "events", "list", "--params", json.dumps(params))
-    matches = [
-        e for e in events
-        if e.get("status") != "cancelled" and recipient_status(e, recipient) is not None
-    ]
-    if instance is not None:
-        def original(event: dict) -> date | datetime | None:
-            start = event.get("originalStartTime", {})
-            if "date" in start:
-                return date.fromisoformat(start["date"])
-            if "dateTime" in start:
-                value = datetime.fromisoformat(start["dateTime"])
-                return value.replace(tzinfo=None) if isinstance(instance, datetime) and instance.tzinfo is None else value
-            return None
-        matches = [event for event in matches if original(event) == instance]
-    if len(matches) > 1:
-        raise RuntimeError(f"{account}: UID {uid} matches multiple calendar events; refusing ambiguous RSVP")
-    return matches[0] if matches else None
-
-
-def message_ids(account: str, query: str) -> list[str]:
-    params = {"userId": "me", "q": query, "maxResults": 500}
-    result = paged(account, "gmail", "users", "messages", "list", "--params", json.dumps(params))
-    return list(dict.fromkeys(m["id"] for m in result))
-
-
-def decode_mail(account: str, id: str):
-    data = gws(account, "gmail", "users", "messages", "get",
-               "--params", json.dumps({"userId": "me", "id": id, "format": "raw"}))
-    raw = data["raw"]
-    return BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
-
-
-def addresses(*values: str) -> set[str]:
-    return {addr.lower() for _, addr in getaddresses(list(values)) if addr}
-
-
-def event_uid(message) -> tuple[str | None, date | datetime | None]:
-    """Return the iCalendar UID and original start of a recurring instance.
-
-    Never import a detached instance as a new event series.
-    """
-    for part in message.walk():
-        if part.get_content_type() not in ("text/calendar", "application/ics"):
-            continue
-        data = part.get_payload(decode=True) or b""
-        # RFC 5545 continuation lines start with a space or tab.
-        ics = re.sub(r"\r?\n[ \t]", "", data.decode("utf-8", errors="replace"))
-        uid = re.search(r"(?im)^UID:(.+)$", ics)
-        if uid:
-            recurrence = re.search(r"(?im)^RECURRENCE-ID(?P<params>;[^:]*)?:(?P<value>[^\r\n]+)", ics)
-            if not recurrence:
-                return uid.group(1).strip(), None
-            value = recurrence.group("value").strip()
-            if len(value) == 8:
-                instance = datetime.strptime(value, "%Y%m%d").date()
-            else:
-                instance = datetime.strptime(value.rstrip("Z"), "%Y%m%dT%H%M%S")
-                tz = re.search(r"(?:^|;)TZID=([^;:]+)", recurrence.group("params") or "", re.I)
-                if value.endswith("Z") or tz:
-                    instance = instance.replace(tzinfo=ZoneInfo("UTC" if value.endswith("Z") else tz.group(1).strip('"')))
-            return uid.group(1).strip(), instance
-    return None, None
-
-
-def mail_matches(message, sender: str, recipient: str, prefixes: tuple[str, ...]) -> bool:
-    return (
-        bool(addresses(message.get("From", "")) & {sender})
-        and recipient in addresses(message.get("To", ""), message.get("Cc", ""))
-        and str(message.get("Subject", "")).lower().startswith(prefixes)
     )
 
 
@@ -190,41 +166,205 @@ def organizer_status(account: str, event: dict, recipient: str, dry_run: bool) -
     if dry_run:
         return
     guests = [
-        {k: a[k] for k in ("email", "responseStatus", "displayName", "optional", "comment", "additionalGuests")
-         if k in a}
+        {k: a[k] for k in ("email", "responseStatus", "displayName", "optional", "comment", "additionalGuests") if k in a}
         for a in event["attendees"]
     ]
     for a in guests:
         if a["email"].lower() == recipient:
             a["responseStatus"] = "accepted"
     params = {"calendarId": "primary", "eventId": event["id"], "sendUpdates": "none"}
-    gws(account, "calendar", "events", "patch", "--params", json.dumps(params),
-        "--json", json.dumps({"attendees": guests}))
+    gws(account, "calendar", "events", "patch", "--params", json.dumps(params), "--json", json.dumps({"attendees": guests}))
+
+
+def _is_past(event: dict) -> bool:
+    if event.get("recurrence"):
+        return False
+    end = event.get("end", {})
+    if "dateTime" in end:
+        try:
+            dt = datetime.fromisoformat(end["dateTime"])
+            return (dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)) < datetime.now(UTC)
+        except ValueError:
+            return False
+    if "date" in end:
+        try:
+            return date.fromisoformat(end["date"]) < datetime.now(UTC).date()
+        except ValueError:
+            return False
+    return False
+
+
+def patch_rsvp(account: str, event: dict, self_email: str, dry_run: bool) -> bool:
+    """Accept an event RSVP. Return True if an external update email may be generated."""
+    if recipient_status(event, self_email) == "accepted":
+        return False
+    org = event.get("organizer", {}).get("email", "").lower()
+    if org == self_email:
+        organizer_status(account, event, self_email, dry_run)
+        return False
+    # Suppress redundant "Accepted:" email churn for work <-> root RSVPs
+    # and avoid emailing external organizers about already-ended past meetings.
+    send_updates = "none" if (org == ACCOUNTS[account][1] or _is_past(event)) else "all"
+    log(f"{'would accept' if dry_run else 'accepting'} in {account}: {event.get('summary', '?')} [{event['id']}]")
+    if dry_run:
+        return send_updates == "all"
+    params = {"calendarId": "primary", "eventId": event["id"], "sendUpdates": send_updates}
+    body = {"attendeesOmitted": True, "attendees": [{"email": self_email, "responseStatus": "accepted"}]}
+    gws(account, "calendar", "events", "patch", "--params", json.dumps(params), "--json", json.dumps(body))
+    verified = gws(account, "calendar", "events", "get", "--params", json.dumps({"calendarId": "primary", "eventId": event["id"]}))
+    if recipient_status(verified, self_email) != "accepted":
+        raise RuntimeError(f"{account}: RSVP did not persist for {event['id']}")
+    return send_updates == "all"
+
+
+def _original_start(event: dict, target: date | datetime) -> date | datetime | None:
+    start = event.get("originalStartTime", {})
+    if "date" in start:
+        return date.fromisoformat(start["date"])
+    if "dateTime" in start:
+        value = datetime.fromisoformat(start["dateTime"])
+        return value.replace(tzinfo=None) if isinstance(target, datetime) and target.tzinfo is None else value
+    return None
+
+
+def _active_for(events: list[dict], recipient: str) -> list[dict]:
+    return [e for e in events if e.get("status") != "cancelled" and recipient_status(e, recipient) is not None]
+
+
+def lookup_uid(account: str, uid: str, recipient: str, instance: date | datetime | None = None) -> LookupResult:
+    """Look up a calendar event or recurring instance by iCalUID (including deleted/hidden)."""
+    params = {"calendarId": "primary", "iCalUID": uid, "showDeleted": True, "showHiddenInvitations": True, "maxResults": 250}
+    events = paged(account, "calendar", "events", "list", "--params", json.dumps(params))
+    if not events:
+        return LookupResult(None, known=False)
+
+    masters = [e for e in events if not e.get("recurringEventId") and not e.get("originalStartTime")]
+    if instance is None:
+        # Match master events when present so modified single occurrences of the same series do not collide.
+        active = _active_for(masters or events, recipient)
+        return LookupResult(active[0] if len(active) == 1 else None, known=True, ambiguous=len(active) > 1)
+
+    detached = [e for e in events if _original_start(e, instance) == instance]
+    if detached:
+        active = _active_for(detached, recipient)
+        return LookupResult(active[0] if len(active) == 1 else None, known=True, ambiguous=len(active) > 1)
+
+    active_masters = [e for e in masters if e.get("status") != "cancelled"]
+    if len(active_masters) != 1:
+        return LookupResult(None, known=True, ambiguous=len(active_masters) > 1)
+
+    inst_params: dict[str, object] = {"calendarId": "primary", "eventId": active_masters[0]["id"], "showDeleted": True, "maxResults": 25}
+    if isinstance(instance, datetime) and instance.tzinfo is not None:
+        inst_params["originalStart"] = instance.isoformat()
+    else:
+        anchor = instance if isinstance(instance, datetime) else datetime(instance.year, instance.month, instance.day)
+        inst_params["timeMin"] = (anchor - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inst_params["timeMax"] = (anchor + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    instances = paged(account, "calendar", "events", "instances", "--params", json.dumps(inst_params))
+    active = _active_for([e for e in instances if _original_start(e, instance) == instance], recipient)
+    return LookupResult(active[0] if len(active) == 1 else None, known=True, ambiguous=len(active) > 1)
+
+
+def message_ids(account: str, query: str) -> list[str]:
+    result = paged(account, "gmail", "users", "messages", "list", "--params", json.dumps({"userId": "me", "q": query, "maxResults": 500}))
+    return list(dict.fromkeys(m["id"] for m in result))
+
+
+def decode_mail(account: str, mid: str) -> tuple[object, datetime | None]:
+    data = gws(account, "gmail", "users", "messages", "get", "--params", json.dumps({"userId": "me", "id": mid, "format": "raw"}))
+    raw = data["raw"]
+    msg = BytesParser(policy=policy.default).parsebytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+    received: datetime | None = None
+    if data.get("internalDate"):
+        try:
+            received = datetime.fromtimestamp(int(data["internalDate"]) / 1000, tz=UTC)
+        except (TypeError, ValueError):
+            received = None
+    if received is None and msg.get("Date"):
+        try:
+            parsed = parsedate_to_datetime(str(msg["Date"]))
+            received = parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except (TypeError, ValueError):
+            received = None
+    return msg, received
+
+
+def mail_headers(account: str, mid: str) -> dict[str, str]:
+    params = {"userId": "me", "id": mid, "format": "metadata", "metadataHeaders": ["From", "To", "Cc", "Subject"]}
+    data = gws(account, "gmail", "users", "messages", "get", "--params", json.dumps(params))
+    headers: dict[str, str] = {}
+    for item in data.get("payload", {}).get("headers", []):
+        key = item["name"].lower()
+        headers[key] = f"{headers[key]}, {item['value']}" if key in headers else item["value"]
+    return headers
+
+
+def addresses(*values: str) -> set[str]:
+    return {addr.lower() for _, addr in getaddresses(list(values)) if addr}
+
+
+def parse_ics(message) -> IcsInfo:
+    """Extract iCalendar UID, RECURRENCE-ID, and cancellation status from VEVENT."""
+    for part in message.walk():
+        if part.get_content_type() not in ("text/calendar", "application/ics"):
+            continue
+        ics = re.sub(r"\r?\n[ \t]", "", (part.get_payload(decode=True) or b"").decode("utf-8", errors="replace"))
+        method_cancel = bool(re.search(r"(?im)^METHOD:CANCEL\s*$", ics))
+        vevent = re.search(r"(?ims)^BEGIN:VEVENT\r?\n(.*?)\r?\nEND:VEVENT\b", ics)
+        block = re.sub(r"(?ims)^BEGIN:VALARM\r?\n.*?\r?\nEND:VALARM\b", "", vevent.group(1) if vevent else ics)
+        cancelled = method_cancel or bool(re.search(r"(?im)^STATUS:CANCELLED\s*$", block))
+        uid = re.search(r"(?im)^UID:(.+)$", block)
+        if not uid:
+            if cancelled:
+                return IcsInfo(None, None, cancelled=True)
+            continue
+        recurrence = re.search(r"(?im)^RECURRENCE-ID(?P<params>;[^:]*)?:(?P<value>[^\r\n]+)", block)
+        if not recurrence:
+            return IcsInfo(uid.group(1).strip(), None, cancelled=cancelled)
+        value = recurrence.group("value").strip()
+        try:
+            if len(value) == 8:
+                instance: date | datetime = datetime.strptime(value, "%Y%m%d").date()
+            else:
+                instance = datetime.strptime(value.rstrip("Z"), "%Y%m%dT%H%M%S")
+                tz = re.search(r"(?:^|;)TZID=([^;:]+)", recurrence.group("params") or "", re.IGNORECASE)
+                if value.endswith("Z"):
+                    instance = instance.replace(tzinfo=UTC)
+                elif tz:
+                    tz_name = tz.group(1).strip().strip('"')
+                    instance = instance.replace(tzinfo=ZoneInfo(WINDOWS_TZ.get(tz_name, tz_name)))
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            return IcsInfo(uid.group(1).strip(), None, cancelled=cancelled, error=str(exc))
+        return IcsInfo(uid.group(1).strip(), instance, cancelled=cancelled)
+    return IcsInfo(None, None, cancelled=False)
+
+
+def headers_match(headers: dict[str, str], sender: str, recipient: str, prefixes: tuple[str, ...]) -> bool:
+    return (
+        sender in addresses(headers.get("from", ""))
+        and recipient in addresses(headers.get("to", ""), headers.get("cc", ""))
+        and headers.get("subject", "").lower().startswith(prefixes)
+    )
 
 
 def restore_copy(account: str, organizer_account: str, event: dict, dry_run: bool) -> None:
     """Import a genuinely emailed invitation whose recipient copy is missing."""
-    self_email, _ = ACCOUNTS[account]
-    organizer_email = event["organizer"]["email"]
+    self_email, organizer_email = ACCOUNTS[account][0], event["organizer"]["email"]
     log(f"{'would restore' if dry_run else 'restoring'} missing {account} calendar copy: {event.get('summary', '?')}")
     if dry_run:
         return
-    # Preserve event identity and shared details; do not create an unrelated event.
-    fields = ("iCalUID", "summary", "description", "location", "start", "end", "recurrence")
-    body = {k: event[k] for k in fields if k in event}
+    body = {k: event[k] for k in ("iCalUID", "summary", "description", "location", "start", "end", "recurrence") if k in event}
     body["organizer"] = {"email": organizer_email}
     body["attendees"] = [
-        {"email": a["email"], "responseStatus": "accepted" if a["email"].lower() == self_email
-         else a.get("responseStatus", "needsAction")}
+        {**{k: a[k] for k in ("displayName", "optional") if k in a}, "email": a["email"],
+         "responseStatus": "accepted" if a["email"].lower() == self_email else a.get("responseStatus", "needsAction")}
         for a in event.get("attendees", [])
     ]
     if not body.get("iCalUID") or not body.get("start") or not body.get("end"):
         raise RuntimeError(f"Missing event identity or timing for {event['id']}")
-    imported = gws(account, "calendar", "events", "import", "--params",
-                   '{"calendarId":"primary"}', "--json", json.dumps(body))
+    imported = gws(account, "calendar", "events", "import", "--params", '{"calendarId":"primary"}', "--json", json.dumps(body))
     if imported.get("iCalUID") != event["iCalUID"] or recipient_status(imported, self_email) != "accepted":
         raise RuntimeError(f"Import did not produce an accepted event copy for {event['id']}")
-    # Only the organizer can authoritatively update someone else's RSVP.
     if organizer_email.lower() == ACCOUNTS[organizer_account][0]:
         organizer_status(organizer_account, event, self_email, dry_run=False)
     else:
@@ -236,124 +376,244 @@ def trash(account: str, ids: set[str], dry_run: bool, description: str) -> int:
         return 0
     log(f"{'would trash' if dry_run else 'trashing'} {len(ids)} {account} {description}")
     if not dry_run:
-        for i in range(0, len(ids), 1000):
-            body = {"ids": sorted(ids)[i:i + 1000], "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX"]}
-            gws(account, "gmail", "users", "messages", "batchModify",
-                "--params", '{"userId":"me"}', "--json", json.dumps(body))
+        ordered = sorted(ids)
+        for i in range(0, len(ordered), 1000):
+            body = {"ids": ordered[i : i + 1000], "addLabelIds": ["TRASH"], "removeLabelIds": ["INBOX"]}
+            gws(account, "gmail", "users", "messages", "batchModify", "--params", '{"userId":"me"}', "--json", json.dumps(body))
     return len(ids)
 
 
-def reconcile(dry_run: bool, poll_seconds: int) -> None:
-    for account, (self_email, _) in ACCOUNTS.items():
-        profile = gws(account, "gmail", "users", "getProfile", "--params", '{"userId":"me"}')
-        if profile.get("emailAddress", "").lower() != self_email:
-            raise RuntimeError(f"{account} login is not {self_email}")
+def _select_updated_min(state: dict, full: bool, now: datetime) -> tuple[dict[str, str | None], bool]:
+    try:
+        last_full = None if full else datetime.fromisoformat(state["last_full_sync"])
+    except (KeyError, TypeError, ValueError):
+        last_full = None
+    if not last_full or now - last_full >= timedelta(days=FULL_SYNC_DAYS):
+        return dict.fromkeys(ACCOUNTS), True
+    cursors: dict[str, str | None] = {}
+    used_full = False
+    for acc in ACCOUNTS:
+        try:
+            ts = datetime.fromisoformat(state["accounts"][acc]) - timedelta(hours=OVERLAP_HOURS)
+            cursors[acc] = ts.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (KeyError, TypeError, ValueError):
+            cursors[acc], used_full = None, True
+    return cursors, used_full
 
-    events = {account: calendar(account, other) for account, (_, other) in ACCOUNTS.items()}
-    accepted = 0
-    for account, (self_email, _) in ACCOUNTS.items():
-        for event in events[account]:
-            if recipient_status(event, self_email) != "accepted":
-                patch_rsvp(account, event, self_email, dry_run)
-                accepted += 1
 
-    # Cross-account invitation mail can be generated by an attendee forwarding
-    # a *third-party* event. The email From is not necessarily the organizer.
-    # Look up the exact iCalendar UID in the recipient calendar first.
-    removable: dict[str, set[str]] = {account: set() for account in ACCOUNTS}
-    restored: set[tuple[str, str]] = set()
-    skipped: list[str] = []
-    for account, (self_email, other) in ACCOUNTS.items():
-        other_account = "root" if account == "work" else "work"
-        query = (f"from:{other} "
-                 '{subject:"Invitation:" subject:"Updated invitation:" '
-                 'subject:"Cancelled event:" subject:"Canceled event:"}')
-        ids = message_ids(account, query)
-        for id in ids:
-            mail = decode_mail(account, id)
-            if not mail_matches(mail, other, self_email, NOTIFICATION_PREFIXES):
-                continue
-            subject = str(mail.get("Subject", "(no subject)"))
-            if subject.lower().startswith(("cancelled event:", "canceled event:")):
-                removable[account].add(id)
-                continue
-            uid, instance = event_uid(mail)
-            if not uid:
-                skipped.append(f"{account}: {subject} [{id}]: missing iCalendar UID")
-                continue
-            try:
-                event = calendar_by_uid(account, uid, self_email, instance)
-            except RuntimeError as exc:
-                skipped.append(f"{account}: {subject} [{id}]: {exc}")
-                continue
-            if event:
+def reconcile(
+    dry_run: bool,
+    poll_seconds: int,
+    full: bool = False,
+    *,
+    fail_on_unprocessed: bool = False,
+) -> dict:
+    started, run_at = time.monotonic(), datetime.now(UTC)
+    trace = obs.new_run(
+        "accept-invites",
+        cache_dir=CACHE_DIR,
+        args=obs.sanitize_args(
+            {"dry_run": dry_run, "poll_seconds": poll_seconds, "full": full, "fail_on_unprocessed": fail_on_unprocessed}
+        ),
+    )
+    try:
+        state = load_state()
+        cursors, did_full = _select_updated_min(state, full, run_at)
+
+        def check_profile(account: str) -> None:
+            self_email = ACCOUNTS[account][0]
+            profile = gws(account, "gmail", "users", "getProfile", "--params", '{"userId":"me"}')
+            if profile.get("emailAddress", "").lower() != self_email:
+                raise RuntimeError(f"{account} login is not {self_email} (try: {_auth_hint(account)})")
+
+        if any(v is None for v in cursors.values()):
+            log("scanning calendars (full)...")
+        with trace.span("calendars", {"full_scan": did_full}), ThreadPoolExecutor(max_workers=2) as pool:
+            for fut in [pool.submit(check_profile, acc) for acc in ACCOUNTS]:
+                fut.result()
+            cal_futs = {acc: pool.submit(calendar, acc, other, cursors[acc]) for acc, (_, other) in ACCOUNTS.items()}
+            events = {acc: fut.result() for acc, fut in cal_futs.items()}
+
+        accepted = 0
+        expected_replies = 0
+        for account, (self_email, _) in ACCOUNTS.items():
+            for event in events[account]:
                 if recipient_status(event, self_email) != "accepted":
-                    patch_rsvp(account, event, self_email, dry_run)
+                    if patch_rsvp(account, event, self_email, dry_run):
+                        expected_replies += 1
                     accepted += 1
-                # Dry run predicts the accepted state; actual run verifies it
-                # before removing the email.
-                if dry_run or recipient_status(
-                    calendar_by_uid(account, uid, self_email, instance), self_email
-                ) == "accepted":
-                    removable[account].add(id)
-                continue
 
-            # Recipient event really missing. Recover from the *other* calendar
-            # if it has the same UID and lists this recipient as an attendee.
-            try:
-                source = calendar_by_uid(other_account, uid, self_email, instance)
-            except RuntimeError as exc:
-                skipped.append(f"{account}: {subject} [{id}]: {exc}")
-                continue
-            if not source:
-                skipped.append(f"{account}: {subject} [{id}]: no matching active calendar event in either account")
-                continue
-            if instance and source.get("recurringEventId"):
-                skipped.append(f"{account}: {subject} [{id}]: cannot restore a detached recurring instance")
-                continue
-            restore_copy(account, other_account, source, dry_run)
-            restored.add((account, uid))
-            removable[account].add(id)
+        removable: dict[str, set[str]] = {account: set() for account in ACCOUNTS}
+        restored: set[tuple[str, str, date | datetime | None]] = set()
+        obsolete, skipped = 0, []
+        lookup_cache: dict[tuple[str, str, date | datetime | None], LookupResult] = {}
 
-    # Do not delete a pending invite if its RSVP failed or its event was absent.
-    for account, ids in removable.items():
-        trash(account, ids, dry_run, "invitation notifications")
+        def cached_lookup(acc: str, uid: str, recipient: str, instance: date | datetime | None) -> LookupResult:
+            key = (acc, uid, instance)
+            if key not in lookup_cache:
+                lookup_cache[key] = lookup_uid(acc, uid, recipient, instance)
+            return lookup_cache[key]
 
-    def sweep_acceptances() -> int:
-        total = 0
-        for account, (self_email, other) in ACCOUNTS.items():
-            ids = message_ids(account, f'{{from:{self_email} from:{other}}} subject:"Accepted:"')
-            matched = set()
-            for id in ids:
-                mail = decode_mail(account, id)
-                if str(mail.get("Subject", "")).lower().startswith("accepted:") and (
-                    mail_matches(mail, other, self_email, ("accepted:",))
-                    or mail_matches(mail, self_email, other, ("accepted:",))
-                ):
-                    matched.add(id)
-            total += trash(account, matched, dry_run, "acceptance notifications")
-        return total
+        with trace.span("invitations"):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                inv_futs = {
+                    acc: pool.submit(message_ids, acc, f"from:{other} filename:ics {INVITE_SUBJECT_FILTER}")
+                    for acc, (_, other) in ACCOUNTS.items()
+                }
+                inv_ids = {acc: fut.result() for acc, fut in inv_futs.items()}
+                mail_futs = {(acc, mid): pool.submit(decode_mail, acc, mid) for acc, mids in inv_ids.items() for mid in mids}
 
-    swept = sweep_acceptances()
-    if not dry_run and (accepted or restored):
-        # Check for replies generated asynchronously by Calendar.
-        for _ in range(3):
-            time.sleep(poll_seconds)
-            swept += sweep_acceptances()
-    for note in skipped:
-        log(f"left unprocessed: {note}")
-    log(f"done: {accepted} RSVPs, {len(restored)} restored copies, "
-        f"{sum(map(len, removable.values()))} invitation notifications, {swept} acceptance notifications"
-        + (f"; {len(skipped)} unprocessed invitations" if skipped else ""))
+            for account, (self_email, other) in ACCOUNTS.items():
+                other_account = "root" if account == "work" else "work"
+                for mid in inv_ids[account]:
+                    mail, received_at = mail_futs[(account, mid)].result()
+                    hdrs = {k: str(mail.get(k, "")) for k in ("from", "to", "cc", "subject")}
+                    if not headers_match(hdrs, other, self_email, NOTIFICATION_PREFIXES):
+                        continue
+                    subject = hdrs["subject"] or "(no subject)"
+                    if subject.lower().startswith(CANCEL_PREFIXES):
+                        removable[account].add(mid)
+                        continue
+                    ics = parse_ics(mail)
+                    if ics.cancelled:
+                        removable[account].add(mid)
+                        obsolete += 1
+                        continue
+                    if ics.error:
+                        skipped.append(f"{account}: {subject} [{mid}]: invalid RECURRENCE-ID ({ics.error})")
+                        continue
+                    if not ics.uid:
+                        skipped.append(f"{account}: {subject} [{mid}]: missing iCalendar UID")
+                        continue
+
+                    rec = cached_lookup(account, ics.uid, self_email, ics.instance)
+                    if rec.ambiguous:
+                        skipped.append(f"{account}: {subject} [{mid}]: {account}: UID {ics.uid} matches multiple calendar events")
+                        continue
+                    if rec.event:
+                        if recipient_status(rec.event, self_email) != "accepted":
+                            if patch_rsvp(account, rec.event, self_email, dry_run):
+                                expected_replies += 1
+                            accepted += 1
+                            lookup_cache.pop((account, ics.uid, ics.instance), None)
+                        removable[account].add(mid)
+                        continue
+                    if (account, ics.uid, ics.instance) in restored:
+                        removable[account].add(mid)
+                        continue
+
+                    src = cached_lookup(other_account, ics.uid, self_email, ics.instance)
+                    if src.ambiguous:
+                        skipped.append(
+                            f"{account}: {subject} [{mid}]: {other_account}: UID {ics.uid} matches multiple calendar events"
+                        )
+                        continue
+                    if src.event:
+                        if ics.instance and src.event.get("recurringEventId"):
+                            skipped.append(f"{account}: {subject} [{mid}]: cannot restore a detached recurring instance")
+                            continue
+                        restore_copy(account, other_account, src.event, dry_run)
+                        restored.add((account, ics.uid, ics.instance))
+                        lookup_cache.pop((account, ics.uid, ics.instance), None)
+                        removable[account].add(mid)
+                        continue
+                    if rec.known or src.known:
+                        log(f"{'would trash' if dry_run else 'trashing'} obsolete/cancelled invite in {account}: {subject} [{mid}]")
+                        removable[account].add(mid)
+                        obsolete += 1
+                        continue
+                    if received_at and run_at - received_at > timedelta(days=ORPHAN_DAYS):
+                        log(
+                            f"{'would trash' if dry_run else 'trashing'} purged/orphan invite (>{ORPHAN_DAYS}d) "
+                            f"in {account}: {subject} [{mid}]"
+                        )
+                        removable[account].add(mid)
+                        obsolete += 1
+                        continue
+                    skipped.append(f"{account}: {subject} [{mid}]: no matching calendar event in either account")
+
+            trashed_invites = sum(trash(acc, ids, dry_run, "invitation notifications") for acc, ids in removable.items())
+
+        def sweep_acceptances() -> int:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                acc_futs = {
+                    acc: pool.submit(message_ids, acc, f'{{from:{self_email} from:{other}}} filename:ics subject:"Accepted"')
+                    for acc, (self_email, other) in ACCOUNTS.items()
+                }
+                acc_ids = {acc: fut.result() for acc, fut in acc_futs.items()}
+                hdr_futs = {(acc, mid): pool.submit(mail_headers, acc, mid) for acc, mids in acc_ids.items() for mid in mids}
+            total = 0
+            for account, (self_email, other) in ACCOUNTS.items():
+                matched = {
+                    mid for mid in acc_ids[account]
+                    if headers_match(hdr_futs[(account, mid)].result(), other, self_email, ACCEPTANCE_PREFIXES)
+                    or headers_match(hdr_futs[(account, mid)].result(), self_email, other, ACCEPTANCE_PREFIXES)
+                }
+                total += trash(account, matched, dry_run, "acceptance notifications")
+            return total
+
+        with trace.span("acceptances"):
+            swept = sweep_acceptances()
+            if not dry_run and expected_replies and poll_seconds > 0:
+                new_swept = 0
+                for _ in range(3):
+                    time.sleep(poll_seconds)
+                    got = sweep_acceptances()
+                    swept += got
+                    new_swept += got
+                    if new_swept >= expected_replies:
+                        break
+
+        if not dry_run:
+            iso = run_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+            save_state({"last_full_sync": iso if did_full else state.get("last_full_sync", iso), "accounts": dict.fromkeys(ACCOUNTS, iso)})
+
+        elapsed = round(time.monotonic() - started, 2)
+        for note in skipped:
+            log(f"🟡 left unprocessed: {note}")
+        icon = "🟡" if skipped else "🟢 OK"
+        log(
+            f"{icon} {accepted} RSVPs, {len(restored)} restored, {trashed_invites} invites"
+            + (f" ({obsolete} cancelled/obsolete)" if obsolete else "")
+            + f", {swept} acceptances" + (f", {len(skipped)} unprocessed" if skipped else "") + f" ({elapsed:.1f}s)"
+        )
+        result = {
+            "ok": not skipped, "dry_run": dry_run, "full_scan": did_full, "accepted": accepted,
+            "restored": len(restored), "trashed_invites": trashed_invites, "obsolete_invites": obsolete,
+            "trashed_acceptances": swept, "skipped": skipped, "elapsed_seconds": elapsed,
+        }
+        trace.finish({"status": "ok" if not skipped else "warn", **result})
+        return result
+    except Exception as exc:
+        trace.exception(exc)
+        trace.finish({"status": "error", "error": str(exc)})
+        raise
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true", help="Inspect without changing calendars or mail")
-    parser.add_argument("--poll-seconds", type=int, default=3, help="Delay between acceptance-mail sweeps")
-    args = parser.parse_args()
-    reconcile(args.dry_run, args.poll_seconds)
+@app.command(help=__doc__)
+def main(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Inspect without changing calendars or mail."),
+    poll_seconds: int = typer.Option(3, "--poll-seconds", min=0, help="Delay between acceptance-mail sweeps."),
+    full: bool = typer.Option(False, "--full", "--refresh", help="Scan full calendar history instead of incremental updates."),
+    fail_on_unprocessed: bool = typer.Option(False, "--fail-on-unprocessed", help="Exit with code 2 if unprocessed invitations remain."),
+    fmt: Literal["text", "json"] = typer.Option("text", "--format", help="Output format (json prints summary to stdout)."),
+) -> None:
+    try:
+        result = reconcile(
+            dry_run=dry_run,
+            poll_seconds=poll_seconds,
+            full=full,
+            fail_on_unprocessed=fail_on_unprocessed,
+        )
+    except RuntimeError as exc:
+        log(f"🔴 {exc}")
+        raise typer.Exit(1) from None
+    if fmt == "json":
+        print(json.dumps(result, indent=2))
+    if fail_on_unprocessed and result["skipped"]:
+        log(f"🔴 error: {len(result['skipped'])} unprocessed invitation(s) remain (run: accept-invites --dry-run)")
+        raise typer.Exit(2)
 
 
 if __name__ == "__main__":
-    main()
+    app()
