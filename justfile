@@ -106,7 +106,7 @@ test-codextags:
 
 # Run the deterministic cross-source context index tests.
 test-context:
-    {{ pytest }} --with ijson --with pyyaml --with typer pytest -q tests/test_context.py
+    {{ pytest }} --with ijson --with ruamel.yaml --with typer pytest -q tests/test_context.py
 
 # Run the local memory pilot tests without model calls.
 test-memory:
@@ -114,7 +114,7 @@ test-memory:
 
 # Run mail archiving, password detection and non-destructive filing tests.
 test-mail-archive:
-    {{ pytest }} --with pyyaml --with 'pypdf[crypto]' --with pyzipper pytest -q tests/test_mail_archive.py
+    {{ pytest }} --with pyyaml --with ruamel.yaml --with 'pypdf[crypto]' --with pyzipper pytest -q tests/test_mail_archive.py
 
 # Run daily backup scheduling and failure reporting tests without live jobs.
 test-daily-activities:
@@ -170,7 +170,7 @@ test-phonerecordings:
 
 # Run the podcast tests.
 test-podcast:
-    {{ pytest }} --with httpx --with python-dotenv --with pyyaml --with tenacity --with typer pytest -q tests/test_podcast.py
+    {{ pytest }} --with httpx --with python-dotenv --with ruamel.yaml --with tenacity --with typer pytest -q tests/test_podcast.py
 
 # Run the complete Rofi picker, clipboard, and command tests.
 test-rofi:
@@ -194,7 +194,7 @@ test-skilluse:
 
 # Run the blog metadata summarizer tests without contacting paid APIs.
 test-summarize-blog-tags:
-    OPENAI_BASE_URL=http://127.0.0.1:9/v1 OPENAI_API_KEY=test {{ pytest }} --with typer --with google-genai --with 'openai>=3.28' --with 'pyjwt[crypto]' --with python-dotenv --with ruamel.yaml --with rich --with pydantic --with tenacity pytest -q tests/test_summarize_blog_tags.py
+    OPENAI_BASE_URL=http://127.0.0.1:9/v1 OPENAI_API_KEY=test {{ pytest }} --with typer --with google-genai --with 'openai>=3.28' --with 'pyjwt[crypto]' --with python-dotenv --with pyyaml --with ruamel.yaml --with rich --with pydantic --with tenacity pytest -q tests/test_summarize_blog_tags.py
 
 # Run the transcript metadata summarizer tests.
 test-summarize-transcript:
@@ -202,7 +202,7 @@ test-summarize-transcript:
 
 # Run the weekly collector view tests (synthetic ledger, no archives).
 test-weekly:
-    {{ pytest }} --with typer --with pyyaml pytest -q tests/test_weekly.py
+    {{ pytest }} --with typer --with ruamel.yaml pytest -q tests/test_weekly.py
 
 # Run the transcript citation shift tests (temp folders only).
 test-citeshift:
@@ -210,7 +210,7 @@ test-citeshift:
 
 # Run the call transcription tests.
 test-call:
-    {{ pytest }} --with google-genai --with python-dotenv --with pyyaml --with typer pytest -q tests/test_call.py
+    {{ pytest }} --with google-genai --with python-dotenv --with ruamel.yaml --with typer pytest -q tests/test_call.py
 
 # Run the simple audio transcription CLI tests (no API calls).
 test-transcribe:
@@ -226,7 +226,7 @@ test-translate:
 
 # Run calendar meeting ingestion contracts without Google or model requests.
 test-meetcall:
-    {{ pytest }} --with typer --with dateparser --with google-genai --with python-dotenv --with pyyaml pytest -q tests/test_meetcall.py
+    {{ pytest }} --with typer --with dateparser --with google-genai --with python-dotenv --with ruamel.yaml pytest -q tests/test_meetcall.py
 
 # Run meeting job reporting, attempt tracking, and backfill tests.
 test-meetjobs:
@@ -234,11 +234,11 @@ test-meetjobs:
 
 # Run meeting prep person-matching, noise filtering, and text clipping tests.
 test-meetprep:
-    {{ pytest }} --with typer --with pyyaml pytest -q tests/test_meetprep.py
+    {{ pytest }} --with typer --with ruamel.yaml pytest -q tests/test_meetprep.py
 
 # Run caption matching and safe transcription queue contracts without model requests.
 test-callprompt:
-    {{ pytest }} --with typer --with dateparser --with google-genai --with python-dotenv --with pyyaml pytest -q tests/test_callprompt.py
+    {{ pytest }} --with typer --with dateparser --with google-genai --with python-dotenv --with ruamel.yaml pytest -q tests/test_callprompt.py
 
 # Run Concur CLI tests without live HTTP or CDP calls.
 test-concur:

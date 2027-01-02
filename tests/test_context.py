@@ -999,7 +999,15 @@ def test_notes_to_self_are_searchable_and_bad_yaml_does_not_stop_the_build(corpu
     folder = home / "Dropbox/notes/transcripts"
     write(folder / "2026-08-03 Notes.md", "---\nnotes-to-self:\n  - {kind: todo, note: Learn zorbing., quote: zorb}\n---\n\nHello\n")
     write(folder / "2026-08-04 Broken.md", "---\nkeywords: [Why?, a: b: c]\n---\n\nThe quokka call\n")
+    write(folder / "2026-08-05 ScalarFM.md", "---\njust a string\n---\n\nThe capybara call\n")
+    write(home / "Documents/chatgpt/2026-08-broken.md", "---\nkeywords: [unclosed\n---\n\n# User\n\nTell me about pangolins\n")
+    write(home / "code/innovation-team/meetings/2026-08-06-broken.yaml", "items: [unclosed\n")
+    write(home / "code/innovation-team/demos/broken-demo.md", "---\ntags: [unclosed\n---\n\n## In 30 seconds\nAxolotl demo\n")
     context.rebuild_database(db, config)
     assert [hit["native_id"] for hit in context.search_database(db, "zorbing", config=config)] == ["2026-08-03 Notes.md"]
     assert [hit["native_id"] for hit in context.search_database(db, "quokka", config=config)] == ["2026-08-04 Broken.md"]
-    assert "fix the YAML" in capsys.readouterr().err
+    assert [hit["native_id"] for hit in context.search_database(db, "capybara", config=config)] == ["2026-08-05 ScalarFM.md"]
+    assert [hit["native_id"] for hit in context.search_database(db, "pangolins", config=config)] == ["2026-08-broken:1"]
+    assert [hit["native_id"] for hit in context.search_database(db, "axolotl", config=config)] == ["demos/broken-demo"]
+    stderr = capsys.readouterr().err
+    assert "fix the YAML" in stderr and "Skipped malformed YAML" in stderr

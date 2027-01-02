@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["typer>=0.12", "dateparser>=1.2", "google-genai>=1.67", "python-dotenv>=1", "pyyaml>=6"]
+# dependencies = ["typer>=0.12", "dateparser>=1.2", "google-genai>=1.67", "python-dotenv>=1", "ruamel.yaml"]
 # ///
 """Match pending calls to captions, generate Luna context, and prepend transcription commands.
 

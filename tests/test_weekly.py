@@ -2,7 +2,7 @@
 Run with:
 
 cd ~/code/scripts
-uv run --no-project --with pytest --with typer --with pyyaml pytest -q tests/test_weekly.py
+uv run --no-project --with pytest --with typer --with ruamel.yaml pytest -q tests/test_weekly.py
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["google-genai>=1.67.0", "python-dotenv>=1.0.1", "pyyaml>=6.0.2", "typer>=0.12"]
+# dependencies = ["google-genai>=1.67.0", "python-dotenv>=1.0.1", "ruamel.yaml", "typer>=0.12"]
 # ///
 """Transcribe audio into Markdown notes with cumulative timestamps and durable recovery.
 
@@ -179,12 +179,12 @@ def render_prompt_metadata(prompt: str) -> str:
 
 def extract_prompt_metadata(markdown: str) -> str | None:
     """Return the stored prompt metadata from the note frontmatter, if present."""
-    import yaml
+    from ruamel.yaml import YAML
 
     match = FRONTMATTER_RE.match(markdown)
     if not match:
         return None
-    frontmatter = yaml.safe_load(match.group("body")) or {}
+    frontmatter = YAML(typ="safe").load(match.group("body")) or {}
     if not isinstance(frontmatter, dict) or "prompt" not in frontmatter:
         return None
     prompt = frontmatter["prompt"]
@@ -1406,10 +1406,10 @@ def transcribe_audio(
 
 def note_metadata(markdown: str) -> dict[str, Any]:
     """Read metadata without round-tripping unrelated YAML during writes."""
-    import yaml
+    from ruamel.yaml import YAML
 
     match = FRONTMATTER_RE.match(markdown)
-    value = yaml.safe_load(match["body"]) if match else {}
+    value = YAML(typ="safe").load(match["body"]) if match else {}
     return value if isinstance(value, dict) else {}
 
 

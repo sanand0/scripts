@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["ijson", "pyyaml>=6", "typer>=0.12"]
+# dependencies = ["ijson", "ruamel.yaml", "typer>=0.12"]
 # ///
 """Build and query a deterministic, source-preserving local context index.
 
@@ -36,7 +36,9 @@ from urllib.parse import unquote, urlsplit
 
 import ijson
 import typer
-import yaml
+from ruamel.yaml import YAML, YAMLError
+
+SAFE_YAML = YAML(typ="safe")
 
 app = typer.Typer(add_completion=False, help=__doc__)
 DEFAULT_DB = Path("~/Documents/data/context/context.sqlite").expanduser()
@@ -123,10 +125,21 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     end = text.find("\n---\n", 3)
     if end < 0:
         return {}, text
-    data = yaml.safe_load(text[4:end]) or {}
+    data = SAFE_YAML.load(text[4:end]) or {}
     if not isinstance(data, dict):
         raise TypeError("YAML frontmatter must be a mapping")
     return data, text[end + 5 :]
+
+
+def safe_frontmatter(text: str, path: Path) -> tuple[dict[str, Any], str]:
+    """Parse YAML frontmatter without letting one malformed file freeze the entire index rebuild."""
+    try:
+        return parse_frontmatter(text)
+    except (YAMLError, TypeError) as error:
+        detail = getattr(error, "problem", None) or str(error)
+        typer.echo(f"🟡 Indexed without its metadata, fix the YAML: {path} ({detail})", err=True)
+        end = text.find("\n---\n", 3) if text.startswith("---\n") else -1
+        return {}, text[end + 5 :] if end >= 0 else text
 
 
 def listify(value: Any) -> list[str]:
@@ -419,7 +432,7 @@ def chat_witnesses(source: str, directory: Path, capture_root: Path, paths: list
 def chat_turns(path: Path, witnesses: ChatWitnesses | None = None) -> Iterable[dict[str, Any]]:
     """Parse exported Markdown using its role heading level and original line numbers."""
     text = path.read_text(encoding="utf-8-sig", errors="replace")
-    metadata, transcript = parse_frontmatter(text)
+    metadata, transcript = safe_frontmatter(text, path)
     first_line = transcript.lstrip("\n").partition("\n")[0].rstrip()
     # A legacy export can have a conversation title of "User" or "ChatGPT".
     legacy_header = re.match(r"\A\n*# [^\n]+\n\n(?:- [^\n]+\n)*- (?:Link|Created):", transcript)
@@ -876,7 +889,15 @@ def index_team_sites(connection: sqlite3.Connection, config: SourceConfig, sourc
     shown: dict[str, str] = {}  # demo -> latest meeting that showed it
     for path in sorted((config.innovation_team / "meetings").glob("*.yaml")):
         text = path.read_text(encoding="utf-8")
-        meeting = yaml.safe_load(text)
+        try:
+            meeting = SAFE_YAML.load(text)
+        except YAMLError as error:
+            detail = getattr(error, "problem", None) or str(error)
+            typer.echo(f"🟡 Skipped malformed YAML, fix the file: {path} ({detail})", err=True)
+            continue
+        if not isinstance(meeting, dict):
+            typer.echo(f"🟡 Skipped malformed YAML, fix the file: {path} (expected mapping)", err=True)
+            continue
         date, display = timestamp_from_name(path.name), display_path(path, config.home)
         items = meeting.get("items") or []
         lines = [number for number, line in enumerate(text.splitlines(), 1) if line.startswith("  - ")]
@@ -900,12 +921,12 @@ def index_team_sites(connection: sqlite3.Connection, config: SourceConfig, sourc
     ):
         for path in sorted(folder.glob("*.md")):
             text = path.read_text(encoding="utf-8")
-            metadata, body = parse_frontmatter(text)
+            metadata, body = safe_frontmatter(text, path)
             lead = re.search(r"## In 30 seconds\s+(.+)", body)
             add_item(
                 connection, source=source, native_id=f"{folder.name}/{path.stem}",
                 timestamp=shown.get(path.stem) or str(metadata.get(dated) or "")[:10],
-                title=metadata["title"], body=text, author=" / ".join(listify(metadata.get(people))),
+                title=metadata.get("title") or path.stem, body=text, author=" / ".join(listify(metadata.get(people))),
                 summary=" ".join(filter(None, [metadata.get(summary) or (lead[1] if lead else ""), str(metadata.get("url") or "")])),
                 locator=f"{display_path(path, config.home)}#L1",
             )
@@ -943,11 +964,7 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
             if not DATE_FILE.match(path.name):
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            try:
-                metadata, body = parse_frontmatter(text)
-            except yaml.YAMLError as error:  # one bad transcript froze this index from 28 Dec 2026 to 2 Jan 2027
-                typer.echo(f"🟡 Indexed without its metadata, fix the YAML: {path} ({error.problem})", err=True)
-                metadata, body = {}, text
+            metadata, body = safe_frontmatter(text, path)
             summary = "\n".join(listify(metadata.get("summary")))
             keywords = listify(metadata.get("keywords"))
             people = listify(metadata.get("people"))

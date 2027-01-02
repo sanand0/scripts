@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["typer>=0.9", "google-genai", "openai>=3.28", "pyjwt[crypto]", "python-dotenv", "ruamel.yaml", "rich", "pydantic", "tenacity"]
+# dependencies = ["typer>=0.9", "google-genai", "openai>=3.28", "pyjwt[crypto]", "python-dotenv", "pyyaml>=6", "ruamel.yaml", "rich", "pydantic", "tenacity"]
 # ///
 """
 Add AI-generated YAML metadata to content files (transcripts, blog posts, etc.).
@@ -61,6 +61,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import typer
+import yaml as pyyaml
 from dotenv import dotenv_values, load_dotenv
 from pydantic import Field as PydanticField
 from pydantic import BaseModel, create_model
@@ -411,9 +412,19 @@ def make_yaml() -> YAML:
     return y
 
 
+def _pyyaml_flow_item(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    # ruamel emits YAML 1.2; quote any scalar that PyYAML (YAML 1.1) rejects or re-types (e.g. "?", ":foo", "yes", "10:30").
+    try:
+        parsed = pyyaml.safe_load(f"[{value}]")
+    except pyyaml.YAMLError:
+        return DoubleQuotedScalarString(value)
+    return value if parsed == [value] and type(parsed[0]) is str else DoubleQuotedScalarString(value)
+
+
 def flow_list(items: list) -> CommentedSeq:
-    # Quote items with "?": [How Will You Measure Your Life?] parses in ruamel but breaks PyYAML readers.
-    cs = CommentedSeq(DoubleQuotedScalarString(x) if "?" in str(x) else x for x in items)
+    cs = CommentedSeq(_pyyaml_flow_item(x) for x in items)
     cs.fa.set_flow_style()
     return cs
 
@@ -444,7 +455,10 @@ def parse_frontmatter(text: str) -> tuple[dict, str, bool]:
 def dump_metadata(metadata: dict) -> str:
     stream = StringIO()
     make_yaml().dump(metadata, stream)
-    return stream.getvalue()
+    dumped = stream.getvalue()
+    # Downstream readers (context.py, weekly.py, meetprep.py, pending-actions.py) use PyYAML (YAML 1.1).
+    pyyaml.safe_load(dumped)
+    return dumped
 
 
 def without_frontmatter_fields(text: str, names: set[str]) -> str:

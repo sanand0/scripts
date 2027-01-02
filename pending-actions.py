@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["typer>=0.12","pyyaml"]
+# dependencies = ["typer>=0.12", "ruamel.yaml"]
 # ///
 """Read-only evidence for pending-actions.md. ISO dates default to Singapore.
 Examples:
@@ -21,7 +21,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import typer
-import yaml
+from ruamel.yaml import YAML, YAMLError
+
+SAFE_YAML = YAML(typ="safe")
 
 app = typer.Typer(help=__doc__, add_completion=False)
 home = Path.home()
@@ -135,9 +137,10 @@ def turns(p: Path) -> Iterator[dict]:
     if lines and lines[0] == "---":
         offset = lines.index("---", 1) + 1
         try:
-            meta = yaml.safe_load("\n".join(lines[1 : offset - 1])) or {}
-        except yaml.YAMLError as e:  # one bad file must not stop the audit
-            typer.echo(f"🟡 Skipped malformed YAML, read the turns instead: {p.name}: {e.problem}", err=True)
+            meta = SAFE_YAML.load("\n".join(lines[1 : offset - 1])) or {}
+        except YAMLError as e:  # one bad file must not stop the audit
+            detail = getattr(e, "problem", None) or str(e)
+            typer.echo(f"🟡 Skipped malformed YAML, read the turns instead: {p.name}: {detail}", err=True)
             meta = {}
         yield {"ref": f"{p.name}:1", **{k: meta.get(k) for k in ("actions", "notes-to-self")}}
     starts = [

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pyyaml>=6", "pypdf[crypto]>=5", "pyzipper>=0.3.6"]
+# dependencies = ["ruamel.yaml", "pypdf[crypto]>=5", "pyzipper>=0.3.6"]
 # ///
 """File selected Gmail records as readable canonical documents. Applies by default."""
 import argparse
@@ -26,7 +26,9 @@ import tempfile
 import zipfile
 import uuid
 import io
-import yaml
+from ruamel.yaml import YAML, YAMLError
+
+SAFE_YAML = YAML(typ="safe")
 import pyzipper
 from pypdf import PdfReader, PdfWriter
 
@@ -966,8 +968,8 @@ def validate_rule(rule, local=False):
 
 def load_config(path):
     try:
-        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+        cfg = SAFE_YAML.load(path.read_text(encoding="utf-8"))
+    except (OSError, YAMLError):
         raise ValueError("Cannot read/parse private YAML configuration") from None
     if not isinstance(cfg, dict) or not isinstance(cfg.get("accounts"), dict) or not cfg.get("root"):
         raise ValueError("config needs root and accounts")

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["typer>=0.12", "pyyaml"]
+# dependencies = ["typer>=0.12", "ruamel.yaml"]
 # ///
 """Build a small, cited context pack for a recurring 1:1 so the model spends tokens on judgement, not search. Read-only.
 
@@ -40,7 +40,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import typer
-import yaml
+from ruamel.yaml import YAML, YAMLError
+
+SAFE_YAML = YAML(typ="safe")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import weekly as w  # reuse ledger(): normalised mail/chat/WhatsApp/transcripts/AI turns across accounts, with refs
@@ -71,7 +73,7 @@ def split(p: Path) -> tuple[dict, str]:
     """(frontmatter, body) of a Markdown file; ({}, "") if missing."""
     text = p.read_text(errors="ignore") if p.exists() else ""
     m = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
-    return (yaml.safe_load(m[1]) or {}, m[2].strip()) if m else ({}, text.strip())
+    return (SAFE_YAML.load(m[1]) or {}, m[2].strip()) if m else ({}, text.strip())
 
 
 def person(who: str) -> dict:
@@ -90,8 +92,8 @@ def front(p: Path) -> dict:
     if not (lines and lines[0] == "---" and "---" in lines[1:]):
         return {}
     try:
-        return yaml.safe_load("\n".join(lines[1 : lines.index("---", 1)])) or {}
-    except yaml.YAMLError:
+        return SAFE_YAML.load("\n".join(lines[1 : lines.index("---", 1)])) or {}
+    except YAMLError:
         return {}
 
 

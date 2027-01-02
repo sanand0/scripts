@@ -4,7 +4,7 @@
 # dependencies = [
 #   "httpx>=0.27",
 #   "python-dotenv>=1.0.1",
-#   "pyyaml>=6.0.2",
+#   "ruamel.yaml",
 #   "tenacity>=8.3",
 #   "typer>=0.12",
 # ]
@@ -49,7 +49,9 @@ from typing import Any
 
 import httpx
 import typer
-import yaml
+from ruamel.yaml import YAML
+
+SAFE_YAML = YAML(typ="safe")
 from dotenv import load_dotenv
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
@@ -153,7 +155,7 @@ def split_frontmatter(markdown: str) -> tuple[dict[str, Any], str]:
     match = FRONTMATTER_RE.match(markdown)
     if not match:
         return {}, markdown
-    frontmatter = yaml.safe_load(match.group("body")) or {}
+    frontmatter = SAFE_YAML.load(match.group("body")) or {}
     if not isinstance(frontmatter, dict):
         raise typer.BadParameter("YAML front matter must be a mapping")
     return frontmatter, markdown[match.end() :]

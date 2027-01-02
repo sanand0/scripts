@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["typer>=0.12", "pyyaml"]
+# dependencies = ["typer>=0.12", "ruamel.yaml"]
 # ///
 """Collect one Sun–Sat week (SGT) of evidence ONCE for the weekly prompts. Read-only except the output folder.
 
@@ -29,7 +29,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import typer
-import yaml
+from ruamel.yaml import YAML, YAMLError
+
+SAFE_YAML = YAML(typ="safe")
 
 app = typer.Typer(help=__doc__, add_completion=False)
 H = Path.home()
@@ -80,7 +82,14 @@ def transcript(p: Path, day: str):
     body = 0
     if lines and lines[0] == "---" and "---" in lines[1:]:
         body = lines.index("---", 1) + 1
-        meta = yaml.safe_load("\n".join(lines[1 : body - 1])) or {}
+        try:
+            meta = SAFE_YAML.load("\n".join(lines[1 : body - 1])) or {}
+        except YAMLError as error:
+            detail = getattr(error, "problem", None) or str(error)
+            print(f"🟡 Skipped malformed frontmatter in {p}: {detail}", file=sys.stderr)
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
         keep = {k: meta[k] for k in ("summary", "actions", "people", "what-i-missed", "questions", "claims", "shown", "noticed", "notes-to-self") if meta.get(k)}
         if keep:
             yield dict(ref=f"{tilde(p)}:1-{body}", src="meta", time=day, who="summarizer", me=False, ctx=p.stem, text=json.dumps(keep, ensure_ascii=False, default=str))

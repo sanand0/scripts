@@ -1,7 +1,31 @@
 # services
 
+## daily-activities - fix context-rebuild, 02 Jan 2027
+
 <!--
-cd ~/code/scripts/prompts
+cd ~/code/scripts/
+agy --model gemini-4-neon --effort medium
+-->
+
+servicestatus reports this error:
+daily-activities  context-rebuild        ParserError: while parsing a flow sequence (after: Rebuilding context index at ...
+If the error still exists, fix it, ideally in a way that prevents recurrance. Let me know why it happened and how it can be prevented.
+
+---
+
+This feels like a specific fix... is the more generic one to switch all scripts to use a YAML 1.2 parser?
+
+---
+
+Yes, switch readers to ruamel.yaml (YAML(typ="safe")) while keeping the PyYAML-safe quoting in summarize.py.
+Test. Clean up unnecessary files, config, code, etc. Commit (including the prompts file I'm updating) and push.
+
+<!-- agy --conversation=ca57fcef-2cde-41ad-b3e2-60630d70c0b8 -->
+
+## sync-plutonium - fix different-upstream, 02 Jan 2027
+
+<!--
+cd ~/code/scripts/
 agy --model gemini-4-hydrogen --effort medium
 -->
 

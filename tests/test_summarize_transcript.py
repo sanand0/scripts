@@ -352,9 +352,12 @@ def test_anand_is_matched_by_his_labels_only() -> None:
 
 
 def test_keywords_with_question_marks_stay_readable_by_pyyaml() -> None:
-    # An unquoted "How Will You Measure Your Life?" in one transcript stopped pending-actions.py on 1 Jan 2027.
+    # An unquoted "How Will You Measure Your Life?" in one transcript froze context-rebuild & pending-actions.py.
+    # Also cover other YAML 1.2 vs PyYAML (YAML 1.1) traps: leading ":", booleans, sexagesimals, ISO dates.
     yaml = pytest.importorskip('yaml')
-    keywords = ['IIM Bangalore', 'How Will You Measure Your Life?']
+    keywords = ['IIM Bangalore', 'How Will You Measure Your Life?', ':foo', 'a?b', 'yes', '10:30', '2026-12-26']
     dumped = summarize.dump_metadata({'keywords': summarize.flow_list(keywords)})
-    assert yaml.safe_load(dumped) == {'keywords': keywords}
+    loaded = yaml.safe_load(dumped)
+    assert loaded == {'keywords': keywords}
+    assert all(type(item) is str for item in loaded['keywords'])
     assert '[IIM Bangalore,' in dumped
