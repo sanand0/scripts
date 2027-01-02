@@ -1,5 +1,45 @@
 # Summarize
 
+## Capture notes to self, 02 Jan 2027
+
+<!--
+cd ~/code/scripts
+claude --model opus --effort high
+-->
+
+In my conversations, especially face-of-face ones where I don't have the opportunity to take notes, I mention a few things like notes to myself. Like "What I'm taking away is" or "What I should do is" ... or that sort of thing.
+
+I'd like summarize.py to capture these. 14 recent conversations are in ~/Downloads/conversations-with-verbal-notes.md. In these cases, I didn't have an opportunity to take notes (I was on a call or meeting face to face). So I likely would have said things that are more for myself to remember.
+
+I'm not sure how best to capture it. For example:
+A separate learnings metadata section? Or is that an overkill? Should it go in the `ideas:` section?
+Are we already capturing it, and maybe all it needs is an explicit ⭐ star or some flag?
+
+I'm also not sure how well these translate into TODOs.
+Does ~/code/blog/pages/prompts/pending-actions.md capture my semi-explicit TODOs to myself? Does it need improvement?
+
+Feel free to research, experiment. Fix what you’re sure about and list the rest for me to review.
+
+---
+
+Backfill fo all of Dec. See what it misses and fix.
+Save all missing TODOs in a @todo.md compatible format at ~/Downloads/@todo-additions.md.
+Show these in weekly.py, meetprep.py.
+Refresh the `context.py` archive.
+
+---
+
+Proceed to backfill all of Nov as well. See what it misses and fix.
+Save all missing TODOs in a @todo.md compatible format at ~/Downloads/@todo-additions.md.
+Update any related scripts.
+Clean up unnecessary files, config, code, etc. Commit (including prompts/summarize.md) and push.
+
+--- <!-- steering -->
+
+De-duplicate transcripts and ~/Documents/calls/ sensibly.
+
+<!-- claude --resume 9fc34e74-c7f1-428d-ad35-706f76d9fe0c -->
+
 ## CLIProxyAPI support, 23 Nov 2026
 
 <!--

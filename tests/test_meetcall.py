@@ -1030,3 +1030,16 @@ def test_generated_context_is_saved_before_call_and_existing_notes_are_preserved
     monkeypatch.setattr(m, 'run', fail_call)
     with pytest.raises(RuntimeError, match='Call failed'):
         m.process_meeting(e, tmp_path/'audio', tmp_path, False, local_chat='A: Keep this chat')
+
+
+def test_recordings_copied_from_an_earlier_occurrence_are_ignored():
+    m = load()
+    video = lambda day: {'fileId': day, 'title': f'Innovation Team 2 Meeting - {day} 14:25 GMT+08:00 – Recording', 'mimeType': 'video/mp4'}
+    notes = {'fileId': 'notes', 'title': 'Notes by Gemini', 'mimeType': 'application/vnd.google-apps.document'}
+    named = {'fileId': 'named', 'title': 'Call.mp4', 'mimeType': 'video/mp4'}
+    own = lambda day, *files: [a['fileId'] for a in m.own_attachments(event(start=f'{day}T12:00:00+05:30', recurringEventId='series', attachments=list(files)))]
+    assert own('2026-12-21', video('2026/12/21'), notes) == ['2026/12/21', 'notes']
+    assert own('2026-12-22', video('2026/12/21'), notes) == []
+    assert own('2026-12-29', video('2026/12/21'), video('2026/12/29'), notes) == ['2026/12/29', 'notes']
+    assert own('2026-12-29', named, notes) == ['named', 'notes']
+    assert m.own_attachments(event(attachments=[video('2026/12/21')])) == [video('2026/12/21')]  # moved one-off event

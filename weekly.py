@@ -38,7 +38,7 @@ DATA, NOTES = H / "Documents/data", H / "Dropbox/notes"
 OUT = DATA / "weekly"
 ACCOUNTS = ["s.anand@straive.com", "root.node@gmail.com", "anand@study.iitm.ac.in"]
 ME_MAIL = re.compile(r"s\.anand@straive|root\.node@gmail|anand@study\.iitm|s\.anand@gramener|sanand@s-anand", re.IGNORECASE)
-ME_NAME = re.compile(r"^(anand|s\.? ?anand)( subramanian| s)?$", re.IGNORECASE)
+ME_NAME = re.compile(r"^(anand|s\.? ?anand)( subramanian| s)?$|^you$", re.IGNORECASE)
 ME_WA, ME_JID = {"Anand S", "S Anand"}, {"6590914609", "919741552552"}
 ME_CHAT = "users/105685292426632572114"
 BOT_SPACES = {"Daily Gen AI News Update to Chat"}  # my bot, not my words
@@ -81,7 +81,7 @@ def transcript(p: Path, day: str):
     if lines and lines[0] == "---" and "---" in lines[1:]:
         body = lines.index("---", 1) + 1
         meta = yaml.safe_load("\n".join(lines[1 : body - 1])) or {}
-        keep = {k: meta[k] for k in ("summary", "actions", "people", "what-i-missed", "questions", "claims", "shown", "noticed") if meta.get(k)}
+        keep = {k: meta[k] for k in ("summary", "actions", "people", "what-i-missed", "questions", "claims", "shown", "noticed", "notes-to-self") if meta.get(k)}
         if keep:
             yield dict(ref=f"{tilde(p)}:1-{body}", src="meta", time=day, who="summarizer", me=False, ctx=p.stem, text=json.dumps(keep, ensure_ascii=False, default=str))
     starts = [(i, m[1]) for i in range(body, len(lines)) if (m := re.match(r"^\*\*(.+?)\*\*:", lines[i]))]

@@ -20,7 +20,7 @@ spec.loader.exec_module(weekly)
 T = "~/Dropbox/notes/transcripts/2026-12-07 Demo.md"
 ROWS = [
     dict(ref=f"{T}:1-9", src="meta", time="2026-12-07", who="summarizer", me=False, ctx="Demo",
-         text=json.dumps({"summary": ["s"], "questions": [{"asker": "Ravi", "question": "Q?", "answer": "A.", "quote": "q"}]})),
+         text=json.dumps({"summary": ["s"], "questions": [{"asker": "Ravi", "question": "Q?", "answer": "A.", "quote": "q"}], "notes-to-self": [{"kind": "todo", "note": "Learn squats.", "quote": "n"}]})),
     dict(ref=f"{T}:10", src="transcript", time="2026-12-07", who="Ravi", me=False, ctx="Demo", text="Should we fine-tune a model?"),
     dict(ref=f"{T}:11", src="transcript", time="2026-12-07", who="Anand", me=True, ctx="Demo", text="No. Put it in a skill file."),
     dict(ref=f"{T}:12", src="transcript", time="2026-12-07", who="Ravi", me=False, ctx="Demo", text="Thanks."),
@@ -49,6 +49,17 @@ def test_pasted_prompts_and_other_sources_are_dropped(tmp_path, monkeypatch):
 def test_meta_field_gives_one_row_per_item_with_its_transcript(tmp_path, monkeypatch):
     (row,) = run(tmp_path, monkeypatch, "meta", "--field", "questions")
     assert row["ref"] == T and row["asker"] == "Ravi" and row["quote"] == "q"
+
+
+def test_notes_to_self_reach_the_weekly_pack(tmp_path, monkeypatch):
+    monkeypatch.setattr(weekly, "H", tmp_path)
+    p = tmp_path / "2026-12-23 Call.md"
+    p.write_text("---\nnotes-to-self:\n  - {kind: todo, note: Learn squats., quote: n}\n---\n\n**You**: I should learn squats.\n\n**Ravi**: Yes.\n")
+    rows = list(weekly.transcript(p, "2026-12-23"))
+    assert json.loads(rows[0]["text"])["notes-to-self"][0]["note"] == "Learn squats."
+    assert [r["me"] for r in rows[1:]] == [True, False]  # some recorders label me "You"
+    (row,) = run(tmp_path, monkeypatch, "meta", "--field", "notes-to-self")
+    assert (row["ref"], row["kind"], row["note"]) == (T, "todo", "Learn squats.")
 
 
 def test_unknown_view_is_rejected(tmp_path, monkeypatch):

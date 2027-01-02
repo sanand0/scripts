@@ -942,17 +942,23 @@ def index_sources(connection: sqlite3.Connection, config: SourceConfig, built_at
         for path in sorted(config.transcripts.glob("*.md")):
             if not DATE_FILE.match(path.name):
                 continue
-            metadata, body = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+            text = path.read_text(encoding="utf-8", errors="replace")
+            try:
+                metadata, body = parse_frontmatter(text)
+            except yaml.YAMLError as error:  # one bad transcript froze this index from 28 Dec 2026 to 2 Jan 2027
+                typer.echo(f"🟡 Indexed without its metadata, fix the YAML: {path} ({error.problem})", err=True)
+                metadata, body = {}, text
             summary = "\n".join(listify(metadata.get("summary")))
             keywords = listify(metadata.get("keywords"))
             people = listify(metadata.get("people"))
+            self_notes = "; ".join(note["note"] for note in metadata.get("notes-to-self") or [])
             native_id = path.name
             locator = display_path(path, config.home)
             item_id = add_item(
                 connection, source="transcript", native_id=native_id,
                 timestamp=timestamp_from_name(path.name),
                 title=re.sub(r"^\d{4}-\d{2}-\d{2}[ -]*", "", path.stem), body=body,
-                summary="\n".join(filter(None, [summary, "Keywords: " + ", ".join(keywords) if keywords else ""])),
+                summary="\n".join(filter(None, [summary, "Keywords: " + ", ".join(keywords) if keywords else "", self_notes and f"Notes to self: {self_notes}"])),
                 locator=locator, author=" / ".join(people),
                 extra=compact_json({"people": people, "keywords": keywords}),
             )

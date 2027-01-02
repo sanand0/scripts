@@ -312,3 +312,49 @@ def test_transcript_run_baselines_before_and_shifts_citations_after(tmp_path: Pa
     result = CliRunner().invoke(summarize.app, ['transcript', str(path), '--provider', 'gemini', '--format', 'json'])
     assert result.exit_code == 0, result.output
     assert calls == ['baseline', 'process', 'shift']
+
+
+def test_notes_to_self_keep_only_anands_words_and_use_their_own_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    body = (
+        "**Mira**: [01:00] I should probably build a robot.\n\n**Anand**: [01:05] Nice.\n\n"
+        "What I'm taking away is that small teams move faster.\n\n"
+    )
+    path = tmp_path / '2026-12-30 New call.md'
+    path.write_text(transcript_text().replace('## Transcript\n\n', f'## Transcript\n\n{body}'), encoding='utf-8')
+    seen = {}
+
+    def fake_call(_provider, _client, _model, content_set, text, fields):
+        seen.update(prompt=content_set.prompt_for(text, fields), effort=summarize.group_effort(fields))
+        note = dict(kind='takeaway', note='Small teams move faster?')
+        return SimpleNamespace(**{'notes-to-self': [
+            summarize.SelfNote(quote='small teams move faster', speaker='Anand [01:05]', **note),
+            summarize.SelfNote(quote='I should probably build a robot', speaker='Mira', **note),
+        ]}), summarize.Usage()
+
+    monkeypatch.setattr(summarize, 'call_ai', fake_call)
+    summarize.process_file(
+        path=path, provider='gemini', client=None, model='fake-model', dry_run=False, force=False,
+        content_set=transcript_set(), selected_fields={'notes-to-self'},
+    )
+    # The phrase search covers Anand's continuation paragraphs, never other speakers.
+    assert "What I'm taking away" in seen['prompt'] and 'robot' not in seen['prompt']
+    assert seen['effort'] == 'high'
+    yaml = pytest.importorskip('yaml')
+    assert yaml.safe_load(path.read_text(encoding='utf-8').split('\n---', 1)[0][3:])['notes-to-self'] == [
+        {'kind': 'takeaway', 'note': 'Small teams move faster?', 'quote': 'small teams move faster'},
+    ]
+
+
+def test_anand_is_matched_by_his_labels_only() -> None:
+    mine = ['Anand', 'Anand S', 'S Anand', 'Anand Subramanian', 'You', 'Anand [01:05]', 'You (Presenting)']
+    assert all(summarize.ANAND.match(name) for name in mine)
+    assert not any(summarize.ANAND.match(name) for name in ['Anand Madhav', 'Anandi', 'Yousuf', "Anand's Family Member"])
+
+
+def test_keywords_with_question_marks_stay_readable_by_pyyaml() -> None:
+    # An unquoted "How Will You Measure Your Life?" in one transcript stopped pending-actions.py on 1 Jan 2027.
+    yaml = pytest.importorskip('yaml')
+    keywords = ['IIM Bangalore', 'How Will You Measure Your Life?']
+    dumped = summarize.dump_metadata({'keywords': summarize.flow_list(keywords)})
+    assert yaml.safe_load(dumped) == {'keywords': keywords}
+    assert '[IIM Bangalore,' in dumped

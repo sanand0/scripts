@@ -992,3 +992,14 @@ Bob phoned a clinic.
     assert found["~/code/til/til.md:1-1#2"]["timestamp"] == "2026-12-03"
     hits = context.assets_results(db, "quartz builder", config=config, log_path=home / "log.jsonl")
     assert {hit["native_id"] for hit in hits[:2]} == {"demos/quartz-builder", "2026-12-16-team-1@0:37"}  # the demo and its showing
+
+
+def test_notes_to_self_are_searchable_and_bad_yaml_does_not_stop_the_build(corpus, capsys) -> None:
+    home, config, db, _ = corpus
+    folder = home / "Dropbox/notes/transcripts"
+    write(folder / "2026-08-03 Notes.md", "---\nnotes-to-self:\n  - {kind: todo, note: Learn zorbing., quote: zorb}\n---\n\nHello\n")
+    write(folder / "2026-08-04 Broken.md", "---\nkeywords: [Why?, a: b: c]\n---\n\nThe quokka call\n")
+    context.rebuild_database(db, config)
+    assert [hit["native_id"] for hit in context.search_database(db, "zorbing", config=config)] == ["2026-08-03 Notes.md"]
+    assert [hit["native_id"] for hit in context.search_database(db, "quokka", config=config)] == ["2026-08-04 Broken.md"]
+    assert "fix the YAML" in capsys.readouterr().err

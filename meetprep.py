@@ -6,7 +6,7 @@
 """Build a small, cited context pack for a recurring 1:1 so the model spends tokens on judgement, not search. Read-only.
 
 `pack` prints Markdown (~7-10k tokens): the shared prep procedure and this person's playbook (if any), next meeting,
-their recent profile, last meetings (their questions, what I missed, actions), open loops, messages since we last met,
+their recent profile, last meetings (their questions, what I missed, my notes to self), open loops, messages since we last met,
 their upcoming meetings, my recent work, demos they have / haven't seen.
 `live` prints the tail of the latest Meet captions with them, for "what should I say now?".
 
@@ -85,7 +85,7 @@ def person(who: str) -> dict:
 
 
 def front(p: Path) -> dict:
-    """Transcript frontmatter from summarize.py (summary, questions, noticed, what-i-missed, actions, shown...)."""
+    """Transcript frontmatter from summarize.py (summary, questions, noticed, what-i-missed, actions, shown, notes-to-self...)."""
     lines = p.read_text(errors="ignore").splitlines()
     if not (lines and lines[0] == "---" and "---" in lines[1:]):
         return {}
@@ -219,7 +219,7 @@ def pack(
     print("## Who they are now (newest About-file notes; each bullet cites its source)\n")
     print("\n\n".join(profile(cfg, now, profile_sections)) + "\n")
 
-    print(f"## Last {meetings} meetings with them (summariser output: their questions, what I missed, actions)")
+    print(f"## Last {meetings} meetings with them (summariser output: their questions, what I missed, what I told myself)")
     loops = []
     for p in mine[-meetings:][::-1]:
         m = front(p)
@@ -230,6 +230,7 @@ def pack(
             ("They noticed", items(m, "noticed", name, "what", "person")[:3]),
             ("I missed", items(m, "what-i-missed")[:2]),
             ("Shown", items(m, "shown", None, "artifact")[:4]),
+            ("I told myself", [f"{n['kind']}: {n['note']}" for n in m.get("notes-to-self") or []][:8]),
         ):
             if vals:
                 print(f"- {label}: " + " | ".join(clip(v, 300) for v in vals))
@@ -277,7 +278,7 @@ def pack(
         print(f"- {r['time'][:16]} {r['src']} {'me' if r.get('me') else clip(r.get('who'), 30)}: {clip(r['text'], 500)} ({short(r['ref'])})")
     print(f"\n## Other meetings since then about them or last meetings' topics ({', '.join(topics) or 'none'})")
     for r, m in mentions[:15]:
-        hits = [s for s in items(m, "summary") + items(m, "ideas") if name.search(s) or topic.search(s)] or items(m, "summary")[:1]
+        hits = [s for s in items(m, "summary") + items(m, "ideas") + items(m, "notes-to-self", None, "note") if name.search(s) or topic.search(s)] or items(m, "summary")[:1]
         print(f"- {r['ctx']}: {' | '.join(clip(s, 260) for s in hits[:3])}")
     print("\n## My other meetings since then (first summary line; candidates for 'what's new')")
     for r, m in work[-work_lines:]:

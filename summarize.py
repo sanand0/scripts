@@ -369,6 +369,7 @@ class FieldDef:
     clean: Callable[[Any], Any] | None = None
     since: str = ""  # only files named YYYY-MM-DD... on/after this date, so a new field never backfills all history
     group: str = ""  # fields in a different group get their own AI call (and may get their own prompt)
+    effort: str = ""  # reasoning effort for the group's AI call, when the provider default is not enough
 
 
 # ── Content set definition ──────────────────────────────────────────────────────
@@ -411,7 +412,8 @@ def make_yaml() -> YAML:
 
 
 def flow_list(items: list) -> CommentedSeq:
-    cs = CommentedSeq(items)
+    # Quote items with "?": [How Will You Measure Your Life?] parses in ruamel but breaks PyYAML readers.
+    cs = CommentedSeq(DoubleQuotedScalarString(x) if "?" in str(x) else x for x in items)
     cs.fa.set_flow_style()
     return cs
 
@@ -865,7 +867,7 @@ def _transcript_skip(body: str) -> str | None:
 # quote so citations survive line shifts. Benchmarked 20 Dec 2026 against accepted entries: questions 22/23, claims 11/11.
 # See ~/code/notes/weekly-prompts-distillation.md.
 EVIDENCE_SINCE = "2026-10-18"
-ANAND_LABELS = "Anand's speaker label may be Anand, Anand S, Anand S [mm:ss] or Anand Subramanian. "
+ANAND_LABELS = "Anand's speaker label may be Anand, Anand S, Anand S [mm:ss], Anand Subramanian or You. "
 RECALL = "Unlike other fields, prefer recall here: include every plausible item, because a reviewer filters later. "
 QUOTE = "Exact verbatim excerpt (8-25 words) copied character-for-character from the transcript, so it can be found by search"
 # The shared transcript prompt says "false positives are worse than omissions". Under it, evidence recall fell to
@@ -877,8 +879,62 @@ EVIDENCE_PROMPT = (
 )
 
 
-def transcript_prompt(_text: str, fields: list["FieldDef"] | None = None) -> str | None:
-    return EVIDENCE_PROMPT if fields and all(f.group == "evidence" for f in fields) else None
+# Notes to self: what Anand says aloud to remember when he cannot take notes. Benchmarked 2 Jan 2027 on 14 conversations
+# with 37 notes found by hand: 31-35 found per run (9 runs); 28-31 at default effort; 24-27 without the phrase search.
+# Starring `ideas` instead found far fewer and starred other people's points, so this is a separate field.
+# A second "what did you miss?" pass found 0-2 more of the 37 but added 25% more items, mostly noise, so there is none.
+SELF_NOTES_SINCE = "2026-11-01"
+# Anand's labels, but not Anand Madhav, Anandi or "Anand's Family Member". Recorders sometimes call him "You".
+ANAND = re.compile(r"(?:(?:s\.? ?)?anand(?: s\.?| subramanian)?|you)\s*(?:[\[(].*)?$", re.IGNORECASE)
+SELF_CUES = re.compile(
+    r"tak(?:e|ing) away|\baction (?:on|for|from) me\b|\bas an action\b|hold me to|\bnote\b.{0,15}\b(?:to|self)\b|(?:gave|given|gives) me .{0,20}idea|(?:leads|got|gets) me to"
+    r"|(?:struck|strikes) me|take back|\bnext (?:thing|step|term|iteration)|\bwe should\b|\blet me (?:do|get|take|check)"
+    r"|\bI(?:['’]m| am| was|['’]ve been) (?:\w+ )?(?:going to|realizing|learning|spotting|seeing|finding|wondering|thinking|generalizing|getting)\b"
+    r"|\bI (?:\w+ )?(?:should|must|need to|want to|would love)\b|\bI['’]d (?:love|like) to|\bwhat I (?:will|should|can|could|need)"
+    r"|\bI(?:['’]ll| will) (?:now|then|therefore|definitely|also|probably|ask|tell|create|collect|try)\b",
+    re.IGNORECASE,
+)
+
+
+def self_note_cues(text: str) -> list[str]:
+    """Excerpts of Anand's turns (including unlabelled continuation paragraphs) that sound like notes to self."""
+    cues, mine = [], False
+    for line in text.splitlines():
+        if speaker := re.match(r"\s*\*\*([^*:\n]+?)(?:\*\*\s*:|:\*\*)", line):
+            mine = bool(ANAND.match(speaker[1]))
+        if mine and (cue := SELF_CUES.search(line)):
+            cues.append(line[max(0, cue.start() - 120):cue.end() + 220])
+    return cues
+
+
+def transcript_prompt(text: str, fields: list["FieldDef"] | None = None) -> str | None:
+    groups = {f.group for f in fields or []}
+    if groups == {"evidence"}:
+        return EVIDENCE_PROMPT
+    if groups == {"self"}:
+        cues = self_note_cues(text)
+        return EVIDENCE_PROMPT + (
+            f"A phrase search found these {len(cues)} turns where Anand may be talking to himself. Work through all "
+            f"{len(cues)} in context, keeping each one that is a note to self and dropping the rest. Then add any the "
+            "search missed.\n" + "".join(f"- {cue}\n" for cue in cues) + "\n"
+        )
+    return None
+
+
+class SelfNote(BaseModel):
+    quote: str = PydanticField(description=QUOTE + ", containing the words where the speaker commits to, realizes or keeps the point")
+    speaker: str = PydanticField(description="Speaker label of the turn that contains the quote")
+    kind: str = PydanticField(description="todo | takeaway")
+    note: str = PydanticField(description=(
+        "The note as the speaker would jot it, ≤20 words. todo: start with the action verb. takeaway: state the point "
+        "itself, without 'Recognize that' or 'Consider'. Never start with a name, but do name the people, thing or "
+        "purpose so it makes sense months later"
+    ))
+
+
+def clean_self_notes(items: list[SelfNote]) -> list[dict]:
+    """Keep only Anand's own words. Naming the speaker first is what stops the model crediting him with others' points."""
+    return [{"kind": n.kind, "note": n.note, "quote": n.quote} for n in items if ANAND.match(n.speaker.strip("* :"))]
 
 
 class AskedQuestion(BaseModel):
@@ -1081,6 +1137,33 @@ CONTENT_SETS: list[ContentSet] = [
                 since=EVIDENCE_SINCE,
                 group="evidence",
             ),
+            FieldDef(
+                name="notes-to-self",
+                description=(
+                    "Notes to self that Anand said aloud because he could not write them down. Go through EVERY turn "
+                    "labelled Anand, to the end, and list the places where he tells himself something he would be sorry"
+                    " to forget. kind=todo: what he means to do, try, build, learn, change, check, have his students or"
+                    " team do, or whom he wants to meet, however casual or hedged: 'I should...', 'I will now...', "
+                    "'what I'm going to do next is...', 'I'll make a note to...', 'my next thing to learn is...', 'I "
+                    "want to actually see it...', 'let me take that as an action', 'hold me to this', 'what we should "
+                    "do is...'. kind=takeaway: a lesson, pattern, realization, changed mind or idea he forms in this "
+                    "conversation, even when he is playing back what others said: 'what I'm taking away is...', 'that "
+                    "gave me an idea...', 'what I'm realizing / learning / spotting / seeing is...', 'that leads me to "
+                    "think...', 'I'm wondering if...', 'I take back...'. Cues are often implicit, mid-sentence or in "
+                    "another language. NOT notes to self: what another speaker said or will do, even if Anand agreed; "
+                    "favours, introductions, messages and deliverables he promises someone present (the actions field "
+                    "has those), unless he calls it a note to himself or an action on him, or it is something he will "
+                    "build or change himself; fixes he asks for in a demo he is being shown; views, stories, pitches "
+                    "and explanations he gives others, or things he already does; advice to others; questions; what "
+                    "happens within the conversation. Merge notes about the same thing. " + ANAND_LABELS + "Empty list if none."
+                ),
+                pydantic_type=list[SelfNote],
+                to_yaml=flow_items,
+                clean=clean_self_notes,
+                since=SELF_NOTES_SINCE,
+                group="self",
+                effort="high",
+            ),
         ],
     ),
     ContentSet(
@@ -1153,6 +1236,10 @@ def response_model(fields: list[FieldDef]):
     )
 
 
+def group_effort(fields: list[FieldDef]) -> str:
+    return next((f.effort for f in fields if f.effort), "")
+
+
 def ai_input(content_set: ContentSet, text: str, fields: list[FieldDef]) -> str:
     return (
         content_set.prompt_for(text, fields)
@@ -1171,7 +1258,7 @@ def call_gemini(client, model: str, content_set: ContentSet, text: str, fields: 
         config=types.GenerateContentConfig(
             temperature=0,
             # Pin the API default used by this benchmark for reproducibility.
-            thinking_config=types.ThinkingConfig(thinking_level="medium"),
+            thinking_config=types.ThinkingConfig(thinking_level=group_effort(fields) or "medium"),
             response_mime_type="application/json",
             response_json_schema=ResponseModel.model_json_schema(),
         ),
@@ -1199,7 +1286,7 @@ def call_openai(client, model: str, content_set: ContentSet, text: str, fields: 
         input=ai_input(content_set, text, fields),
         text_format=ResponseModel,
         # This was the GPT-5.6 default during the benchmark; pin it for reruns.
-        reasoning={"effort": "medium"},
+        reasoning={"effort": group_effort(fields) or "medium"},
         store=False,
     )
     if not response.output_parsed:
@@ -1212,11 +1299,13 @@ def call_openai(client, model: str, content_set: ContentSet, text: str, fields: 
 
 
 def call_chatgpt(client, model: str, content_set: ContentSet, text: str, fields: list[FieldDef]):
+    effort = group_effort(fields)
     with client.responses.stream(
         model=model,
         input=[{"role": "user", "content": ai_input(content_set, text, fields)}],
         text_format=response_model(fields),
         store=False,
+        **({"reasoning": {"effort": effort}} if effort else {}),
     ) as stream:
         for event in stream:
             if event.type == "response.completed":

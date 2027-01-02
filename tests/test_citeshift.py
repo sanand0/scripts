@@ -39,10 +39,10 @@ def test_baseline_new_records_unknown_transcripts_without_shifting(tmp_path, mon
 
 def test_shift_moves_body_citations_by_frontmatter_growth_and_rebaselines(tmp_path, monkeypatch):
     t = setup(tmp_path, monkeypatch)
-    (tmp_path / "notes.md").write_text("q 2026-12-15 Call.md:5-7 and fm 2026-12-15 Call.md:2\n")
+    (tmp_path / "notes.md").write_text("q 2026-12-15 Call.md:5-7 and fm 2026-12-15 Call.md:2, `x/2026-12-15 Call.md#L5-L7`\n")
     citeshift.baseline_new()
     t.write_text("---\n" + "a: 1\n" * 5 + "---\nbody\n")  # summarize added 3 lines
     delta, files, total = citeshift.shift()
-    assert delta == {t.name: 3} and total["shifted"] == 1 and total["frontmatter, left"] == 1
-    assert (tmp_path / "notes.md").read_text() == "q 2026-12-15 Call.md:8-10 and fm 2026-12-15 Call.md:2\n"
+    assert delta == {t.name: 3} and total["shifted"] == 2 and total["frontmatter, left"] == 1
+    assert (tmp_path / "notes.md").read_text() == "q 2026-12-15 Call.md:8-10 and fm 2026-12-15 Call.md:2, `x/2026-12-15 Call.md#L8-L10`\n"
     assert citeshift.shift()[0] == {}  # re-baselined: a second run moves nothing

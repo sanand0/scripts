@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["typer>=0.12"]
 # ///
-"""Keep `transcript.md:LINE` citations in my notes pointing at the same lines after a transcript's frontmatter grows.
+"""Keep `transcript.md:LINE` and `transcript.md#L12-L15` citations in my notes pointing at the same lines after a transcript's frontmatter grows.
 
 summarize.py adds YAML fields above the transcript body, which pushes every body line down. This records each
 transcript's frontmatter length (snapshot), then shifts body-line citations by the exact change (apply).
@@ -30,7 +30,7 @@ TRANSCRIPTS = H / "Dropbox/notes/transcripts"
 STATE = H / ".cache/sanand-scripts/citeshift/baseline.json"
 # Notes that cite transcript lines. Chat exports and generated weekly ledgers are records, not notes: never edited.
 TARGETS = ["Dropbox/notes/*.md", "Dropbox/notes/about/*.md", "Dropbox/Apps/swipe/deferred.md", "code/notes/preferences/*.md", "Documents/data/memory/MEMORY.md"]
-CITE = re.compile(r"(\d{4}-\d\d-\d\d [^:\n<>`|\]\[]*?\.md):(\d+)(?:([-–])(\d+))?")
+CITE = re.compile(r"(\d{4}-\d\d-\d\d [^:\n<>`|\]\[]*?\.md)(:|#L)(\d+)(?:([-–]L?)(\d+))?")
 
 
 def fm_end(p: Path) -> int:
@@ -74,7 +74,7 @@ def shift(dry_run: bool = False) -> tuple[dict[str, int], list[dict], Counter]:
             stats = Counter()
 
             def move(m: re.Match) -> str:
-                name, a = m[1].rsplit("/", 1)[-1], int(m[2])
+                name, a = m[1].rsplit("/", 1)[-1], int(m[3])
                 if name not in delta:
                     return m[0]
                 if a <= base[name]:
@@ -82,7 +82,7 @@ def shift(dry_run: bool = False) -> tuple[dict[str, int], list[dict], Counter]:
                     return m[0]
                 stats["shifted"] += 1
                 d = delta[name]
-                return f"{m[1]}:{a + d}" + (f"{m[3]}{int(m[4]) + d}" if m[4] else "")
+                return f"{m[1]}{m[2]}{a + d}" + (f"{m[4]}{int(m[5]) + d}" if m[5] else "")
 
             new = CITE.sub(move, text)
             if stats:

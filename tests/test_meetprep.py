@@ -47,3 +47,15 @@ def test_clip_strips_html_and_shortens():
     assert mp.clip("<p>Hi   there</p>", 50) == "Hi there"
     assert mp.clip("x" * 20, 5) == "xxxx…"
     assert mp.short("~/Dropbox/notes/transcripts/2026-12-14 Alex.md") == "T/2026-12-14 Alex.md"
+
+
+def test_pack_shows_what_i_told_myself(tmp_path, monkeypatch, capsys):
+    notes = tmp_path / "transcripts"
+    notes.mkdir()
+    (notes / "2026-12-20 Alex.md").write_text(
+        "---\nsummary: [Met Alex.]\nnotes-to-self:\n  - {kind: todo, note: Send Alex the deck., quote: I should send it}\n---\n\n**Anand**: I should send it.\n")
+    monkeypatch.setattr(mp, "PEOPLE", tmp_path)
+    monkeypatch.setattr(mp, "NOTES", tmp_path)
+    with pytest.raises(FileNotFoundError):  # stops at my @todo.md, before the sections that read real archives
+        mp.pack(who="Alex", asof="2026-12-21T10:00", meetings=3, profile_sections=1, loop_days=60, work_lines=5)
+    assert "- I told myself: todo: Send Alex the deck." in capsys.readouterr().out

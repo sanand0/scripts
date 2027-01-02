@@ -42,7 +42,8 @@ sources = [
     "swipe",
 ]
 intent = re.compile(
-    r"\btodo\b|remind me|let.s (?:make|do)|\bi(?:.ll| will| need to| want to)\b|\bwill check\b",
+    r"\btodo\b|remind me|let.s (?:make|do)|\bi(?:.ll| will| need to| want to| should| must|.d (?:like|love) to)\b|\bwill check\b"
+    r"|\bi(?:.m| am) (?:also |now )?going to\b|\b(?:make a|mental) note\b|tak(?:e|ing) away|gave me .{0,20}idea|my next thing",
     re.IGNORECASE,
 )
 
@@ -133,12 +134,12 @@ def turns(p: Path) -> Iterator[dict]:
     offset = 0
     if lines and lines[0] == "---":
         offset = lines.index("---", 1) + 1
-        yield {
-            "ref": f"{p.name}:1",
-            "actions": (yaml.safe_load("\n".join(lines[1 : offset - 1])) or {}).get(
-                "actions"
-            ),
-        }
+        try:
+            meta = yaml.safe_load("\n".join(lines[1 : offset - 1])) or {}
+        except yaml.YAMLError as e:  # one bad file must not stop the audit
+            typer.echo(f"🟡 Skipped malformed YAML, read the turns instead: {p.name}: {e.problem}", err=True)
+            meta = {}
+        yield {"ref": f"{p.name}:1", **{k: meta.get(k) for k in ("actions", "notes-to-self")}}
     starts = [
         (i, m[1])
         for i, l in enumerate(lines)
