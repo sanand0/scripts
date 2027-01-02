@@ -2,6 +2,45 @@
 
 Prompts for setup.{fish,bash}, setup/*
 
+## Skip the cm- file in Dropbox SSH, 02 Jan 2026
+
+<!--
+cd ~/Dropbox/scripts/.ssh
+agy --model gemini-4-carbon --effort medium
+-->
+
+This directory ~/Dropbox/scripts/.ssh is symlinked from ~/.ssh on this machine (graphene).
+
+❯ dropbox status
+Syncing "cm-d7e9cac851361eae6...67c68a9"
+Indexing "cm-d7e9cac851361eae6...67c68a9"...
+
+This keeps appearing.
+
+Why?
+It's a bit distracting. How can I avoid this, robustly, canonically?
+
+---
+
+Yes, run ssh -O exit plutonium, apply that edit to config:27-38, and verify dropbox status clears.
+Also apply the deeper cleanup: ~/.ssh as a real local 0700 directory (keeping per-machine config local) with ~/.ssh/config: Include ~/Dropbox/scripts/ssh/config.
+Update setup/{linux.md,windows.md,...} docs to reflect this - retaining the spirit and style of the docs.
+
+--- <!-- steering -->
+
+Wait, if the deeper cleanup means we can simplify the config, please do what's best.
+
+---
+
+I'd like you to apply this on Plutonium as well.
+Do you have access to the Plutonium MCP connector? It's basically ~/code/scripts/mcpserver.py running on Plutonium.
+It might help you set up .ssh by giving you an alternate connection method - and will be useful in the future as well.
+Can you set it up persistently for yourself and let me know how you set it up and how to use it? Else let me know what help you need.
+Then, apply the .ssh setup to Plutonium.
+When done, clean up unnecessary files, config, code, etc. Commit (including prompts files). Don't push yet.
+
+<!-- agy --conversation=73e102d0-7f54-4081-95f5-d7bbf4de6455 -->
+
 ## Taildrive and phone files on graphene, 24 Dec 2026
 
 <!--

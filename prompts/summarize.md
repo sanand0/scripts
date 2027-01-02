@@ -38,6 +38,16 @@ Clean up unnecessary files, config, code, etc. Commit (including prompts/summari
 
 De-duplicate transcripts and ~/Documents/calls/ sensibly.
 
+---
+
+For each of the duplicates, I'd like you to take a call and make sure there's one copy.
+
+Which one has the more complete or better quality recording / transcript?
+Can we merge relevant material to create a better unified transcript?
+How should we (re)name the file for consistency?
+
+Think about these. Apply fixes at your discretion to get rid of the duplicates.
+
 <!-- claude --resume 9fc34e74-c7f1-428d-ad35-706f76d9fe0c -->
 
 ## CLIProxyAPI support, 23 Nov 2026

@@ -383,6 +383,7 @@ cd ~/.local/bin; curl -L https://github.com/BtbN/FFmpeg-Builds/releases/download
 # Set up Agent tools
 codex mcp add chrome-devtools -- npx chrome-devtools-mcp@latest
 claude mcp add chrome-devtools --scope user npx chrome-devtools-mcp@latest
+(umask 077; agy mcp add --header "Authorization: Bearer $(sed -n 's/^MCPSERVER_KEY=//p' ~/code/scripts/.env | tail -n 1)" Plutonium https://mcp-plutonium.s-anand.net/mcp2428)
 
 # Install .deb tools
 wget -O /tmp/zoom.deb "https://zoom.us/client/latest/zoom_amd64.deb"; sudo apt install -y /tmp/zoom.deb; rm /tmp/zoom.deb   # Zoom does not support apt/flatpak
@@ -535,8 +536,11 @@ ln -s ~/code/scripts/.tmux.conf ~/.tmux.conf
 ln -s ~/code/scripts/setup/.justfile ~/.justfile
 mkdir -p ~/.config/git
 ln -s ~/code/scripts/git-ignore ~/.config/git/ignore
-ln -s ~/Dropbox/scripts/.ssh ~/.ssh
-chmod og-r ~/.ssh/*
+# Local ~/.ssh keeps control sockets (cm-*), known_hosts, and per-machine config out of Dropbox
+install -d -m 700 ~/.ssh
+cp -p ~/Dropbox/scripts/ssh/* ~/.ssh/
+printf 'Include ~/Dropbox/scripts/ssh/config\n' > ~/.ssh/config
+chmod 600 ~/.ssh/* && chmod 644 ~/.ssh/*.pub
 # dprint global config, used by VS Code via "dprint.useGlobalConfig": true. Never put dprint.json(c) in ~:
 # the VS Code dprint extension then watches ~ recursively and pins VS Code's file watcher at 100% CPU.
 mkdir -p ~/.config/dprint && ln -s ~/code/scripts/dprint.jsonc ~/.config/dprint/dprint.jsonc

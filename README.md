@@ -24,17 +24,7 @@ Run the complete suite with `just test`. The first run downloads the Chromium bu
 
 ## Windows Setup
 
-On an **Admin** command prompt, run:
-
-```
-CD /D C:\cygwin\home\Anand\
-MKLINK /H .gitconfig C:\code\scripts\.gitconfig
-MKLINK /D .ssh C:\Dropbox\scripts\.ssh
-REM TODO: Set up `llm` keys.json on Windows
-```
-
-[Disable inherited permissions](https://stackoverflow.com/a/58275268/100904), remove all permissions,
-and only add yourself with full permissions.
+See [setup/windows.md](setup/windows.md#git-and-ssh) to link `.gitconfig` and set up a local `.ssh` folder in each home that includes `~/Dropbox/scripts/ssh/config`.
 
 ## System setup
 

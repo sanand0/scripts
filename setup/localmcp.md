@@ -214,6 +214,7 @@ To set it up from scratch:
 5. Add the URL above to each app, named `Plutonium`, and paste `MCPSERVER_KEY` on the approval page:
    - Claude and Gemini: as in [Connect Claude and Gemini](#connect-claude-and-gemini). Gemini fills in the name itself.
    - ChatGPT: [Plugins](https://chatgpt.com/plugins?view=personal) > **Add** > **Add custom MCP server**. Keep **Server URL** and **OAuth**.
+   - Antigravity CLI (`agy`) on graphene: `(umask 077; agy mcp add --header "Authorization: Bearer $(sed -n 's/^MCPSERVER_KEY=//p' ~/code/scripts/.env | tail -n 1)" Plutonium https://mcp-plutonium.s-anand.net/mcp2428)` (writes `~/.gemini/config/mcp_config.json`).
 
 To log all apps out of Plutonium, delete `~/.cache/sanand-scripts/mcpserver/oauth.json` there and run `mcpserver on`.
 
