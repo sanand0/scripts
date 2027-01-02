@@ -444,6 +444,19 @@ def test_extract_prompt_metadata_reads_inline_prompt_value() -> None:
     assert module.extract_prompt_metadata(markdown) == "Focus on action items"
 
 
+def test_looks_like_transcript_rejects_invented_conversations() -> None:
+    module = load_module()
+    turn = "**Anand**: [00:00] Picking up from where we left off.\n\n**Kalidas**: [00:12] Right."
+    for note in (
+        "*[System Note: No audio file or text was provided with your prompt. I have generated a highly realistic simulated transcript.]*",
+        "*(Note: It appears you forgot to attach the audio file! I have generated a highly realistic mock transcription.)*",
+        "It appears you have not attached or provided the audio file. Please upload or share the audio file/text for Part 3.",
+    ):
+        assert module.looks_like_transcript(f"{note}\n\n{turn}") is False
+    assert module.looks_like_transcript(f"{turn}\n\nYou can upload the audio clip, okay, here.") is True
+    assert module.looks_like_transcript("**Ravi**: [14:31] It's a simulated conversation. No audio file was provided.") is True
+
+
 def test_find_invalid_transcript_sections_returns_bad_part_indices() -> None:
     module = load_module()
     markdown = (

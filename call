@@ -80,6 +80,13 @@ FRONTMATTER_RE = re.compile(r"\A---\n(?P<body>.*?\n?)---\n?", re.DOTALL)
 TRANSCRIPT_SECTION_RE = re.compile(
     r"(?ms)^##\s+Transcript\s*$\n?(?P<body>.*?)(?=^##\s+|\Z)"
 )
+# The model sometimes says it got no audio, then invents a conversation with perfectly valid speaker lines.
+MADE_UP_RE = re.compile(
+    r"\bno audio (?:file|data|content|input)\b|(?:forgot to|(?:have )?not) (?:attach|provide|upload|paste)(?:ed|d)?\b[^.]{0,40}\b(?:audio|transcript)"
+    r"|\b(?:mock|simulated|fictional|hypothetical) (?:transcript|transcription|conversation|dialogue)\b"
+    r"|\bplease (?:\w+ or )?(?:provide|upload|attach|share|reply with) the (?:\w+ )?(?:audio|transcript)\b",
+    re.IGNORECASE,
+)
 TRANSCRIPT_CONTENT_RG_PATTERN = r"^##\s+Transcript\s*$\n(?:\s*\n)*(?!##\s+)\S"
 
 app = typer.Typer(add_completion=False, no_args_is_help=False, help=__doc__)
@@ -347,7 +354,11 @@ def count_matching_transcript_lines(transcript: str) -> int:
 
 
 def looks_like_transcript(transcript: str, min_matching_lines: int = 1) -> bool:
-    """Accept short conversations; length alone does not indicate a bad transcript."""
+    """Accept short conversations; length alone does not indicate a bad transcript.
+
+    Reject the whole section if the model admits, outside a speaker's turn, that it had no audio or made it up."""
+    if any(MADE_UP_RE.search(line) for line in transcript.splitlines() if not SPEAKER_LINE_RE.match(line.strip())):
+        return False
     return count_matching_transcript_lines(transcript) >= min_matching_lines or is_silence(transcript)
 
 
