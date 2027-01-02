@@ -2,6 +2,23 @@
 
 Overall repository-level prompts.
 
+## Clean-up, 02 Jan 2026
+
+<!--
+cd ~/code/scripts
+agy --model gemini-4-neon --effort medium
+-->
+
+I save script-specific prompts in this repo under prompts/ but is there a repo-level, or generic, prompts Markdown file that I could use?
+
+Also, what do the backup/sync-2026-12-14 and queue/agentqueue branches do and do I really need them?
+
+---
+
+! git branch -D backup/sync-2026-12-14
+
+<!-- agy --conversation=ce9f7414-a215-4490-956d-3d2fa839dc31 -->
+
 ## Review, 10 Nov 2026
 
 <!--
