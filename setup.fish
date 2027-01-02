@@ -710,12 +710,12 @@ function webp-lossy --description "webp-lossy file1.jpg file2.png ... converts i
     end
 end
 
-function avif --description "Usage: avif --width 1920 --quality 50 --speed 4 *.png"
-    argparse 'q/quality=!_validate_int' 's/speed=!_validate_int' 'w/width=!_validate_int' 'h/height=!_validate_int' 'H/help' -- $argv
+function avif --description "Usage: avif --width 1920 --quality 50 --speed 4 [--strip] *.png"
+    argparse 'q/quality=!_validate_int' 's/speed=!_validate_int' 'w/width=!_validate_int' 'h/height=!_validate_int' 'strip' 'H/help' -- $argv
     or return
 
     if set -q _flag_help
-        echo "Usage: avif [-q|--quality N] [-s|--speed N] [-w|--width N] [-h|--height N] file1 [file2 ...]"
+        echo "Usage: avif [-q|--quality N] [-s|--speed N] [-w|--width N] [-h|--height N] [--strip] file1 [file2 ...]"
         return 0
     end
 
@@ -744,6 +744,11 @@ function avif --description "Usage: avif --width 1920 --quality 50 --speed 4 *.p
         set resize 1
     end
 
+    set -l meta_flags
+    if set -q _flag_strip
+        set meta_flags --ignore-exif --ignore-xmp --ignore-icc
+    end
+
     for file in $argv
         set -l output (string replace -r '\.[^.]+$' '.avif' -- "$file")
 
@@ -753,13 +758,17 @@ function avif --description "Usage: avif --width 1920 --quality 50 --speed 4 *.p
         end
 
         if test $resize -eq 1
-            # Y4M cannot carry RGB; explicitly convert before piping to avifenc.
+            # Y4M cannot carry RGB or metadata; convert before piping to avifenc.
             ffmpeg -hide_banner -stats -v warning -i "$file" \
                 -vf "scale=w=$width:h=$height:force_original_aspect_ratio=decrease" \
                 -pix_fmt yuv420p -f yuv4mpegpipe - \
             | avifenc -q $quality --speed $speed --jobs (nproc) --tilecolslog2 0 -a tune=ssim --stdin "$output" >/dev/null
+            if test $status -eq 0; and not set -q _flag_strip
+                # ffmpeg auto-rotates pixels, so omit Orientation to avoid double-rotation.
+                exiftool -q -q -overwrite_original -TagsFromFile "$file" -exif:all -xmp:all -icc_profile -Orientation= "$output"
+            end
         else
-            avifenc -q $quality --speed $speed --jobs (nproc) -y 420 --tilecolslog2 0 -a tune=ssim "$file" "$output" >/dev/null
+            avifenc -q $quality --speed $speed --jobs (nproc) -y 420 --tilecolslog2 0 -a tune=ssim $meta_flags "$file" "$output" >/dev/null
         end
     end
 end

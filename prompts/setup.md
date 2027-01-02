@@ -2,7 +2,23 @@
 
 Prompts for setup.{fish,bash}, setup/*
 
-## Skip the cm- file in Dropbox SSH, 02 Jan 2026
+## Preserve metadata, 02 Jan 2027
+
+<!--
+cd ~/code/scripts/prompts
+agy --model gemini-4-neon --effort medium
+-->
+
+How can I modify the `avif` shortcut in setup.fish to retain metadata (e.g. from JPEG camera photos) by default, but provide an intuitive CLI option to remove it for maximal compression?
+
+---
+
+Update `avif` to support the the `--strip` option and retain the metadata by default. Test.
+Clean up unnecessary files, config, code, etc. Commit (including the prompts file I'm updating) and push.
+
+<!-- agy --conversation=5a3ec0a7-12fc-467d-95eb-dfeb9c07247b -->
+
+## Skip the cm- file in Dropbox SSH, 02 Jan 2027
 
 <!--
 cd ~/Dropbox/scripts/.ssh
