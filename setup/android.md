@@ -73,7 +73,7 @@ Verified after a second reboot on 15 Dec 2026: Tailscale always-on activated at 
 Add a Termux:Widget home-screen shortcut for `SSH toggle` (created by setup); it starts/stops SSH and preserves the choice across reboots.
 No permanent wake lock. The supervised service automatically restarts after repeated invalid-socket errors. If SSH is unreachable despite being enabled, open Termux and run `~/.termux/boot/start-sshd`; if the service is already running, use `sv restart "$PREFIX/var/service/tailnet-sshd"`. Do not run bare `sshd`.
 See [Termux setup and experiments](https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4). Configure the phone's SSH alias (for example
-`termux-phone`) in `~/Dropbox/scripts/ssh/config` (included by `~/.ssh/config`) with the correct Tailscale address,
+`termux-phone`) in `~/.ssh/config` with the correct Tailscale address,
 username, port, key and strict host verification. On the phone, display its
 host-key fingerprint using:
 

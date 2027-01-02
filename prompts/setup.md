@@ -39,6 +39,23 @@ Can you set it up persistently for yourself and let me know how you set it up an
 Then, apply the .ssh setup to Plutonium.
 When done, clean up unnecessary files, config, code, etc. Commit (including prompts files). Don't push yet.
 
+---
+
+I prefer not duplicating keys, i.e. keeping as much in ~/Dropbox/scripts/ssh/ as possible. What do you recommend?
+
+---
+
+I'd like known_hosts and authorized_keys to be in ~/Dropbox/scripts/ssh as well.
+Given this, do you think it's better to revert to the earlier state where we symlinked, and just kept cm-* elsewhere?
+
+---
+
+Yes, apply this. Test.
+
+---
+
+Clean up unnecessary files, config, code, etc. Commit relevant files (including prompts/setup.md) and push.
+
 <!-- agy --conversation=73e102d0-7f54-4081-95f5-d7bbf4de6455 -->
 
 ## Taildrive and phone files on graphene, 24 Dec 2026

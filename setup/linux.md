@@ -536,11 +536,8 @@ ln -s ~/code/scripts/.tmux.conf ~/.tmux.conf
 ln -s ~/code/scripts/setup/.justfile ~/.justfile
 mkdir -p ~/.config/git
 ln -s ~/code/scripts/git-ignore ~/.config/git/ignore
-# Local ~/.ssh keeps control sockets (cm-*), known_hosts, and per-machine config out of Dropbox
-install -d -m 700 ~/.ssh
-cp -p ~/Dropbox/scripts/ssh/* ~/.ssh/
-printf 'Include ~/Dropbox/scripts/ssh/config\n' > ~/.ssh/config
-chmod 600 ~/.ssh/* && chmod 644 ~/.ssh/*.pub
+chmod 700 ~/Dropbox/scripts/ssh && chmod 600 ~/Dropbox/scripts/ssh/* && chmod 644 ~/Dropbox/scripts/ssh/*.pub
+ln -s ~/Dropbox/scripts/ssh ~/.ssh
 # dprint global config, used by VS Code via "dprint.useGlobalConfig": true. Never put dprint.json(c) in ~:
 # the VS Code dprint extension then watches ~ recursively and pins VS Code's file watcher at 100% CPU.
 mkdir -p ~/.config/dprint && ln -s ~/code/scripts/dprint.jsonc ~/.config/dprint/dprint.jsonc

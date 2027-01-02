@@ -24,7 +24,7 @@ Run the complete suite with `just test`. The first run downloads the Chromium bu
 
 ## Windows Setup
 
-See [setup/windows.md](setup/windows.md#git-and-ssh) to link `.gitconfig` and set up a local `.ssh` folder in each home that includes `~/Dropbox/scripts/ssh/config`.
+See [setup/windows.md](setup/windows.md#git-and-ssh) to link `.gitconfig` and `.ssh` (`C:\Dropbox\scripts\ssh`).
 
 ## System setup
 

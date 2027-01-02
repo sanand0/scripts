@@ -24,7 +24,7 @@ Each home contains:
 - `r2/` → `C:\r2`: large files and media (`files/`, `media/`, `private/`)
 - `Dropbox/` → `C:\Dropbox`: live-synced `notes/` and `scripts/`
 - `Downloads/`, `Music/`, `Pictures/`, `Videos/` → `C:\<name>`
-- `.ssh/`: local folder with keys copied from `C:\Dropbox\scripts\ssh` and `Include ~/Dropbox/scripts/ssh/config`
+- `.ssh/` → `C:\Dropbox\scripts\ssh`
 - `.gitconfig` → `C:\code\scripts\.gitconfig`
 
 The Windows home also contains one Google Workspace CLI config per account under `.config/gws*/`.
@@ -144,29 +144,19 @@ foreach ($path in @("$env:USERPROFILE\.gitconfig", 'C:\cygwin\home\Anand\.gitcon
 }
 ```
 
-Shared SSH hosts and bootstrap keys live in `C:\Dropbox\scripts\ssh`, while each home keeps a real local `.ssh` folder (keeping `known_hosts`, sockets, and key ACLs out of Dropbox sync) whose `config` includes `~/Dropbox/scripts/ssh/config`:
+SSH config, keys, `known_hosts`, and `authorized_keys` live in `C:\Dropbox\scripts\ssh`, and both homes link to them. Dropbox reinstalls may broaden ACLs, so tighten them afterward:
 
 ```powershell
-$shared = 'C:\Dropbox\scripts\ssh'
+$ssh = 'C:\Dropbox\scripts\ssh'
 $owner = ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
 foreach ($path in @("$env:USERPROFILE\.ssh", 'C:\cygwin\home\Anand\.ssh')) {
-  $backup = "$path.backup-$(Get-Date -Format yyyyMMddHHmmss)"
-  if (Test-Path $path) { Rename-Item $path $backup }
-  New-Item -ItemType Directory -Path $path | Out-Null
-  $acl = Get-Acl -LiteralPath $path
-  $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$owner)", 'Access')
-  Set-Acl -LiteralPath $path -AclObject $acl
-  Copy-Item "$shared\*" $path
-  foreach ($kh in @('known_hosts', 'google_compute_known_hosts')) {
-    if (Test-Path "$backup\$kh") { Copy-Item "$backup\$kh" $path }
-  }
-  Set-Content (Join-Path $path 'config') "Include ~/Dropbox/scripts/ssh/config`n" -NoNewline -Encoding ascii
+  if (Test-Path $path) { Rename-Item $path "$path.backup-$(Get-Date -Format yyyyMMddHHmmss)" }
+  cmd /c "mklink /J `"$path`" `"$ssh`""
 }
-$config = Join-Path $shared 'config'
-$acl = Get-Acl -LiteralPath $config
-$acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;$owner)", 'Access')
-Set-Acl -LiteralPath $config -AclObject $acl
-C:\cygwin\bin\bash.exe -lc 'chmod 700 /home/Anand/.ssh /c/Users/Anand/.ssh && chmod 600 /home/Anand/.ssh/* /c/Users/Anand/.ssh/* /c/Dropbox/scripts/ssh/config && chmod 644 /home/Anand/.ssh/*.pub /c/Users/Anand/.ssh/*.pub'
+$acl = Get-Acl -LiteralPath $ssh
+$acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$owner)", 'Access')
+Set-Acl -LiteralPath $ssh -AclObject $acl
+C:\cygwin\bin\bash.exe -lc 'chmod 700 /c/Dropbox/scripts/ssh && chmod 600 /c/Dropbox/scripts/ssh/* && chmod 644 /c/Dropbox/scripts/ssh/*.pub'
 C:\cygwin\bin\ssh.exe -T git@github.com
 gh auth login
 ```
