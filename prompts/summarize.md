@@ -52,6 +52,15 @@ Think about these. Apply fixes at your discretion to get rid of the duplicates.
 
 Clean up unnecessary files, config, code, etc. Commit (including prompts/summarize.md) and push.
 
+---
+
+Fix the edge version problem.
+
+---
+
+Fix any other problems in the tests.
+Clean up unnecessary files, config, code, etc. Commit (including the prompts file I'm updating) and push.
+
 <!-- claude --resume 9fc34e74-c7f1-428d-ad35-706f76d9fe0c -->
 
 ## CLIProxyAPI support, 23 Nov 2026

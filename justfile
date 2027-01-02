@@ -134,7 +134,7 @@ context-rebuild:
 
 # Run the Edge CLI tests.
 test-edge:
-    {{ pytest }} --with beautifulsoup4 --with httpx --with markdownify --with markdown-it-py --with linkify-it-py --with websocket-client pytest -q tests/test_edge.py
+    {{ pytest }} --with beautifulsoup4 --with httpx --with markdownify --with markdown-it-py --with 'linkify-it-py<3' --with websocket-client pytest -q tests/test_edge.py
 
 # Run the HTML email tests using their PEP 723 environment.
 test-htmlemail:
@@ -150,7 +150,7 @@ test-linkedin-api: playwright-install
 
 # Run the MCP server tests against the ToolResult contract they require.
 test-mcpserver:
-    {{ pytest }} --with 'fastmcp=={{ fastmcp }}' pytest -q tests/test_mcpserver.py
+    {{ pytest }} --with 'fastmcp=={{ fastmcp }}' --with 'pygments<3' pytest -q tests/test_mcpserver.py
 
 # Run the music tag tests.
 test-musictag:
@@ -222,7 +222,7 @@ test-timestamp:
 
 # Run translate tests
 test-translate:
-    {{ pytest }} --with websockets --with python-dotenv pytest -q tests/test_translate.py
+    {{ pytest }} --with 'websockets>=15,<17' --with python-dotenv pytest -q tests/test_translate.py
 
 # Run calendar meeting ingestion contracts without Google or model requests.
 test-meetcall:
