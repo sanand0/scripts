@@ -256,7 +256,7 @@ def test_sync_repo_skips_from_run_log(monkeypatch, tmp_path):
         "🟠 2026-12-04T09:16:54+08:00 REPO repo=old status=skipped reason=existing-files-differ\n"
         "🟢 2026-12-04T09:22:00+08:00 START mode=apply\n"
         "🟠 2026-12-04T09:25:14+08:00 REPO repo=scripts status=skipped reason=dirty-checkout\n"
-        "🟠 2026-12-04T09:25:14+08:00 REPO repo=tools status=skipped reason=different-upstream\n"
+        "🟠 2026-12-04T09:25:14+08:00 REPO repo=tools status=skipped reason=different-upstream graphene=origin/main plutonium=origin/xarm\n"
         "🟢 2026-12-04T09:25:14+08:00 PULLED repo=another commit=abc\n"
         "🟢 2026-12-04T09:25:16+08:00 END status=ok mode=apply\n"
         "🟢 2026-12-04T09:27:00+08:00 START mode=apply\n"
@@ -275,7 +275,7 @@ def test_sync_repo_skips_from_run_log(monkeypatch, tmp_path):
     expected = [
         f"🟡 {last:<33} daily-activities  backupgoogle  skipped: metered",
         f"🟠 {last:<33} sync-plutonium    repo=scripts  status=skipped reason=dirty-checkout",
-        f"🟠 {last:<33} sync-plutonium    repo=tools    status=skipped reason=different-upstream",
+        f"🟠 {last:<33} sync-plutonium    repo=tools    status=skipped reason=different-upstream graphene=origin/main plutonium=origin/xarm",
     ]
     latest = runner.invoke(ss.app, args)
     assert latest.exit_code == 0, latest.output

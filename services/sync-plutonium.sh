@@ -780,7 +780,8 @@ repo_url() {
 }
 
 skip_repo() {
-  printf 'REPO repo=%s status=skipped reason=%s\n' "$repo" "$1"
+  local reason=$1 detail=${2:-}
+  printf 'REPO repo=%s status=skipped reason=%s%s\n' "$repo" "$reason" "${detail:+ $detail}"
   printf 'RETRY %d\n' "$repo_id"
 }
 
@@ -884,21 +885,30 @@ pull_repo() (
   if [[ -z "$remote" || -z "$upstream" ]]; then
     if [[ "$branch" != "refs/heads/$name" || "${remote:-$pushed_remote}" != "$pushed_remote" ||
           "${upstream:-refs/heads/$name}" != "refs/heads/$name" ]]; then
-      skip_repo different-branch
+      skip_repo different-branch "graphene=${pushed_remote}/${name} plutonium=${branch#refs/heads/}"
       return 0
     fi
     tracking=yes
     remote=$pushed_remote
     upstream=refs/heads/$name
   elif [[ "$remote" != "$pushed_remote" || "$upstream" != "refs/heads/$name" ]]; then
-    skip_repo different-upstream
+    if url=$(git remote get-url "$remote" 2>/dev/null) && [[ "$(repo_url "$url")" != "$(repo_url "$source_url")" ]]; then
+      skip_repo different-remote "graphene=$(repo_url "$source_url") plutonium=$(repo_url "$url")"
+      return 0
+    fi
+    # Pushing a feature branch while Plutonium tracks main/master is normal; don't warn or retry forever.
+    if [[ "$upstream" == refs/heads/main || "$upstream" == refs/heads/master ]] &&
+       [[ "$name" != main && "$name" != master ]]; then
+      return 0
+    fi
+    skip_repo different-upstream "graphene=${pushed_remote}/${name} plutonium=${remote}/${upstream#refs/heads/}"
     return 0
   fi
   if ! url=$(git remote get-url "$remote" 2>/dev/null); then
     add_remote=yes
     tracking=yes
   elif [[ "$(repo_url "$url")" != "$(repo_url "$source_url")" ]]; then
-    skip_repo different-remote
+    skip_repo different-remote "graphene=$(repo_url "$source_url") plutonium=$(repo_url "$url")"
     return 0
   fi
   # Ordinary tracked GitHub checkouts are handled by git-sync, including

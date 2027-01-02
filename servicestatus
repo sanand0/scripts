@@ -55,7 +55,7 @@ STAMP_RE = re.compile(r"^(?:\S{1,2}\s+)?\d{4}-\d\d-\d\dT[\d:.,]+(?:Z|[+-]\d\d:?\
 JOB_RE = re.compile(r"^[\w.@-]+: (start|ok|failed|skip|idle) ([\w.@-]+)(?::\s*(.*)|\s+(.*))?$")
 END_RE = re.compile(r"\bEND status=(\w+)")
 SKIP_RE = re.compile(r"\bSKIP reason=(\S+)")
-REPO_SKIP_RE = re.compile(r"REPO ((repo=.+?) status=skipped reason=\S+)")
+REPO_SKIP_RE = re.compile(r"REPO ((repo=.+?) status=skipped reason=\S+(?: .*)?)")
 ACTIONABLE_REPO_SKIP_RE = re.compile(r"^(?!NTFS-safe-name |WARN |SKIP |WAIT |REPO )(\S(?:.*?\S)?) {2,}(\S.*)$")
 WINDOWS_NAME_ERROR = "ERROR NTFS-compatibility Unsafe Windows "
 NOISE_RE = re.compile(r"^(\s|[│╭╰┃─━╮╯]|Traceback|File \"|[~^]+$)")

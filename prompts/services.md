@@ -1,5 +1,29 @@
 # services
 
+<!--
+cd ~/code/scripts/prompts
+agy --model gemini-4-hydrogen --effort medium
+-->
+
+Why does services/sync-plutonium.sh report "status=skipped reason=different-upstream" for tds, notes, and infra repos?
+Irrespective of whether it's a git or a HTTPS URL, if the endpoints are equivalent, we should be able to sync, right?
+Unless that's not a good idea, make the minimal fix to allow this. Run and test.
+
+--- <!-- /model gemini-4-neon -->
+
+Any risks in this fix that we should factor in?
+
+---
+
+Given this, let's switch back to the older behavior but a clearer reason, e.g. "different-upstream graphene:branch=main, plutonium:branch=something" or something like that? The aim is to make it clear to me what I should do to fix it.
+That apart, I'll go with your recommendations on what else to do that'll reduce unnecessary warnings.
+
+---
+
+Clean up unnecessary files, config, code, etc. Commit (including the prompts file I'm updating) and push.
+
+<!-- agy --conversation=82120b43-31db-43ae-813d-d759928544f7 -->
+
 ## Wireless phone archive timer, 14 Dec 2026
 
 <!-- ChatGPT: https://chatgpt.com/c/6b1cd298-aeb4-83ec-a603-a1009ce9a1b4 -->
